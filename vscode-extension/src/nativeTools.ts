@@ -71,16 +71,23 @@ class WorkspaceRegistry {
     token: vscode.CancellationToken,
     refresh = false,
   ): Promise<WorkspaceSpec[]> {
+    if (token.isCancellationRequested) {
+      throw new Error('Code Context native tool request was cancelled.');
+    }
     if (!refresh && this.cached && Date.now() - this.cachedAt < REGISTRY_CACHE_MS) {
       return this.cached;
     }
     if (this.inFlight) {
       return this.inFlight;
     }
+    const sharedCancel: vscode.CancellationToken = {
+      isCancellationRequested: false,
+      onCancellationRequested: () => ({ dispose(): void {} }),
+    };
     const pending = (async (): Promise<WorkspaceSpec[]> => {
       const result = await this.client.request<unknown>(
         request(null, 'code_workspaces', {}),
-        token,
+        sharedCancel,
       );
       return this.seed(result);
     })().finally(() => {

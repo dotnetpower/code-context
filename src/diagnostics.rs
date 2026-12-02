@@ -219,6 +219,16 @@ pub fn doctor(root: &Path) -> Result<Value> {
         .ok()
         .and_then(|rep| serde_json::to_value(rep).ok())
         .unwrap_or(Value::Null);
+    let self_audit = {
+        let repo_root = root.join("Cargo.toml").is_file().then_some(root);
+        let report = crate::audit::run_self_audit(repo_root);
+        json!({
+            "passed": report.passed,
+            "highest_severity": report.highest_severity,
+            "rules_evaluated": report.rules_evaluated,
+            "counts": report.counts,
+        })
+    };
     Ok(
         json!({"client":local,"daemon":remote,"daemon_error":daemon_error,
         "root_resolution":root_resolution,"registrations":specs,"processes":processes,
@@ -229,6 +239,7 @@ pub fn doctor(root: &Path) -> Result<Value> {
         "windows_companion":windows_companion,
         "subagent_definitions":subagent_definitions,
         "bpe_audit":bpe_audit,
+        "self_audit":self_audit,
         "inspection_errors":inspection_errors,
         "chat_exposure":"unverified; executable/cwd is not a session-to-process mapping",
         "recovery":{
@@ -2041,13 +2052,25 @@ fn usage_from_homes_with_label(
                         && ((k == 1 && *cts >= prev.ts && *cts <= cur.ts)
                             || (*cts > prev.ts && *cts <= cur.ts))
                 });
-                if explicit_compact || (prev_in > 60_000 && (cur_in as f64) < (prev_in as f64) * 0.65) {
+                let is_reset = explicit_compact
+                    || (prev_in > 60_000 && (cur_in as f64) < (prev_in as f64) * 0.65);
+                if is_reset {
                     resets.push(k);
                 }
-                let low_cache_hit = cur_in >= 50_000
+                let lower_model = cur.model.to_ascii_lowercase();
+                let is_gemini = lower_model.contains("gemini");
+                let is_claude = lower_model.contains("claude")
+                    || lower_model.contains("sonnet")
+                    || lower_model.contains("opus")
+                    || lower_model.contains("haiku");
+                let claude_heavy_write_rebuild = is_claude
+                    && cur.cache_write_tokens >= 25_000
+                    && (cur.cache_write_tokens as f64) >= (cur_in as f64) * 0.30;
+                let low_cache_hit = (cur_in >= 50_000
                     && (cur.cache_read_tokens as f64) < (cur_in as f64) * 0.50
-                    && cur.rates.input > cur.rates.cache_read;
-                if low_cache_hit {
+                    && cur.rates.input > cur.rates.cache_read)
+                    || claude_heavy_write_rebuild;
+                if low_cache_hit && !is_reset {
                     let config_switched = prev.model != cur.model
                         || (prev.effort != cur.effort && prev.effort != "-" && cur.effort != "-");
                     let dt = (cur.ts - prev.ts).max(0.0);
@@ -2058,6 +2081,26 @@ fn usage_from_homes_with_label(
                                 + 0.05 * cold_prefix_rate(cur.cache_write_tokens, cur.rates))
                             + (cur.output_tokens as f64) * cur.rates.output;
                         lifecycle.config_bust_aic += (cur.effective_turn_aic() - warm_est).max(0.0);
+                    } else if is_gemini && (120.0..1800.0).contains(&dt) {
+                        lifecycle.ttl_gemini_short_turns += 1;
+                        let warm_est = (cur_in as f64)
+                            * (0.95 * cur.rates.cache_read
+                                + 0.05 * cold_prefix_rate(cur.cache_write_tokens, cur.rates))
+                            + (cur.output_tokens as f64) * cur.rates.output;
+                        lifecycle.ttl_gemini_short_aic +=
+                            (cur.effective_turn_aic() - warm_est).max(0.0);
+                    } else if is_claude && !is_subagent && (300.0..1800.0).contains(&dt) {
+                        lifecycle.ttl_claude_5m_main_turns += 1;
+                        let rebuilt = cur
+                            .cache_write_tokens
+                            .max(cur_in.saturating_sub(cur.cache_read_tokens));
+                        lifecycle.ttl_claude_5m_main_write_tokens += rebuilt;
+                        let warm_est = (cur_in as f64)
+                            * (0.95 * cur.rates.cache_read
+                                + 0.05 * cold_prefix_rate(cur.cache_write_tokens, cur.rates))
+                            + (cur.output_tokens as f64) * cur.rates.output;
+                        lifecycle.ttl_claude_5m_main_aic +=
+                            (cur.effective_turn_aic() - warm_est).max(0.0);
                     } else if is_subagent && dt >= 300.0 {
                         lifecycle.ttl_5m_subagent_turns += 1;
                     } else if !is_subagent && dt >= 1800.0 {
@@ -2540,6 +2583,7 @@ fn usage_from_homes_with_label(
         model_entries.push(json!({
             "model": m_id,
             "display_name": display,
+            "tokenizer_profile": crate::prompt_formula::TokenizerProfile::for_model(&m_id).as_str(),
             "effort": effort,
             "sessions": sess_set.len(),
             "turns": m_turns.len(),
@@ -2557,6 +2601,16 @@ fn usage_from_homes_with_label(
             "cold_cache_turns": m_cold_turns,
             "cold_cache_excess_aic": m_cold_excess_aic,
             "cctx_calls": m_cctx.len(),
+            "context_calls": m_cctx
+                .iter()
+                .filter(|c| {
+                    let t = c.tool.to_ascii_lowercase();
+                    t.ends_with("code_context")
+                        || t.ends_with("codecontext")
+                        || t.ends_with("nativecontext")
+                })
+                .count(),
+            "shell_bypass_calls": m_lookup.iter().filter(|c| c.is_shell_lookup).count(),
             "lookup_calls": m_lookup.len(),
             "cctx_cache_hit_percent": m_warm_pct,
             "cctx_adoption_percent": m_adopt_pct,
@@ -2633,6 +2687,8 @@ fn usage_from_homes_with_label(
             turns: m["turns"].as_u64().unwrap_or(0) as usize,
             lookups: m["lookup_calls"].as_u64().unwrap_or(0) as usize,
             cctx_calls: m["cctx_calls"].as_u64().unwrap_or(0) as usize,
+            context_calls: m["context_calls"].as_u64().unwrap_or(0) as usize,
+            shell_bypass_calls: m["shell_bypass_calls"].as_u64().unwrap_or(0) as usize,
             used_aic: m["used_aic"].as_f64().unwrap_or(0.0),
             saved_aic: m["saved_aic"].as_f64().unwrap_or(0.0),
             cold_turns: m["cold_cache_turns"].as_u64().unwrap_or(0) as usize,
@@ -2778,6 +2834,11 @@ fn usage_from_homes_with_label(
                 "mid_session_config_cache_bust_turns": lifecycle.config_bust_turns,
                 "mid_session_config_cache_bust_aic": lifecycle.config_bust_aic,
                 "ttl_5m_subagent_expirations": lifecycle.ttl_5m_subagent_turns,
+                "ttl_claude_5m_main_expirations": lifecycle.ttl_claude_5m_main_turns,
+                "ttl_claude_5m_main_write_tokens": lifecycle.ttl_claude_5m_main_write_tokens,
+                "ttl_claude_5m_main_excess_aic": lifecycle.ttl_claude_5m_main_aic,
+                "ttl_gemini_short_expirations": lifecycle.ttl_gemini_short_turns,
+                "ttl_gemini_short_excess_aic": lifecycle.ttl_gemini_short_aic,
                 "ttl_long_main_expirations": lifecycle.ttl_long_main_turns,
                 "premature_compactions": lifecycle.premature_compactions,
                 "premature_compaction_write_tokens": lifecycle.premature_compaction_write_tokens,

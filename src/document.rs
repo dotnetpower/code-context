@@ -108,13 +108,7 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
 }
 
 fn is_safe_archive_entry_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with('/')
-        && !name.starts_with('\\')
-        && !name.contains('\0')
-        && !name
-            .split(['/', '\\'])
-            .any(|part| part == "..")
+    crate::security_guards::is_safe_archive_entry_path(name)
 }
 
 fn find_eocd(bytes: &[u8]) -> Option<usize> {
@@ -148,8 +142,12 @@ fn check_ratio_and_budget(
         return Err(invalid("ZIP document entry exceeds MAX_ENTRY_BYTES budget").into());
     }
     if uncompressed_len > 1024 * 1024
-        && compressed_size > 0
-        && uncompressed_len / compressed_size > MAX_COMPRESSION_RATIO
+        && crate::security_guards::is_zip_bomb_ratio(
+            compressed_size as u64,
+            uncompressed_len as u64,
+            MAX_ENTRY_BYTES as u64,
+            MAX_COMPRESSION_RATIO as u64,
+        )
     {
         return Err(invalid("ZIP bomb detected: compression ratio exceeds safety limit").into());
     }
@@ -868,8 +866,12 @@ pub fn normalize_line_endings(input: &str) -> String {
 }
 
 pub fn decode_xml_entities(input: &str) -> String {
+    if crate::security_guards::detect_xml_entity_bomb(input, 50_000) {
+        return String::new();
+    }
     if !input.contains('&') && !input.contains('\r') {
-        return input.to_owned();
+        let cleaned = crate::security_guards::strip_bidi_controls(input);
+        return crate::token_compressor::collapse_excess_blank_lines(&cleaned);
     }
     let mut out = String::with_capacity(input.len());
     let mut rest = input;

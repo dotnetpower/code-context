@@ -2,7 +2,7 @@
 title: "Installation & Platform Setup"
 description: "Install Code Context and its native VS Code extension or MCP server on Linux, Windows, WSL, and SSH. Includes platform setup and troubleshooting."
 category: setup
-verified: 2026-11-14
+verified: 2026-12-02
 sidebar:
   order: 1
 ---
@@ -118,6 +118,7 @@ Run the built-in health and telemetry checks:
 ```sh
 cctx ping
 cctx --root /path/to/project doctor
+cctx audit --json
 cctx usage --hours 24
 ```
 

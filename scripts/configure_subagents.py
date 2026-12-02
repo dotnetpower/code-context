@@ -901,12 +901,21 @@ def patch_explore_agent_md(path: Path, style: str = "formula") -> bool:
 def discover_definition_dirs(home: Path) -> list[Path]:
     patterns = (
         ".vscode-server/bin/*/node_modules/@github/copilot-sdk-*/definitions",
+        ".vscode-server/bin/*/node_modules/@microsoft/copilot-sdk-*/definitions",
         ".vscode-server/bin/*/extensions/copilot/node_modules/@github/copilot/sdk/definitions",
+        ".vscode-server/bin/*/extensions/copilot/node_modules/@microsoft/copilot/sdk/definitions",
         ".vscode-server/cli/servers/*/server/node_modules/@github/copilot-sdk-*/definitions",
+        ".vscode-server/cli/servers/*/server/node_modules/@microsoft/copilot-sdk-*/definitions",
         ".vscode-server/cli/servers/*/server/extensions/copilot/node_modules/@github/copilot/sdk/definitions",
+        ".vscode-server/cli/servers/*/server/extensions/copilot/node_modules/@microsoft/copilot/sdk/definitions",
+        ".vscode-server-insiders/bin/*/node_modules/@github/copilot-sdk-*/definitions",
+        ".vscode-server-insiders/bin/*/node_modules/@microsoft/copilot-sdk-*/definitions",
+        ".vscode-server-insiders/cli/servers/*/server/node_modules/@github/copilot-sdk-*/definitions",
+        ".vscode-server-insiders/cli/servers/*/server/node_modules/@microsoft/copilot-sdk-*/definitions",
         ".cache/copilot/pkg/*/*/definitions",
         ".cache/github-copilot-sdk/*/*/definitions",
         ".cache/github-copilot-sdk/*/*/*/definitions",
+        ".cache/microsoft-copilot-sdk/*/*/definitions",
     )
     found: list[Path] = []
     seen: set[Path] = set()
@@ -917,10 +926,14 @@ def discover_definition_dirs(home: Path) -> list[Path]:
                 found.append(candidate)
     if str(home).startswith("/home/") and Path("/mnt/c/Users").is_dir():
         win_patterns = (
-            "*/AppData/Local/Programs/Microsoft VS Code/*/resources/app/extensions/copilot/node_modules/@github/copilot/sdk/definitions",
-            "*/AppData/Local/Programs/Microsoft VS Code/resources/app/extensions/copilot/node_modules/@github/copilot/sdk/definitions",
-            "*/AppData/Local/Programs/Microsoft VS Code/*/resources/app/node_modules.asar.unpacked/@github/copilot-sdk-*/definitions",
-            "*/AppData/Local/Programs/Microsoft VS Code/resources/app/node_modules.asar.unpacked/@github/copilot-sdk-*/definitions",
+            "*/AppData/Local/Programs/Microsoft VS Code*/resources/app/extensions/copilot/node_modules/@github/copilot/sdk/definitions",
+            "*/AppData/Local/Programs/Microsoft VS Code*/resources/app/extensions/copilot/node_modules/@microsoft/copilot/sdk/definitions",
+            "*/AppData/Local/Programs/Microsoft VS Code*/*/resources/app/extensions/copilot/node_modules/@github/copilot/sdk/definitions",
+            "*/AppData/Local/Programs/Microsoft VS Code*/*/resources/app/extensions/copilot/node_modules/@microsoft/copilot/sdk/definitions",
+            "*/AppData/Local/Programs/Microsoft VS Code*/resources/app/node_modules.asar.unpacked/@github/copilot-sdk-*/definitions",
+            "*/AppData/Local/Programs/Microsoft VS Code*/resources/app/node_modules.asar.unpacked/@microsoft/copilot-sdk-*/definitions",
+            "*/AppData/Local/Programs/Microsoft VS Code*/*/resources/app/node_modules.asar.unpacked/@github/copilot-sdk-*/definitions",
+            "*/AppData/Local/Programs/Microsoft VS Code*/*/resources/app/node_modules.asar.unpacked/@microsoft/copilot-sdk-*/definitions",
         )
         for pattern in win_patterns:
             for candidate in sorted(Path("/mnt/c/Users").glob(pattern)):

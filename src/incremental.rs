@@ -117,28 +117,22 @@ pub(crate) fn enforce_stamp_budget(
         return 0;
     }
     let drained = std::mem::take(current);
-    let mut candidates: Vec<(String, Stamp)> = Vec::with_capacity(drained.len());
+    let mut candidates: Vec<((u8, bool, u64), String, Stamp)> = Vec::with_capacity(drained.len());
     for (path, stamp) in drained {
         if stamp.length > max_file {
             if extra_files.len() < policy.max_files {
                 extra_files.insert(path, stamp);
             }
         } else {
-            candidates.push((path, stamp));
+            let key = crate::workspace::inventory_priority_key(Path::new(&path), stamp.length);
+            candidates.push((key, path, stamp));
         }
     }
-    candidates.sort_unstable_by(|a, b| {
-        crate::workspace::inventory_priority_key(Path::new(&a.0), a.1.length)
-            .cmp(&crate::workspace::inventory_priority_key(
-                Path::new(&b.0),
-                b.1.length,
-            ))
-            .then_with(|| a.0.cmp(&b.0))
-    });
+    candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut kept_source = 0u64;
     let mut kept_path_bytes = 0usize;
     let mut capped = 0usize;
-    for (path, stamp) in candidates {
+    for (_, path, stamp) in candidates {
         if current.len() < policy.max_files
             && kept_path_bytes.saturating_add(path.len()) <= policy.max_total_path_bytes
             && kept_source.saturating_add(stamp.length) <= policy.max_source_bytes as u64
@@ -305,7 +299,11 @@ impl Resident {
         let mut key_delta: TrigramMap<i64> = TrigramMap::default();
         let mut source_files_read = 0usize;
         let mut source_bytes_read = 0usize;
-        let targets: BTreeSet<_> = if verify_all {
+        let high_churn_full = crate::cache_governance::should_prefer_full_rebuild(
+            changed.len(),
+            current.len().max(1),
+        );
+        let targets: BTreeSet<_> = if verify_all || high_churn_full {
             self.paths
                 .keys()
                 .map(|path| path.to_string())

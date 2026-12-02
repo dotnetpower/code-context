@@ -4,34 +4,50 @@ import type { Outcome } from './usage.js';
 
 export type LogLevel = 'info' | 'warn' | 'error';
 
+const MAX_SINGLE_LINE_CHARS = 4_096;
+const MAX_LOG_DETAIL_DEPTH = 12;
+
+function isUnsafeLogChar(code: number): boolean {
+  return (
+    code < 32 ||
+    code === 127 ||
+    code === 0x061c ||
+    code === 0x200e ||
+    code === 0x200f ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069)
+  );
+}
+
 export function singleLine(value: string): string {
+  const truncated = value.length > MAX_SINGLE_LINE_CHARS;
+  const bounded = truncated ? value.slice(0, MAX_SINGLE_LINE_CHARS) : value;
   let firstControl = -1;
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (code < 32 || code === 127) {
+  for (let index = 0; index < bounded.length; index += 1) {
+    if (isUnsafeLogChar(bounded.charCodeAt(index))) {
       firstControl = index;
       break;
     }
   }
   if (firstControl < 0) {
-    return value;
+    return truncated ? `${bounded}...` : bounded;
   }
-  let out = value.slice(0, firstControl);
+  let out = bounded.slice(0, firstControl);
   let last = firstControl;
-  for (let index = firstControl; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (code < 32 || code === 127) {
+  for (let index = firstControl; index < bounded.length; index += 1) {
+    const code = bounded.charCodeAt(index);
+    if (isUnsafeLogChar(code)) {
       if (index > last) {
-        out += value.slice(last, index);
+        out += bounded.slice(last, index);
       }
       out += code === 10 ? '\\n' : code === 13 ? '\\r' : code === 9 ? '\\t' : '?';
       last = index + 1;
     }
   }
-  if (last < value.length) {
-    out += value.slice(last);
+  if (last < bounded.length) {
+    out += bounded.slice(last);
   }
-  return out;
+  return truncated ? `${out}...` : out;
 }
 
 /** Native calls slower than this get a warn log and an in-band transport hint. */
@@ -81,20 +97,24 @@ export function formatTrace(trace: ClientTrace, reason?: string): string {
 export function formatLogDetails(title: string, value: JsonValue): string {
   const lines = [singleLine(title)];
   let omitted = false;
-  const visit = (path: string, entry: JsonValue): void => {
+  const visit = (path: string, entry: JsonValue, depth: number): void => {
     if (lines.length >= 256) { omitted = true; return; }
+    if (depth > MAX_LOG_DETAIL_DEPTH) {
+      lines.push(`${path}: <max depth reached>`);
+      return;
+    }
     if (Array.isArray(entry)) {
       lines.push(`${path}: ${entry.length} item(s)`);
-      entry.forEach((item, index) => { visit(`${path}[${index}]`, item); });
+      entry.forEach((item, index) => { visit(`${path}[${index}]`, item, depth + 1); });
     } else if (typeof entry === 'object' && entry !== null) {
       const fields = Object.entries(entry);
       if (fields.length === 0) { lines.push(`${path}: (empty)`); }
-      for (const [key, item] of fields) { visit(path ? `${path}.${singleLine(key)}` : singleLine(key), item); }
+      for (const [key, item] of fields) { visit(path ? `${path}.${singleLine(key)}` : singleLine(key), item, depth + 1); }
     } else {
       lines.push(`${path}: ${entry === null ? 'not available' : singleLine(String(entry))}`);
     }
   };
-  visit('', value);
+  visit('', value, 0);
   if (omitted) { lines.push('Additional fields omitted from this log view (256-line limit); use code_status for the complete structured result.'); }
   return lines.join('\n');
 }

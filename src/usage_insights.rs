@@ -57,6 +57,8 @@ pub struct ModelFacts {
     pub turns: usize,
     pub lookups: usize,
     pub cctx_calls: usize,
+    pub context_calls: usize,
+    pub shell_bypass_calls: usize,
     pub used_aic: f64,
     pub saved_aic: f64,
     pub cold_turns: usize,
@@ -70,6 +72,11 @@ pub struct CacheLifecycleFacts {
     pub config_bust_turns: usize,
     pub config_bust_aic: f64,
     pub ttl_5m_subagent_turns: usize,
+    pub ttl_claude_5m_main_turns: usize,
+    pub ttl_claude_5m_main_write_tokens: u64,
+    pub ttl_claude_5m_main_aic: f64,
+    pub ttl_gemini_short_turns: usize,
+    pub ttl_gemini_short_aic: f64,
     pub ttl_long_main_turns: usize,
     pub premature_compactions: usize,
     pub premature_compaction_write_tokens: u64,
@@ -95,9 +102,17 @@ impl Advisory {
                 2,
                 "Avoid mid-session reasoningEffort or model switches; delegate or start a new session to preserve prompt cache.",
             ),
+            "claude_5m_cache_write_cliff" => (
+                2,
+                "Claude 5m main-session cache_write cliff hit (25x cache_read cost); avoid >4m idle gaps and checkpoint via cctx journal.",
+            ),
+            "gemini_short_ttl_cliff" => (
+                2,
+                "Gemini 4 ~2m implicit-cache TTL cliff hit; avoid >90s blocking waits (task/shell) and compact near 250K tok via cctx journal.",
+            ),
             "cold_cache_spike" | "ttl_cache_expiry" => (
                 2,
-                "Reduce cold-cache costs; compact long sessions and avoid 5m/1h idle TTL gaps.",
+                "Reduce cold-cache costs; compact long sessions and avoid 2m/5m/1h idle TTL gaps.",
             ),
             "premature_compaction" => (
                 3,
@@ -106,7 +121,7 @@ impl Advisory {
             "host_dispatch_delay" => (4, "Host dispatch is slow; check the extension host or use MCP."),
             "unregistered_workspace" => (5, "Register missing workspaces before source lookups."),
             "cache_miss_rate" => (6, "Frequent cache misses; check root admission and memory limits."),
-            "shell_lookup_bypass" => (
+            "shell_lookup_bypass" | "model_shell_bypass" => (
                 7,
                 "Replace shell rg/grep/sed/cat source lookups with code_context, code_grep, or code_read.",
             ),
@@ -114,7 +129,7 @@ impl Advisory {
                 (7, "Prefer cctx for source lookups; check loaded instructions.")
             }
             "sequential_slicing" => (8, "Avoid sequential reads; request relevant ranges in one call."),
-            "low_context_share" => (9, "Use cctxNativeContext to combine source search and reading."),
+            "low_context_share" | "model_low_context_share" => (9, "Use cctxNativeContext / code_context to combine source search and reading in 1 turn."),
             "subagent_cold_cache" => (
                 10,
                 "Avoid spawning cold-cache subagents for log filtering; use pctx log / pctx batch.",
@@ -346,7 +361,16 @@ fn advisories(
     let mut out = Vec::new();
     let total_aic: f64 = sessions.iter().map(|s| s.used_aic).sum();
 
-    let mut long: Vec<&SessionFacts> = sessions.iter().filter(|s| s.turns >= LONG_SESSION_TURNS).collect();
+    let mut long: Vec<&SessionFacts> = sessions
+        .iter()
+        .filter(|s| {
+            s.turns >= LONG_SESSION_TURNS
+                || crate::prompt_cache_plan::should_handoff_long_session(
+                    s.turns.min(u32::MAX as usize) as u32,
+                    0,
+                )
+        })
+        .collect();
     long.sort_by(|a, b| b.used_aic.total_cmp(&a.used_aic));
     if !long.is_empty() {
         let listed = long
@@ -416,14 +440,46 @@ fn advisories(
                 model.used_aic,
             ),
         });
+        if model.cctx_calls >= 30 && model.context_calls * 100 < model.cctx_calls * 6 {
+            out.push(Advisory {
+                code: "model_low_context_share",
+                message: format!(
+                    "{} used code_context on only {}/{} ({:.1}%) CCTX calls: prefer 1-turn code_context over code_grep->code_read chains to cut cache_write and round trips.",
+                    model.name,
+                    model.context_calls,
+                    model.cctx_calls,
+                    100.0 * ratio(model.context_calls, model.cctx_calls),
+                ),
+            });
+        }
+        if model.lookups >= 30 && model.shell_bypass_calls * 100 >= model.lookups * 35 {
+            out.push(Advisory {
+                code: "model_shell_bypass",
+                message: format!(
+                    "{} bypassed CCTX via shell (cd && sed -n/grep/cat) on {}/{} ({:.1}%) eligible lookups: discover all 4 CCTX tools via 2-name tool_search_tool pairs on turn 0 and keep bash for builds/tests/git.",
+                    model.name,
+                    model.shell_bypass_calls,
+                    model.lookups,
+                    100.0 * ratio(model.shell_bypass_calls, model.lookups),
+                ),
+            });
+        }
         if model.cold_turns >= 3
             && model.cold_excess_aic >= 25.0
             && model.cold_excess_aic >= model.used_aic * 0.20
         {
+            let lower_name = model.name.to_ascii_lowercase();
+            let ttl_hint = if lower_name.contains("gemini") {
+                "~2m implicit-cache TTL cliff (avoid >90s blocking task/shell waits and compact near 250K tok via `cctx journal`)"
+            } else if lower_name.contains("claude") || lower_name.contains("sonnet") || lower_name.contains("opus") {
+                "5m ephemeral cache_write TTL cliff (25x cache_read cost; avoid >4m idle gaps and checkpoint via `cctx journal`)"
+            } else {
+                "5m implicit-cache TTL expiry"
+            };
             out.push(Advisory {
                 code: "cold_cache_spike",
                 message: format!(
-                    "{} had {} large-context cold-cache turns (<50% hit), adding ~{:.1} AIC (${:.2}, {:.0}% of model spend): delegate/compact near 250K tok and use #tctxNativeRun before >60s shell waits to avoid 5m implicit-cache TTL expiry.",
+                    "{} had {} large-context cold-cache turns (<50% hit), adding ~{:.1} AIC (${:.2}, {:.0}% of model spend): delegate/compact near 250K tok and use #tctxNativeRun before >60s shell waits to avoid {ttl_hint}.",
                     model.name,
                     model.cold_turns,
                     model.cold_excess_aic,
@@ -436,11 +492,12 @@ fn advisories(
     for (workspace, stat) in &insights.workspaces {
         let lookups = stat.cctx + stat.builtin;
         let adoption = 100.0 * ratio(stat.cctx, lookups);
+        let adoption_lb95 = 100.0 * crate::telemetry_math::wilson_lb95(stat.cctx as u64, lookups as u64);
         if lookups >= MIN_WORKSPACE_LOOKUPS && adoption < LOW_ADOPTION_PERCENT {
             out.push(Advisory {
                 code: "low_adoption_workspace",
                 message: format!(
-                    "Workspace {workspace} adoption {adoption:.1}% ({}/{lookups}): check root registration, exclusions and instruction loading.",
+                    "Workspace {workspace} adoption {adoption:.1}% (LB95 {adoption_lb95:.1}%, {}/{lookups}): check root registration, exclusions and instruction loading.",
                     stat.cctx
                 ),
             });
@@ -628,6 +685,29 @@ fn advisories(
                 lifecycle.config_bust_turns,
                 lifecycle.config_bust_aic,
                 lifecycle.config_bust_aic * 0.001,
+            ),
+        });
+    }
+    if lifecycle.ttl_claude_5m_main_turns >= 2 {
+        out.push(Advisory {
+            code: "claude_5m_cache_write_cliff",
+            message: format!(
+                "Claude 5m main-session cache_write cliff: {} turns (5m..30m gap) rewrote ~{} cache-write tok (+~{:.1} AIC / ${:.2} at 1.25x = 25x cache_read); avoid >4m idle gaps mid-task, replace bash sed/grep with 1-turn code_context, and snapshot with `cctx journal` before breaks.",
+                lifecycle.ttl_claude_5m_main_turns,
+                lifecycle.ttl_claude_5m_main_write_tokens,
+                lifecycle.ttl_claude_5m_main_aic,
+                lifecycle.ttl_claude_5m_main_aic * 0.001,
+            ),
+        });
+    }
+    if lifecycle.ttl_gemini_short_turns >= 2 {
+        out.push(Advisory {
+            code: "gemini_short_ttl_cliff",
+            message: format!(
+                "Gemini 4 ~2m implicit-cache TTL cliff: {} main-session turns (2m..30m gap) rebuilt cold prefixes (+~{:.1} AIC / ${:.2}); avoid >90s blocking waits (run async subagents/tests via `tctx`, batch reads in 1 call, and reset near 250K tok with `cctx journal`).",
+                lifecycle.ttl_gemini_short_turns,
+                lifecycle.ttl_gemini_short_aic,
+                lifecycle.ttl_gemini_short_aic * 0.001,
             ),
         });
     }
@@ -1074,5 +1154,39 @@ mod tests {
             .find(|a| a.code == "sequential_slicing")
             .expect("sequential_slicing advisory");
         assert!(adv.message.contains("12/32 (37.5%)"), "{}", adv.message);
+    }
+
+    #[test]
+    fn gemini_short_ttl_cliff_and_cold_cache_advisories_reflect_two_minute_ttl() {
+        let models = vec![ModelFacts {
+            name: "Gemini 4 Neon (high)".into(),
+            turns: 100,
+            lookups: 80,
+            cctx_calls: 72,
+            used_aic: 200.0,
+            saved_aic: 80.0,
+            cold_turns: 12,
+            cold_excess_aic: 90.0,
+            ..ModelFacts::default()
+        }];
+        let lifecycle = CacheLifecycleFacts {
+            ttl_gemini_short_turns: 9,
+            ttl_gemini_short_aic: 75.5,
+            ..CacheLifecycleFacts::default()
+        };
+        let insights = analyze_with_lifecycle(&[], &[], &models, 0, 0, &lifecycle);
+        let cliff = insights
+            .advisories
+            .iter()
+            .find(|a| a.code == "gemini_short_ttl_cliff")
+            .expect("gemini_short_ttl_cliff advisory");
+        assert!(cliff.message.contains("9 main-session turns"), "{}", cliff.message);
+        assert!(cliff.message.contains("75.5 AIC"), "{}", cliff.message);
+        let spike = insights
+            .advisories
+            .iter()
+            .find(|a| a.code == "cold_cache_spike")
+            .expect("cold_cache_spike advisory");
+        assert!(spike.message.contains("~2m implicit-cache TTL cliff"), "{}", spike.message);
     }
 }

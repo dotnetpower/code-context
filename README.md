@@ -2,17 +2,30 @@
   <img src="vscode-extension/resources/banner.png" alt="Code Context — local context, less friction" width="100%">
 </p>
 
-# Code Context
+<p align="center">
+  <a href="https://github.com/dotnetpower/code-context/releases/latest"><img src="https://img.shields.io/badge/release-v0.27.0-0ea5e9?style=flat-square" alt="Release v0.27.0"></a>
+  <a href="https://marketplace.visualstudio.com/items?itemName=dotnetpower.code-context-native"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-3b5bdb?style=flat-square" alt="VS Code Marketplace"></a>
+  <a href="https://dotnetpower.github.io/code-context/"><img src="https://img.shields.io/badge/docs-GitHub%20Pages-14b8a6?style=flat-square" alt="Docs & Benchmarks"></a>
+  <a href="docs/REFERENCE.md"><img src="https://img.shields.io/badge/self--audit-189%20rules%20PASS-10b981?style=flat-square" alt="189-Rule Self-Audit"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License"></a>
+</p>
 
-Fast local file discovery, source search, smart block-clamped context, zero-schema data/log probes (`pctx`), and compaction continuity (`cctx journal`) for coding agents on **Linux, native Windows (`cctx.exe`), WSL, and SSH**.
-Runs as **7 native VS Code Language Model Tools** (`#cctxNativeContext`, `#cctxNativeGrep`, `#cctxNativeRead`, `#cctxNativeFiles`) and an MCP server backed by one shared Rust cache, `<8 KiB` inline guards, and rich document anchors (`#toc`, `#slide-N-M`, `#heading`). A cold cache returns immediately so normal tools can continue.
+# Code Context (`cctx`)
+
+Fast local file discovery, trigram-indexed source search, smart block-clamped context, zero-schema data/log probes (`pctx`), compaction continuity (`cctx journal`), session-adaptive BPE formula prompts (`cctx prompt`), and a built-in **189-rule security & integrity self-audit (`cctx audit`)** for coding agents on **Linux, native Windows (`cctx.exe`), WSL, and SSH**.
+Runs as **7 native VS Code Language Model Tools** (`#cctxNativeContext`, `#cctxNativeGrep`, `#cctxNativeRead`, `#cctxNativeFiles`) and an MCP server (`cctx shared-mcp`) backed by one shared Rust daemon, **18 live-wired Pure-Rust runtime kernels**, `<8 KiB` inline guards, and rich document anchors (`#toc`, `#slide-N-M`, `#heading`). A cold cache returns `CACHE_MISS` immediately so host tools never stall.
 
 > 💰 **Real-bill LLM cost reduction — not raw byte vanity:** Controlled Copilot A/B trials cut **net session billing by 25.4%** (`4.76B → 3.55B nanoAIU`) and **wall time by 24.7%** (`100%` accuracy). Across **159 live sessions / 7,578 turns (`24h`)**, `cctx` modeled **`$48.88` (`-26.6%`) lower spend** (`~$183.78 → $134.90` @ `$0.001/AIC`; `~$488.82` @ `$0.01` API list ref.) by avoiding **`~1.58B` tokens** — **54.0%** from **avoided LLM turns (`851.8M`)** and **44.5%** from **avoided prompt-cache re-reads (`701.8M`, `98.7×`)**, **not** single-output byte trimming (`7.1M`, `0.5%`).
+
+## What's New in `v0.27.0`
+
+- **189-rule built-in self-audit (`cctx audit --json`)**: Verifies all **18 live-wired Pure-Rust kernels** on production hotpaths (HTTP userinfo/redirect auth-strip, ZIP-slip/Windows reserved names/XML entity bombs, PNG/JPEG/WebP/GIF pixel-bomb parity, ReDoS nested-quantifier rejection, MCP `Content-Length: 0` & RPC method validation, Git worktree guards, Drain-lite log clustering, snippet dedup, and anti-ceremonial-kernel enforcement).
+- **Session-adaptive BPE & subagent coverage**: Train and self-audit corpus-specific compression rules (`cctx prompt build-bpe` / `bpe-audit`), patch `@microsoft/copilot-sdk-*` & `@github/copilot-sdk-*` subagent YAMLs (`scripts/configure_subagents.py --style formula`), and prevent >150-turn / short-TTL cache cliffs via `cctx usage --hours 24` (Wilson LB95) + `cctx journal`.
 
 ## 💰 Net LLM cost analysis & live `cctx usage`
 
 ```sh
-$ cctx usage --hours 24       # or: cctx usage --hours 24 --details | --json
+$ cctx usage --hours 24       # or: cctx usage --hours 24 --details | --json  |  cctx audit --json
 ⚡ CCTX USAGE · Last 24 hours
 💰 $48.88 saved · 26.6% less (estimated: Without cctx ~$183.78 → With cctx $134.90 @ $0.001/AIC; not a bill)
 EFFICIENCY: Tokens avoided ~1.58B (851.8M turns · 701.8M cache 98.7x · 16.1M BPE) · Warm hits 95.5% · Adoption 90.3%
@@ -64,7 +77,7 @@ git clone https://github.com/dotnetpower/code-context.git && cd code-context && 
 
 **2. Install [Code Context by dotnetpower from Marketplace](https://marketplace.visualstudio.com/items?itemName=dotnetpower.code-context-native)** (`code --install-extension dotnetpower.code-context-native` or [VSIX](https://github.com/dotnetpower/code-context/releases/latest/download/code-context-native.vsix); [publisher migration guide](vscode-extension/docs/SETUP.md#extension-details-resources-and-vsix-updates)). The backend is installed separately; installing the extension alone is not enough.
 
-**3. Open a trusted project** and run **Code Context: Getting Started** or `cctx usage --hours 24` (`cctx.exe daemon` auto-starts on Windows):
+**3. Open a trusted project** and run **Code Context: Getting Started**, `cctx usage --hours 24`, or `cctx audit --json` (`cctx.exe daemon` auto-starts on Windows):
 
 > Use `#cctxNativeFiles` to find `*Service*`, then `#cctxNativeContext` to inspect a symbol.
 

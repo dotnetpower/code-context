@@ -33,7 +33,26 @@ const HASH_SLUG_RE = /^(.+?\.[^#/:]+)#([a-zA-Z0-9_.\-\p{L}]+)$/u;
 const COLON_LINE_RE = /^(.+?\.[^/:]+):(\d+)(?::\d+)?(?:-(\d+)(?::\d+)?)?(?::\s+.*|\s+.*)?$/u;
 const TSC_LINE_RE = /^(.+?\.[^/:(]+)\((\d+),\s*\d+\)$/u;
 
+const ROOT_PATH_CACHE_CAP = 256;
+const localPathCache = new Map<string, string>();
+const specRootCache = new Map<string, string>();
+
+function cacheSetBounded(cache: Map<string, string>, key: string, value: string): void {
+  if (cache.size >= ROOT_PATH_CACHE_CAP) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) {
+      cache.delete(oldest);
+    }
+  }
+  cache.set(key, value);
+}
+
 export function normalizeLocalPath(path: string): string {
+  const cached = localPathCache.get(path);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let normalized: string;
   if (
     sep === '/' &&
     path.length > 1 &&
@@ -42,10 +61,13 @@ export function normalizeLocalPath(path: string): string {
     !path.includes('/.') &&
     !path.endsWith('/')
   ) {
-    return path;
+    normalized = path;
+  } else {
+    const resolved = resolve(path);
+    normalized = resolved.replace(WIN_DRIVE_PREFIX_RE, (drive) => drive.toUpperCase());
   }
-  const resolved = resolve(path);
-  return resolved.replace(WIN_DRIVE_PREFIX_RE, (drive) => drive.toUpperCase());
+  cacheSetBounded(localPathCache, path, normalized);
+  return normalized;
 }
 
 function stripTrailingPosixSlash(p: string): string {
@@ -53,13 +75,18 @@ function stripTrailingPosixSlash(p: string): string {
 }
 
 export function normalizeWorkspaceSpecRoot(rawRoot: string, usesWslBridge: boolean): string {
-  if (
+  const cacheKey = `${usesWslBridge ? '1' : '0'}:${rawRoot}`;
+  const cached = specRootCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const normalized =
     usesWslBridge ||
     (rawRoot.startsWith('/') && !rawRoot.startsWith('//') && !/^\/[a-zA-Z]:[\\/]/u.test(rawRoot))
-  ) {
-    return stripTrailingPosixSlash(posix.normalize(rawRoot));
-  }
-  return resolve(rawRoot);
+      ? stripTrailingPosixSlash(posix.normalize(rawRoot))
+      : resolve(rawRoot);
+  cacheSetBounded(specRootCache, cacheKey, normalized);
+  return normalized;
 }
 
 export class RootResolutionError extends Error {

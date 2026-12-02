@@ -143,6 +143,54 @@ fn shared_mcp_coerces_subagent_aliases_off_by_one_ranges_and_mixed_hidden_paths(
     )
     .unwrap();
     assert_eq!(ctx_res["search"]["total_matches"], 1);
+
+    // 3. Claude Grep idioms: `code_grep` with positive `radius` auto-promotes to `code_context`,
+    //    and `output_mode`/`type`/`-n` normalize cleanly without `deny_unknown_fields` errors.
+    let promoted = code_context::mcp::call(
+        &ws,
+        "code_grep",
+        json!({
+            "pattern": "line 15|line 45",
+            "regex": true,
+            "radius": 2,
+            "output_mode": "content",
+            "type": "rs",
+            "-n": true
+        }),
+    )
+    .unwrap();
+    assert_eq!(promoted["search"]["total_matches"], 2);
+    assert!(!promoted["snippets"].as_array().unwrap().is_empty());
+
+    let files_mode = code_context::mcp::call(
+        &ws,
+        "code_grep",
+        json!({
+            "pattern": "line 10",
+            "output_mode": "files_with_matches",
+            "type": "rust"
+        }),
+    )
+    .unwrap();
+    assert_eq!(files_mode["matches"].as_array().unwrap().len(), 1);
+
+    // 4. Claude `code_read` shorthand: top-level `path` or sticky path propagates into `ranges`.
+    let shared_read = code_context::mcp::call(
+        &ws,
+        "code_read",
+        json!({
+            "path": "src/lib.rs",
+            "ranges": [
+                {"start": 1, "end": 5},
+                {"start": 50, "end": 55}
+            ]
+        }),
+    )
+    .unwrap();
+    let shared_arr = shared_read.as_array().unwrap();
+    assert_eq!(shared_arr.len(), 2);
+    assert_eq!(shared_arr[0]["path"], "src/lib.rs");
+    assert_eq!(shared_arr[1]["path"], "src/lib.rs");
 }
 
 #[test]

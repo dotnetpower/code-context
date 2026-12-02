@@ -574,8 +574,19 @@ pub fn run_log(args: &LogProbeArgs) -> Result<String> {
     } else {
         scrubbed.lines().count()
     };
-    let anomalies = summarize_anomalies(&scrubbed, 6);
-    let chunks = chunk_structured_text(&label, &scrubbed, DEFAULT_MAX_CHUNK_BYTES);
+    let collapsed = crate::token_compressor::collapse_consecutive_duplicate_lines(&scrubbed);
+    let mut anomalies = summarize_anomalies(&collapsed, 6);
+    if anomalies.highlights.is_empty() {
+        for cluster in crate::log_cluster::cluster_log_lines(&collapsed, 4)
+            .into_iter()
+            .filter(|c| c.severity >= 1)
+        {
+            anomalies
+                .highlights
+                .push(format!("[x{}] {}", cluster.count, cluster.template));
+        }
+    }
+    let chunks = chunk_structured_text(&label, &collapsed, DEFAULT_MAX_CHUNK_BYTES);
 
     let spool_id = if args.save {
         Some(save_spool(SpoolRecord {
@@ -706,8 +717,14 @@ fn execute_bounded_shell(cmd_str: &str, cwd: Option<&Path>, timeout: Duration) -
         .take()
         .ok_or_else(|| invalid("missing child stderr"))?;
 
-    let (out_shared, out_done) = spawn_bounded_pipe_reader(stdout, MAX_CMD_CAPTURE_BYTES);
-    let (err_shared, err_done) = spawn_bounded_pipe_reader(stderr, MAX_CMD_CAPTURE_BYTES / 2);
+    let (_clamped_secs, capture_cap) = crate::security_guards::clamp_shell_limits(
+        timeout.as_secs().max(1),
+        600,
+        MAX_CMD_CAPTURE_BYTES,
+        MAX_CMD_CAPTURE_BYTES,
+    );
+    let (out_shared, out_done) = spawn_bounded_pipe_reader(stdout, capture_cap);
+    let (err_shared, err_done) = spawn_bounded_pipe_reader(stderr, capture_cap / 2);
 
     let mut sleep_ms = 2u64;
     let (status, timed_out) = loop {

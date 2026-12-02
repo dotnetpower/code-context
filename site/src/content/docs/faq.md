@@ -2,7 +2,7 @@
 title: "Frequently Asked Questions (FAQ)"
 description: "Code Context FAQ: ripgrep and vector RAG comparisons, native VS Code tools versus MCP, Windows support, privacy, and benchmark limitations."
 category: evidence
-verified: 2026-11-14
+verified: 2026-12-02
 sidebar:
   order: 7
 ---

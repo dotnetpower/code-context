@@ -133,6 +133,25 @@ class BenchmarkTests(unittest.TestCase):
                     if expected == 1:
                         self.assertIn("Remove the previous publisher extension", result.stderr)
 
+    def test_configure_subagents_discovers_microsoft_copilot_sdk_namespace(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "configure_subagents", ROOT / "scripts/configure_subagents.py"
+        )
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+        with tempfile.TemporaryDirectory() as directory:
+            fake_home = Path(directory)
+            ms_defs = (
+                fake_home
+                / ".vscode-server/bin/abc123/node_modules/@microsoft/copilot-sdk-linux-x64/definitions"
+            )
+            ms_defs.mkdir(parents=True)
+            found = mod.discover_definition_dirs(fake_home)
+            self.assertIn(ms_defs, found)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -55,6 +55,7 @@ pub fn search(workspace: &Workspace, request: &Search) -> Result<SearchResult> {
         .args(&workspace.scopes);
     let output = capture(&mut command)?;
     let mut matches = Vec::new();
+    let mut verified_paths = std::collections::HashSet::new();
     for line in output
         .split(|b| *b == b'\n')
         .filter(|line| !line.is_empty())
@@ -67,8 +68,11 @@ pub fn search(workspace: &Workspace, request: &Search) -> Result<SearchResult> {
         let path = data["path"]["text"]
             .as_str()
             .ok_or_else(|| invalid("non-UTF8 path unsupported"))?;
-        safe_relative(Path::new(path))?;
-        reject_symlinks(&workspace.root, Path::new(path))?;
+        if !verified_paths.contains(path) {
+            safe_relative(Path::new(path))?;
+            reject_symlinks(&workspace.root, Path::new(path))?;
+            verified_paths.insert(path.to_owned());
+        }
         let text = data["lines"]["text"]
             .as_str()
             .ok_or_else(|| invalid("non-UTF8 match unsupported"))?;

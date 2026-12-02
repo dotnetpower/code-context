@@ -32,18 +32,18 @@ fn build_tools() -> Value {
         }
         let prefix = match tool["name"].as_str() {
             Some("code_files") => {
-                "Find workspace files by filename, path, or glob pattern (!content). Primary in AgentHost / Copilot SDK / background / subagent / CLI sessions (and fallback when cctxNativeFiles is unavailable)."
+                "Find workspace files by filename, path, or glob (!content)."
             }
             Some("code_grep") => {
-                "Search workspace code lines for exact text or regex matches. Set regex=true for a|b. Primary in AgentHost / Copilot SDK / background / subagent / CLI sessions (and fallback when cctxNativeGrep is unavailable)."
+                "Search workspace source lines (literal default; Set regex=true for a|b)."
             }
             Some("code_context") => {
-                "Find symbol definition, references, callers, and surrounding function body in 1 call (!1..150 slicing). Set regex=true for a|b. Primary in AgentHost / Copilot SDK / background / subagent / CLI sessions (and fallback when cctxNativeContext is unavailable)."
+                "Find symbol definition, callers & surrounding code in 1 call (!1..150 slicing; Set regex=true for a|b)."
             }
-            _ => "Read file lines, batched 1-based line ranges, or markdown heading sections (<=150L, <8KiB). Primary in AgentHost / Copilot SDK / background / subagent / CLI sessions (and fallback when cctxNativeRead is unavailable).",
+            _ => "Read file lines, batched 1-based ranges, or markdown headings (<=150L, <8KiB).",
         };
         tool["description"] = json!(format!(
-            "{prefix} Prefer this FIRST in AgentHost / Copilot SDK / background sessions so Reload Window or multi-window never stalls ('Running on another client... Skip?') or fails client dispatch; in foreground Editor Chat without backend MCP, use cctxNative* first. CACHE_MISS -> 1 host read; backend MCP tools avoid native extension-host dispatch when no UI client is connected. Do not duplicate a pending native call."
+            "{prefix} Primary in AgentHost/Copilot SDK/bg/subagent/CLI (backend MCP tools avoid native extension-host dispatch & Reload Window stalls); Editor Chat (!MCP) => cctxNative*. CACHE_MISS -> 1 host read. Do not duplicate a pending native call."
         ));
     }
     for (name, description) in [
@@ -79,13 +79,44 @@ pub fn dispatch(request: Value) -> Option<Value> {
     )
 }
 
-fn compact_mcp_snippet_payload(_name: &str, text: String) -> String {
-    if !text.contains("\"sha256\":") && !text.contains("\"notice\":") {
-        return text;
+/// Parses `"OVERLAP_READ: lines S..E already read"` from a snippet notice.
+fn parse_overlap_span(notice: &str) -> Option<(u64, u64)> {
+    let rest = notice.split("OVERLAP_READ: lines ").nth(1)?;
+    let span = rest.split_whitespace().next()?;
+    let (s, e) = span.split_once("..")?;
+    Some((s.parse::<u64>().ok()?, e.parse::<u64>().ok()?))
+}
+
+/// Fast SIMD byte check: true if `text` contains a 64-char `"sha256"` value (with optional JSON whitespace).
+fn has_full_sha256_field(text: &str) -> bool {
+    const KEY: &[u8] = b"\"sha256\"";
+    let bytes = text.as_bytes();
+    for pos in memchr::memmem::find_iter(bytes, KEY) {
+        let mut idx = pos + KEY.len();
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx < bytes.len() && bytes[idx] == b':' {
+            idx += 1;
+            while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx < bytes.len() && bytes[idx] == b'"' {
+                let val_start = idx + 1;
+                if let Some(end_rel) = memchr::memchr(b'"', &bytes[val_start..])
+                    && end_rel == 64
+                {
+                    return true;
+                }
+            }
+        }
     }
-    let Ok(mut parsed) = serde_json::from_str::<Value>(&text) else {
-        return text;
-    };
+    false
+}
+
+/// Mutates snippet payloads in-place (short SHA, exact/subset/partial overlap elision, sequential outline).
+/// Returns `true` if any field was modified.
+fn compact_snippets_value(parsed: &mut Value) -> bool {
     let mut modified = false;
     let snippets_opt = if parsed.is_array() {
         parsed.as_array_mut()
@@ -93,10 +124,28 @@ fn compact_mcp_snippet_payload(_name: &str, text: String) -> String {
         parsed.get_mut("snippets").and_then(Value::as_array_mut)
     };
     if let Some(snippets) = snippets_opt {
+        let mut seen_hashes = std::collections::HashSet::new();
         for item in snippets.iter_mut() {
             let Some(obj) = item.as_object_mut() else {
                 continue;
             };
+            if let Some(lines) = obj.get("lines").and_then(Value::as_array)
+                && lines.len() >= 6
+            {
+                let joined: String = lines
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let fp = crate::snippet_dedup::snippet_exact_hash64(&joined);
+                if !seen_hashes.insert(fp) && !obj.contains_key("notice") {
+                    obj.insert(
+                        "notice".into(),
+                        json!("DUPLICATE_SNIPPET: identical content already included in this response"),
+                    );
+                    modified = true;
+                }
+            }
             let full_sha = obj
                 .get("sha256")
                 .and_then(Value::as_str)
@@ -115,19 +164,53 @@ fn compact_mcp_snippet_payload(_name: &str, text: String) -> String {
             };
             let start = obj.get("start").and_then(Value::as_u64).unwrap_or(1);
             let end = obj.get("end").and_then(Value::as_u64).unwrap_or(start);
-            let exact_overlap_tag = format!("OVERLAP_READ: lines {start}..{end} already read");
             if let Some(lines) = obj.get_mut("lines").and_then(Value::as_array_mut) {
-                if notice.contains(&exact_overlap_tag) && lines.len() >= 30 {
-                    let omitted = lines.len() - 8;
-                    let tail: Vec<Value> = lines.split_off(lines.len() - 4);
-                    lines.truncate(4);
-                    lines.push(json!(format!(
-                        "... [{omitted} unchanged lines ({}..{}) omitted on exact duplicate read; sha256={short_sha} unchanged — reuse prior context] ...",
-                        start + 4,
-                        end - 4
-                    )));
-                    lines.extend(tail);
-                    modified = true;
+                if let Some((ov_s, ov_e)) = parse_overlap_span(&notice)
+                    && ov_e >= ov_s
+                    && end >= start
+                {
+                    let ov_len = ov_e.saturating_sub(ov_s).saturating_add(1) as usize;
+                    let expected_span = end.saturating_sub(start).saturating_add(1) as usize;
+                    if ov_s == start && ov_e == end && lines.len() >= 12 {
+                        let keep = if lines.len() >= 30 { 4 } else { 3 };
+                        if lines.len() > keep * 2
+                            && let (Some(om_s), Some(om_e)) = (
+                                start.checked_add(keep as u64),
+                                end.checked_sub(keep as u64),
+                            )
+                        {
+                            let omitted = lines.len() - keep * 2;
+                            let tail: Vec<Value> = lines.split_off(lines.len() - keep);
+                            lines.truncate(keep);
+                            lines.push(json!(format!(
+                                "... [{omitted} unchanged lines ({om_s}..{om_e}) omitted on exact duplicate read; sha256={short_sha} unchanged — reuse prior context] ..."
+                            )));
+                            lines.extend(tail);
+                            modified = true;
+                        }
+                    } else if (ov_len >= 20 || (ov_len >= 16 && ov_len * 3 >= lines.len() * 2))
+                        && ov_s >= start
+                        && ov_e <= end
+                        && lines.len() == expected_span
+                    {
+                        let rel_start = (ov_s - start) as usize;
+                        let rel_end = (ov_e - start) as usize;
+                        let cut_start = rel_start.saturating_add(2);
+                        let cut_end = rel_end.saturating_sub(2);
+                        if cut_end < lines.len()
+                            && cut_end >= cut_start
+                            && (cut_end - cut_start + 1) >= 12
+                        {
+                            let omitted = cut_end - cut_start + 1;
+                            let marker = json!(format!(
+                                "... [{omitted} unchanged lines ({}..{}) already read; sha256={short_sha} unchanged — reuse prior context] ...",
+                                start.saturating_add(cut_start as u64),
+                                start.saturating_add(cut_end as u64)
+                            ));
+                            lines.splice(cut_start..=cut_end, std::iter::once(marker));
+                            modified = true;
+                        }
+                    }
                 }
                 if notice.contains("SEQUENTIAL_SLICE")
                     && let Some(first_str) = lines.first().and_then(Value::as_str).map(str::to_owned)
@@ -138,7 +221,61 @@ fn compact_mcp_snippet_payload(_name: &str, text: String) -> String {
             }
         }
     }
-    if modified {
+    modified
+}
+
+/// Fused compaction + `<8KiB` inline budget enforcement directly on an already-parsed `Value` (zero double-parse, zero clone).
+fn compact_and_fit_inline_value(name: &str, root: Option<&str>, mut parsed: Value) -> Result<String> {
+    if matches!(name, "code_read" | "code_context") {
+        let _ = compact_snippets_value(&mut parsed);
+    }
+    let target_budget = (crate::session_budget::dynamic_tool_inline_budget(0.0) as usize)
+        .min(crate::inline_budget::TARGET_BUDGET);
+    if crate::inline_budget::is_inline_managed_tool(name)
+        && crate::inline_budget::json_value_len(&parsed) > target_budget
+    {
+        match crate::inline_budget::fit_inline_value_owned(name, root, parsed) {
+            Ok(fitted) => return Ok(fitted),
+            Err(original) => return Ok(serde_json::to_string(&original)?),
+        }
+    }
+    Ok(serde_json::to_string(&parsed)?)
+}
+
+/// Fused single-pass snippet compaction + `<8KiB` inline budget enforcement.
+/// Skips JSON parsing entirely when the response already fits inline and needs no compaction.
+pub(crate) fn compact_and_fit_inline(name: &str, root: Option<&str>, text: String) -> String {
+    let has_notice_key = text.contains("\"notice\":") || text.contains("\"notice\" :");
+    let needs_snippet_pass = matches!(name, "code_read" | "code_context")
+        && ((has_notice_key
+            && (text.contains("OVERLAP_READ:") || text.contains("SEQUENTIAL_SLICE")))
+            || has_full_sha256_field(&text));
+    let over_budget = text.len() > crate::inline_budget::TARGET_BUDGET
+        && crate::inline_budget::is_inline_managed_tool(name);
+    if !needs_snippet_pass && !over_budget {
+        return text;
+    }
+    let Ok(mut parsed) = serde_json::from_str::<Value>(&text) else {
+        return text;
+    };
+    let compacted = if needs_snippet_pass {
+        compact_snippets_value(&mut parsed)
+    } else {
+        false
+    };
+    if crate::inline_budget::is_inline_managed_tool(name) {
+        let len_after = crate::inline_budget::json_value_len(&parsed);
+        if len_after > crate::inline_budget::TARGET_BUDGET {
+            match crate::inline_budget::fit_inline_value_owned(name, root, parsed) {
+                Ok(fitted) if fitted.len() < text.len() => return fitted,
+                Ok(_) => return text,
+                Err(original) => {
+                    parsed = original;
+                }
+            }
+        }
+    }
+    if compacted {
         serde_json::to_string(&parsed).unwrap_or(text)
     } else {
         text
@@ -770,10 +907,50 @@ fn normalize_single_range_map(
     map.insert("end".into(), json!(e));
 }
 
-pub(crate) fn normalize_mcp_argument_aliases(
-    name: &str,
+fn map_grep_type_to_glob(raw: &str) -> Option<String> {
+    let lower = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let mapped = match lower.as_str() {
+        "rs" | "rust" => "*.rs",
+        "py" | "python" => "*.py",
+        "ts" | "typescript" => "*.{ts,tsx}",
+        "tsx" => "*.tsx",
+        "js" | "javascript" => "*.{js,jsx}",
+        "jsx" => "*.jsx",
+        "go" | "golang" => "*.go",
+        "java" => "*.java",
+        "c" => "*.{c,h}",
+        "cpp" | "cxx" | "cc" | "hpp" => "*.{cpp,cc,cxx,h,hpp}",
+        "cs" | "csharp" => "*.cs",
+        "rb" | "ruby" => "*.rb",
+        "md" | "markdown" => "*.md",
+        "json" => "*.json",
+        "toml" => "*.toml",
+        "yaml" | "yml" => "*.{yaml,yml}",
+        "sh" | "bash" | "zsh" => "*.sh",
+        "sql" => "*.sql",
+        "html" | "htm" => "*.html",
+        "css" => "*.css",
+        "scss" => "*.scss",
+        "vue" => "*.vue",
+        "svelte" => "*.svelte",
+        other if other.bytes().all(|b| b.is_ascii_alphanumeric()) && other.len() <= 12 => {
+            return Some(format!("*.{other}"));
+        }
+        _ => return None,
+    };
+    Some(mapped.to_owned())
+}
+
+/// Normalizes common LLM/Claude argument aliases in-place and returns the effective tool name
+/// (e.g. promotes `code_grep` with a positive `radius`/`-C`/`context_lines` to `code_context`).
+pub(crate) fn normalize_mcp_argument_aliases<'a>(
+    name: &'a str,
     arguments: &mut serde_json::Map<String, Value>,
-) {
+) -> &'a str {
+    let mut effective_name = name;
     sanitize_object_keys(arguments);
     // Strip null or empty-string optional parameters commonly emitted by LLMs
     for optional_key in [
@@ -794,6 +971,13 @@ pub(crate) fn normalize_mcp_argument_aliases(
                     && val.as_str().is_some_and(|s| s.trim().is_empty())))
         {
             arguments.remove(optional_key);
+        }
+    }
+    if let Some(raw_glob) = arguments.get("glob").and_then(Value::as_str).map(str::to_owned) {
+        let unquoted = crate::query_rewrite::strip_wrapping_quotes(&raw_glob);
+        let rewritten = crate::query_rewrite::rewrite_bare_ext_to_glob(unquoted);
+        if rewritten != raw_glob && !rewritten.is_empty() {
+            arguments.insert("glob".into(), Value::String(rewritten));
         }
     }
     if !arguments.contains_key("root")
@@ -881,8 +1065,46 @@ pub(crate) fn normalize_mcp_argument_aliases(
         if let Some(n) = arguments.get("max_matches_per_file").and_then(value_as_i64_coerced) {
             arguments.insert("max_matches_per_file".into(), json!(n.clamp(1, 64)));
         }
-    }
-    if name == "code_context" {
+        // Claude built-in Grep compatibility: absorb `output_mode`, `type`, `-n`, `multiline`, `case_sensitive`
+        // so Claude never abandons CCTX for `bash sed/grep` after a `deny_unknown_fields` error.
+        if let Some(cs) = arguments.remove("case_sensitive").or_else(|| arguments.remove("caseSensitive"))
+            && !arguments.contains_key("ignore_case")
+            && let Some(b) = value_as_bool_coerced(&cs)
+        {
+            arguments.insert("ignore_case".into(), Value::Bool(!b));
+        }
+        if let Some(mode_val) = take_first_alias(arguments, &["output_mode", "outputMode"])
+            && let Some(mode) = mode_val.as_str()
+        {
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "files_with_matches" | "files" if !arguments.contains_key("max_matches_per_file") => {
+                    arguments.insert("max_matches_per_file".into(), json!(1));
+                }
+                "count" if !arguments.contains_key("limit") => {
+                    arguments.insert("limit".into(), json!(20));
+                }
+                _ => {}
+            }
+        }
+        if let Some(type_val) = take_first_alias(arguments, &["type", "file_type", "fileType"])
+            && !arguments.contains_key("glob")
+            && let Some(raw_type) = type_val.as_str()
+            && let Some(mapped) = map_grep_type_to_glob(raw_type)
+        {
+            arguments.insert("glob".into(), Value::String(mapped));
+        }
+        for benign in [
+            "-n",
+            "line_numbers",
+            "lineNumbers",
+            "show_line_numbers",
+            "showLineNumbers",
+            "multiline",
+        ] {
+            arguments.remove(benign);
+        }
+        // Auto-promote `code_grep(..., radius > 0 | -C > 0 | context_lines > 0)` to `code_context`
+        // so Claude gets 1-turn surrounding context instead of a hard `unknown field radius` failure.
         let radius_alias = take_first_alias(
             arguments,
             &[
@@ -901,11 +1123,24 @@ pub(crate) fn normalize_mcp_argument_aliases(
         {
             arguments.insert("radius".into(), val);
         }
-        if let Some(r) = arguments.get("radius").and_then(value_as_i64_coerced) {
+        if effective_name == "code_grep" {
+            if let Some(r) = arguments.get("radius").and_then(value_as_i64_coerced) {
+                if r > 0 {
+                    arguments.insert("radius".into(), json!(r.clamp(1, 100)));
+                    effective_name = "code_context";
+                } else {
+                    arguments.remove("radius");
+                }
+            } else {
+                arguments.remove("radius");
+            }
+        } else if effective_name == "code_context"
+            && let Some(r) = arguments.get("radius").and_then(value_as_i64_coerced)
+        {
             arguments.insert("radius".into(), json!(r.clamp(0, 100)));
         }
     }
-    if matches!(name, "code_files" | "code_grep" | "code_context") {
+    if matches!(effective_name, "code_files" | "code_grep" | "code_context") {
         let limit_alias =
             take_first_alias(arguments, &["maxResults", "max_results", "head_limit"]);
         if !arguments.contains_key("limit")
@@ -916,7 +1151,7 @@ pub(crate) fn normalize_mcp_argument_aliases(
         if let Some(lim) = arguments.get("limit").and_then(value_as_i64_coerced)
             && lim > 0
         {
-            let max_lim = if name == "code_context" { 64 } else { 1000 };
+            let max_lim = if effective_name == "code_context" { 64 } else { 1000 };
             arguments.insert("limit".into(), json!(lim.clamp(1, max_lim)));
         }
         let glob_alias = take_first_alias(
@@ -1108,11 +1343,46 @@ pub(crate) fn normalize_mcp_argument_aliases(
         {
             arguments.insert("paths".into(), paths_alias);
         }
-        if let Some(Value::Array(ranges)) = arguments.get_mut("ranges") {
-            let default_span = if ranges.len() > 1 { 79 } else { 119 };
-            for range in ranges.iter_mut() {
-                if let Some(map) = range.as_object_mut() {
-                    normalize_single_range_map(map, default_span);
+        if arguments.get("ranges").is_some_and(Value::is_array) {
+            // Support Claude's shorthand: top-level `path` shared across `ranges`, or sticky `path`
+            // from an earlier range item (e.g. `[{path:"a.rs",start:1,end:40},{start:405,end:440}]`).
+            let top_level_path = take_first_alias(
+                arguments,
+                &[
+                    "path",
+                    "filePath",
+                    "file_path",
+                    "filepath",
+                    "relative_path",
+                    "relativePath",
+                    "target_file",
+                    "targetFile",
+                    "uri",
+                    "file",
+                    "target",
+                ],
+            )
+            .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
+            for stray in ["view_range", "start", "end", "offset", "limit"] {
+                arguments.remove(stray);
+            }
+            if let Some(Value::Array(ranges)) = arguments.get_mut("ranges") {
+                let default_span = if ranges.len() > 1 { 79 } else { 119 };
+                let mut sticky_path = top_level_path;
+                for range in ranges.iter_mut() {
+                    if let Some(map) = range.as_object_mut() {
+                        normalize_single_range_map(map, default_span);
+                        if let Some(p) = map
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            sticky_path = Some(p.to_owned());
+                        } else if let Some(ref fallback_path) = sticky_path {
+                            map.insert("path".into(), Value::String(fallback_path.clone()));
+                        }
+                    }
                 }
             }
         } else if let Some(Value::Array(paths)) = arguments.remove("paths") {
@@ -1331,6 +1601,7 @@ pub(crate) fn normalize_mcp_argument_aliases(
             *ranges_arr = deduped;
         }
     }
+    effective_name
 }
 
 fn dispatch_with_root(
@@ -1466,27 +1737,21 @@ fn dispatch_with_root(
             }
             let formatting = Instant::now();
             let mut result = match outcome {
-                Ok(text) => {
+                Ok(mut text) => {
+                    if trace.is_some() && !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
                     json!({"content":[{"type":"text","text":text}],"isError":false})
                 }
                 Err(error) => {
-                    json!({"content":[{"type":"text","text":error.to_string()}],"isError":true})
+                    let mut text = error.to_string();
+                    if trace.is_some() && !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    json!({"content":[{"type":"text","text":text}],"isError":true})
                 }
             };
             if let Some(mut trace) = trace {
-                if let Some(first_text) = result["content"]
-                    .get_mut(0)
-                    .and_then(|item| item.get_mut("text"))
-                {
-                    let needs_nl = first_text
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty() && !s.ends_with('\n'));
-                    if needs_nl {
-                        let mut owned = first_text.as_str().unwrap_or_default().to_owned();
-                        owned.push('\n');
-                        *first_text = Value::String(owned);
-                    }
-                }
                 trace["serialize_ms"] = json!(formatting.elapsed().as_secs_f64() * 1000.0);
                 trace["total_ms"] = json!(started.elapsed().as_secs_f64() * 1000.0);
                 trace["completed_unix_ms"] = json!(daemon::trace_unix_ms());
@@ -1546,7 +1811,10 @@ fn tool_call(
         .as_object()
         .ok_or_else(|| invalid("arguments must be an object"))?
         .clone();
-    normalize_mcp_argument_aliases(name, &mut arguments);
+    let name = normalize_mcp_argument_aliases(name, &mut arguments);
+    if let Some(trace) = trace.as_mut() {
+        trace["operation"] = json!(name);
+    }
     let root = arguments
         .remove("root")
         .map(serde_json::from_value::<PathBuf>)
@@ -1703,12 +1971,7 @@ fn tool_call(
             object.insert("mcp_client".into(), crate::diagnostics::capabilities()?);
             return Ok(serde_json::to_string(&value)?);
         }
-        let text = if matches!(name, "code_read" | "code_context") {
-            compact_mcp_snippet_payload(name, text)
-        } else {
-            text
-        };
-        return Ok(crate::inline_budget::fit_inline(name, root_text.as_deref(), text));
+        return Ok(compact_and_fit_inline(name, root_text.as_deref(), text));
     }
     let mut value = daemon::request(&request)?;
     if name == "code_status" {
@@ -1716,8 +1979,9 @@ fn tool_call(
             .as_object_mut()
             .ok_or_else(|| invalid("daemon status is not an object"))?;
         object.insert("mcp_client".into(), crate::diagnostics::capabilities()?);
+        return Ok(serde_json::to_string(&value)?);
     }
-    Ok(crate::inline_budget::fit_inline(name, root_text.as_deref(), serde_json::to_string(&value)?))
+    compact_and_fit_inline_value(name, root_text.as_deref(), value)
 }
 
 pub fn serve_stdio() -> Result<()> {
@@ -1961,5 +2225,69 @@ fn serve_inner<R: BufRead>(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+
+    #[test]
+    fn compact_and_fit_elides_medium_subset_and_partial_overlaps_before_budget_trim() {
+        // 1. Medium 16-line full-subset overlap (lines 40..55 already read in 1..150) is elided.
+        let subset_lines: Vec<String> = (40..=55).map(|i| format!("let v_{i} = {i};")).collect();
+        let subset_json = serde_json::to_string(&json!([{
+            "path": "src/a.rs",
+            "start": 40,
+            "end": 55,
+            "sha256": "abcdef012345",
+            "notice": "OVERLAP_READ: lines 40..55 already read in 1..150 (sha256 unchanged); reuse context",
+            "lines": subset_lines,
+        }]))
+        .unwrap();
+        let out_subset = compact_and_fit_inline("code_read", None, subset_json);
+        assert!(out_subset.contains("10 unchanged lines (43..52) omitted on exact duplicate read"));
+        assert!(!out_subset.contains("let v_48 = 48;"));
+        assert!(out_subset.contains("let v_40 = 40;"));
+        assert!(out_subset.contains("let v_55 = 55;"));
+
+        // 2. Partial heavy overlap (80..200 where 80..150 was already read): interior 82..148 collapses
+        // BEFORE inline budget trimming so 100% of unread tail 151..200 fits inline in one turn!
+        let partial_lines: Vec<String> = (80..=200)
+            .map(|i| format!("fn line_{i}() {{ let payload = \"{}\"; }}", "x".repeat(48)))
+            .collect();
+        let partial_json = serde_json::to_string(&json!([{
+            "path": "src/big.rs",
+            "start": 80,
+            "end": 200,
+            "sha256": "abcdef012345",
+            "notice": "OVERLAP_READ: lines 80..150 already read in 1..150 (sha256 unchanged); reuse context",
+            "lines": partial_lines,
+        }]))
+        .unwrap();
+        assert!(partial_json.len() > crate::inline_budget::TARGET_BUDGET);
+        let out_partial = compact_and_fit_inline("code_read", None, partial_json);
+        assert!(out_partial.len() <= crate::inline_budget::TARGET_BUDGET, "len={}", out_partial.len());
+        assert!(out_partial.contains("67 unchanged lines (82..148) already read"));
+        assert!(out_partial.contains("fn line_80()"));
+        assert!(out_partial.contains("fn line_81()"));
+        assert!(out_partial.contains("fn line_149()"));
+        assert!(out_partial.contains("fn line_151()"));
+        assert!(out_partial.contains("fn line_200()"));
+        assert!(!out_partial.contains("fn line_120()"));
+    }
+
+    #[test]
+    fn fast_path_skips_parse_for_small_short_sha_snippets() {
+        let small = serde_json::to_string(&json!([{
+            "path": "src/ok.rs",
+            "start": 1,
+            "end": 2,
+            "sha256": "abcdef012345",
+            "lines": ["a", "b"],
+        }]))
+        .unwrap();
+        assert!(!has_full_sha256_field(&small));
+        assert_eq!(compact_and_fit_inline("code_read", None, small.clone()), small);
     }
 }

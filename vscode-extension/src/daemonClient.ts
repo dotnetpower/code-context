@@ -352,6 +352,11 @@ export class DaemonClient {
 
   public dispose(): void {
     this.disposed = true;
+    if (this.hostMemoryTimer !== undefined) {
+      clearTimeout(this.hostMemoryTimer);
+      this.hostMemoryTimer = undefined;
+    }
+    this.pendingWslTraces.length = 0;
     this.barrierLane?.dispose();
     this.barrierLane = undefined;
     this.usageLane?.dispose();

@@ -27,8 +27,9 @@ Run the smallest relevant check during iteration (prefer `#tctxNativeRun` with m
 # Fast targeted Rust test during iteration (e.g. planner, file_discovery, document_support)
 cargo test --test planner --locked
 
-# Full Rust backend unit & integration tests and clippy lint
+# Full Rust backend unit & integration tests, 189-rule self-audit, and clippy lint
 cargo test --locked
+cargo run --quiet --locked -- audit --json
 cargo clippy --all-targets --locked -- -D warnings
 
 # Python benchmark & documentation contract tests

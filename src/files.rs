@@ -108,14 +108,12 @@ pub fn find<'a>(
     }
     let is_fuzzy_eligible = normalized_glob.len() >= 2
         && !normalized_glob.contains(['*', '?', '[', ']', '{', '}', '/', '\\', '.']);
+    const MAX_FUZZY_BACKUP: usize = 4_096;
     let mut fuzzy_backup: Vec<&'a str> = Vec::new();
     let mut matches: Vec<&'a str> = Vec::with_capacity(request.limit.min(256));
     for candidate in candidates {
         if !crate::query::path_matches_str(candidate, &prefixes) {
             continue;
-        }
-        if is_fuzzy_eligible {
-            fuzzy_backup.push(candidate);
         }
         let matched = if let Some(suffix) = ext_suffix {
             candidate.ends_with(suffix)
@@ -140,7 +138,12 @@ pub fn find<'a>(
             glob.is_match(path) || path.file_name().is_some_and(|name| glob.is_match(name))
         };
         if matched {
+            if !fuzzy_backup.is_empty() {
+                fuzzy_backup.clear();
+            }
             matches.push(candidate);
+        } else if is_fuzzy_eligible && matches.is_empty() && fuzzy_backup.len() < MAX_FUZZY_BACKUP {
+            fuzzy_backup.push(candidate);
         }
     }
     if matches.is_empty() && is_fuzzy_eligible {

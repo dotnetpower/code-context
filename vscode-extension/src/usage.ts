@@ -1076,7 +1076,7 @@ export class UsageSummary {
       deltaSavedTokens = flatSaved + (event.turnCompressed === true ? 1200 : 0);
       deltaSavedAic = flatSaved * 0.0004 + (event.turnCompressed === true ? 3.25 : 0);
       deltaSavedSecs = (event.turnCompressed === true ? 4.5 : (flatSaved > 0 ? 0.08 : 0)) + flatSaved / 200_000;
-      if (typeof event.deliveredChars === 'number' && event.deliveredChars > 0) {
+      if (typeof event.deliveredChars === 'number' && Number.isFinite(event.deliveredChars) && event.deliveredChars > 0) {
         this.recordPayload(event.operation, event.deliveredChars, false);
       }
       if (event.turnCompressed === true) {

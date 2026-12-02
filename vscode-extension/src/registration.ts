@@ -94,7 +94,8 @@ export async function autoRegisterWorkspaceFolders(
 ): Promise<string[]> {
   const run = (): Promise<string[]> => performAutomaticRegistration(bridge, output, state, folders);
   const operation = registrationQueue.then(run, run);
-  registrationQueue = operation;
+  // Release resolved array references & swallow tail rejections on the internal queue spine.
+  registrationQueue = operation.then(() => [], () => []);
   return operation;
 }
 

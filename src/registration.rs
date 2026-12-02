@@ -405,8 +405,12 @@ fn worktrees(parent: &Path) -> Result<Vec<PathBuf>> {
     for line in output.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
             let path = PathBuf::from(path);
-            if !path.is_absolute() || path.to_string_lossy().contains(['\r', '\n', '"']) {
-                return Err(invalid("unsupported Git worktree path encoding").into());
+            let path_str = path.to_string_lossy();
+            if !path.is_absolute()
+                || path_str.contains(['\r', '\n', '"'])
+                || !crate::worktree_guard::is_safe_worktree_path(&path_str)
+            {
+                return Err(invalid("unsupported or unsafe Git worktree path encoding").into());
             }
 
             roots.push(path);

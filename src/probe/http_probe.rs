@@ -1,3 +1,4 @@
+
 use super::image_probe;
 use super::json_probe::{
     JsonSummary, QueryFilters, parse_json_tolerant, summarize_parsed_value,
@@ -68,6 +69,9 @@ pub fn validate_http_url(url: &str) -> Result<(&str, &str)> {
     }
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(invalid("URL must not contain whitespace or control characters").into());
+    }
+    if !crate::security_guards::validate_http_url_safe(trimmed) {
+        return Err(invalid("URL rejected: require http(s):// with valid host and no embedded credentials").into());
     }
     let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         ("https", r)
@@ -246,28 +250,7 @@ fn strip_sensitive_redirect_headers(headers: &[(String, String)]) -> Vec<(String
 }
 
 pub(crate) fn is_non_public_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let oct = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_non_public_ip(std::net::IpAddr::V4(mapped));
-            }
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (seg0 & 0xfe00) == 0xfc00
-                || (seg0 & 0xffc0) == 0xfe80
-        }
-    }
+    crate::security_guards::is_blocked_ssrf_ip(ip)
 }
 
 fn split_authority_host_port(authority: &str, default_port: u16) -> (&str, u16) {
@@ -428,14 +411,21 @@ fn fetch_via_rust_tcp(
     let mut initial_is_non_public = false;
     let timeout = Duration::from_secs(timeout_secs.clamp(1, 60));
 
-    for _hop in 0..=5 {
+    for hop in 0..=5u32 {
         let (scheme, rest) = validate_http_url(&current_url)?;
         if scheme != "http" {
             let next_auth = rest.split(['/', '?', '#']).next().unwrap_or("");
-            if let Some(ref orig) = initial_authority {
+            let strip_auth = if let Some(ref orig) = initial_authority {
                 enforce_safe_redirect_hop(initial_is_non_public, orig, next_auth, 443)?;
-            }
-            let safe_headers = strip_sensitive_redirect_headers(&cur_headers);
+                crate::security_guards::should_strip_auth_on_redirect("http", orig, scheme, next_auth, hop, 5)
+            } else {
+                true
+            };
+            let safe_headers = if strip_auth {
+                strip_sensitive_redirect_headers(&cur_headers)
+            } else {
+                cur_headers.clone()
+            };
             return fetch_via_curl(
                 &current_url,
                 &cur_method,
@@ -1424,5 +1414,18 @@ mod ssrf_and_dualstack_tests {
             is_ip_literal: false,
         };
         assert_eq!(format_curl_resolve_pin(&local_hop), None);
+    }
+}
+
+#[cfg(test)]
+mod ssrf_extended_range_tests {
+    use super::*;
+
+    #[test]
+    fn extended_special_use_ipv4_and_ipv6_ranges_are_blocked() {
+        assert!(is_non_public_ip("198.18.0.1".parse().unwrap()));
+        assert!(is_non_public_ip("64:ff9b::1".parse().unwrap()));
+        assert!(is_non_public_ip("240.0.0.1".parse().unwrap()));
+        assert!(!is_non_public_ip("1.1.1.1".parse().unwrap()));
     }
 }

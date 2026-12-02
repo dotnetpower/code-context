@@ -116,6 +116,7 @@ struct EligibleEntry {
     glob: Option<String>,
     ids: Vec<usize>,
     bytes: usize,
+    owned_bytes: usize,
 }
 
 #[derive(Default)]
@@ -127,6 +128,7 @@ pub struct QueryCache {
     contexts: VecDeque<ContextEntry>,
     context_bytes: usize,
     eligible_cache: VecDeque<EligibleEntry>,
+    eligible_bytes: usize,
 }
 
 impl QueryCache {
@@ -191,6 +193,7 @@ impl QueryCache {
         self.pattern_bytes
             .saturating_add(self.result_bytes)
             .saturating_add(self.context_bytes)
+            .saturating_add(self.eligible_bytes)
             .saturating_add(self.entries.len().saturating_mul(MATCHER_MEMORY_ESTIMATE))
     }
 
@@ -201,6 +204,11 @@ impl QueryCache {
         self.context_bytes = self.contexts.iter().map(|entry| entry.owned_bytes).sum();
         self.eligible_cache
             .retain(|entry| entry.generation == generation);
+        self.eligible_bytes = self
+            .eligible_cache
+            .iter()
+            .map(|entry| entry.owned_bytes)
+            .sum();
     }
 
     pub fn clear_memory(&mut self) {
@@ -211,20 +219,45 @@ impl QueryCache {
         self.contexts.clear();
         self.context_bytes = 0;
         self.eligible_cache.clear();
+        self.eligible_bytes = 0;
     }
 
     fn get_result(&mut self, generation: u64, query: &Query) -> Option<std::sync::Arc<SearchResult>> {
-        let position = self
+        if let Some(position) = self
             .results
             .iter()
-            .position(|entry| entry.generation == generation && &entry.query == query)?;
-        if position + 1 == self.results.len() || self.results.len() < RESULT_CACHE_ENTRIES / 2 {
-            return Some(self.results[position].result.clone());
+            .position(|entry| entry.generation == generation && &entry.query == query)
+        {
+            if position + 1 == self.results.len() || self.results.len() < RESULT_CACHE_ENTRIES / 2 {
+                return Some(self.results[position].result.clone());
+            }
+            let entry = self.results.remove(position)?;
+            let result = entry.result.clone();
+            self.results.push_back(entry);
+            return Some(result);
         }
-        let entry = self.results.remove(position)?;
-        let result = entry.result.clone();
-        self.results.push_back(entry);
-        Some(result)
+        // Subset-limit cache hit: reuse a cached superset result with identical filter criteria.
+        let superset_pos = self.results.iter().position(|entry| {
+            entry.generation == generation
+                && entry.query.pattern == query.pattern
+                && entry.query.regex == query.regex
+                && entry.query.ignore_case == query.ignore_case
+                && entry.query.paths == query.paths
+                && entry.query.glob == query.glob
+                && entry.query.max_matches_per_file == query.max_matches_per_file
+                && entry.query.limit > query.limit
+        })?;
+        let cached = &self.results[superset_pos].result;
+        if cached.matches.len() <= query.limit && !cached.truncated {
+            return Some(cached.clone());
+        }
+        let sliced = SearchResult {
+            matches: cached.matches.iter().take(query.limit).cloned().collect(),
+            total_matches: cached.total_matches,
+            truncated: cached.truncated || cached.matches.len() > query.limit,
+            consistency: cached.consistency.clone(),
+        };
+        Some(std::sync::Arc::new(sliced))
     }
 
     fn put_result(&mut self, generation: u64, query: Query, result: std::sync::Arc<SearchResult>) {
@@ -507,15 +540,26 @@ fn search_internal(
             ids.sort_unstable();
             let bytes = resident.candidate_bytes(&ids);
             if query.paths.len() <= 8 {
-                if cache.eligible_cache.len() >= ELIGIBLE_CACHE_ENTRIES {
-                    cache.eligible_cache.pop_front();
+                if cache.eligible_cache.len() >= ELIGIBLE_CACHE_ENTRIES
+                    && let Some(evicted) = cache.eligible_cache.pop_front()
+                {
+                    cache.eligible_bytes = cache.eligible_bytes.saturating_sub(evicted.owned_bytes);
                 }
+                let entry_paths = query.paths.clone();
+                let entry_glob = query.glob.clone();
+                let entry_ids = ids.clone();
+                let owned_bytes = entry_paths.iter().map(String::capacity).sum::<usize>()
+                    + entry_glob.as_ref().map_or(0, String::capacity)
+                    + entry_ids.capacity() * std::mem::size_of::<usize>()
+                    + std::mem::size_of::<EligibleEntry>();
+                cache.eligible_bytes = cache.eligible_bytes.saturating_add(owned_bytes);
                 cache.eligible_cache.push_back(EligibleEntry {
                     generation: resident.stats.generation,
-                    paths: query.paths.clone(),
-                    glob: query.glob.clone(),
-                    ids: ids.clone(),
+                    paths: entry_paths,
+                    glob: entry_glob,
+                    ids: entry_ids,
                     bytes,
+                    owned_bytes,
                 });
             }
             (ids, bytes)
@@ -1974,6 +2018,12 @@ fn validate(query: &Query) -> Result<()> {
         )
         .into());
     }
+    if query.regex && crate::query_rewrite::has_redos_nested_quantifier(&query.pattern) {
+        return Err(invalid(
+            "regex pattern rejected: nested quantifier ReDoS risk detected",
+        )
+        .into());
+    }
     Ok(())
 }
 
@@ -2388,11 +2438,12 @@ fn parallel_workers(candidate_bytes: usize, files: usize, line_prefilter: bool) 
     if line_prefilter || candidate_bytes < 8 * 1024 * 1024 || files < 128 {
         return 1;
     }
-    std::thread::available_parallelism()
+    let max_workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
         .min(8)
-        .min(files)
+        .min(files);
+    crate::perf_scheduler::adaptive_worker_count(candidate_bytes, 4 * 1024 * 1024, max_workers, 0)
 }
 
 fn truncate(value: &str, limit: usize) -> String {

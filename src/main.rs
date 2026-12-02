@@ -81,6 +81,11 @@ enum Action {
     Sync,
     Status,
     Doctor,
+    /// Run the built-in 22-rule red-team self-audit engine (probes + contracts + BPE security).
+    Audit {
+        #[arg(long)]
+        json: bool,
+    },
     Coverage,
     Probe {
         #[command(subcommand)]
@@ -223,6 +228,16 @@ fn run() -> Result<()> {
         Action::SharedMcp => return shared_mcp::serve_stdio(),
         Action::NativeBridge => return daemon::native_bridge(io::stdin().lock(), io::stdout().lock()),
         Action::Doctor => return print(&code_context::diagnostics::doctor(&args.root)?),
+        Action::Audit { json } => {
+            let repo_root = args.root.join("Cargo.toml").is_file().then_some(args.root.as_path());
+            let report = code_context::audit::run_self_audit(repo_root);
+            if *json {
+                return print(&serde_json::to_value(&report)?);
+            }
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(code_context::audit::format_self_audit_text(&report).as_bytes())?;
+            return Ok(());
+        }
         Action::Coverage => return print(&code_context::diagnostics::coverage()?),
         Action::Probe { command } => return write_probe_output(command),
         Action::Journal { command } => {

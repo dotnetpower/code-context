@@ -29,6 +29,9 @@ export function normalizeSocketPath(configured: string): string {
   if (value.length === 0) {
     return defaultSocketPath();
   }
+  if (/[\0\r\n]/u.test(value)) {
+    throw new Error('codeContextNative.socketPath must not contain control characters.');
+  }
   if (value.startsWith('~/')) {
     return join(homedir(), value.slice(2));
   }
@@ -203,11 +206,17 @@ export async function connectNativeTransport(
       clearTimeout(resources.timer);
       resources.listener?.dispose();
       socket.off('error', onError);
+      socket.off('connect', onConnect);
     };
     const onError = (error: Error): void => {
       cleanup();
       socket.destroy();
       rejectConnect(error);
+    };
+    const onConnect = (): void => {
+      cleanup();
+      socket.setNoDelay(true);
+      resolveConnect(socket);
     };
     resources.timer = setTimeout(() => {
       onError(new Error(`Timed out connecting to ${settings.socketPath}`));
@@ -216,11 +225,7 @@ export async function connectNativeTransport(
       onError(new RequestCancelledError());
     });
     socket.once('error', onError);
-    socket.once('connect', () => {
-      cleanup();
-      socket.setNoDelay(true);
-      resolveConnect(socket);
-    });
+    socket.once('connect', onConnect);
   });
 }
 

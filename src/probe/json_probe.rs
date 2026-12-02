@@ -394,7 +394,11 @@ pub fn compact_sample_value(val: &Value, depth: usize) -> Value {
                     out.insert(k.clone(), compact_sample_value(v, depth + 1));
                 }
             }
-            Value::Object(out)
+            let mut compacted = Value::Object(out);
+            if depth > 0 {
+                crate::token_compressor::prune_sparse_json_fields(&mut compacted);
+            }
+            compacted
         }
         other => other.clone(),
     }
@@ -736,6 +740,9 @@ pub fn summarize_parsed_value(
 /// Cleans Copilot host offload headers or trailing `CCTX_TRACE` footers so `/tmp/*-copilot-tool-output-*.txt` parses cleanly.
 pub fn parse_json_tolerant(raw: &str) -> std::result::Result<Value, serde_json::Error> {
     let trimmed = strip_trace_footer(raw.trim().trim_start_matches('\u{feff}'));
+    if crate::security_guards::exceeds_json_depth_limit(trimmed, 128) {
+        return serde_json::from_str::<Value>("");
+    }
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
         return Ok(val);
     }

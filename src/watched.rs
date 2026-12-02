@@ -903,6 +903,8 @@ impl Watched {
         self.cached_workspace = None;
         self.watcher_policy = None;
         self.read_policy = None;
+        self.file_read_streaks.clear();
+        self.recent_read_history.clear();
     }
 
     fn is_watcher_candidate(&mut self, name: &str) -> Result<bool> {
@@ -1206,7 +1208,9 @@ impl Watched {
                         }
                         directories.insert(path.to_path_buf(), true);
                     } else if !self.stamps.contains_key(name) {
-                        if !self.is_watcher_candidate(name)? {
+                        if crate::watcher_coalesce::is_editor_temp_noise(name)
+                            || !self.is_watcher_candidate(name)?
+                        {
                             continue;
                         }
                         Self::record_affected_directory(
@@ -1257,7 +1261,9 @@ impl Watched {
                 if current_stamp.as_ref().is_ok_and(|s| s.length == 0)
                     && self.stamps.get(name).is_some_and(|old| old.length > 0)
                 {
-                    std::thread::sleep(Duration::from_millis(2));
+                    let settle_ms =
+                        crate::perf_scheduler::adaptive_debounce_ms(changed.len(), 2, 12);
+                    std::thread::sleep(Duration::from_millis(settle_ms));
                     current_stamp = stamp(&target_path);
                 }
                 match current_stamp {
@@ -2022,6 +2028,17 @@ impl Watched {
                 let regex_hint = result.search.total_matches == 0 && regex_hint_needed;
                 let freshness = self.freshness_ref("sha256", regex_hint);
                 if compact {
+                    // Record non-trivial returned context snippets so an immediate duplicate `code_read`
+                    // on the same unchanged lines gets OVERLAP_READ dedup instead of re-sending them.
+                    let mut approx_bytes = 512usize;
+                    for s in &result.snippets {
+                        let line_bytes: usize = s.lines.iter().map(|l| l.len() + 4).sum();
+                        approx_bytes = approx_bytes.saturating_add(80 + s.path.len() + line_bytes);
+                        if approx_bytes <= crate::inline_budget::INLINE_BUDGET && s.lines.len() >= 12
+                        {
+                            self.record_read_history(&s.path, &s.sha256, s.start, s.end);
+                        }
+                    }
                     #[derive(serde::Serialize)]
                     struct WireCompactHit<'a> {
                         path: &'a str,
@@ -2034,9 +2051,17 @@ impl Watched {
                         truncated: bool,
                     }
                     #[derive(serde::Serialize)]
+                    struct WireCompactSnippet<'a> {
+                        path: &'a str,
+                        start: usize,
+                        end: usize,
+                        sha256: &'a str,
+                        lines: &'a [String],
+                    }
+                    #[derive(serde::Serialize)]
                     struct WireCompactContext<'a> {
                         search: WireCompactSearch<'a>,
-                        snippets: &'a [Snippet],
+                        snippets: Vec<WireCompactSnippet<'a>>,
                         freshness: FreshnessRef<'a>,
                     }
                     let matches = result
@@ -2048,13 +2073,24 @@ impl Watched {
                             line: hit.line,
                         })
                         .collect();
+                    let snippets = result
+                        .snippets
+                        .iter()
+                        .map(|s| WireCompactSnippet {
+                            path: s.path.as_str(),
+                            start: s.start,
+                            end: s.end,
+                            sha256: compact_sha(&s.sha256),
+                            lines: &s.lines,
+                        })
+                        .collect();
                     let payload = WireCompactContext {
                         search: WireCompactSearch {
                             matches,
                             total_matches: result.search.total_matches,
                             truncated: result.search.truncated,
                         },
-                        snippets: &result.snippets,
+                        snippets,
                         freshness,
                     };
                     return Ok(Some(serialize_wire_json(
@@ -2272,22 +2308,25 @@ impl Watched {
             }
         }
 
-        // Check response budget without allocating per-line Strings.
+        // Check response budget and compute per-snippet inline byte estimates in a single pass.
         let mut total_bound = 64usize;
         let mut est_wire_bytes = 256usize;
+        let mut per_item_bytes = Vec::with_capacity(planned.len());
         for &(doc_id, start, clamped_end) in &planned {
             let doc = &self.resident.documents[doc_id];
             let mut lines_bound = 0usize;
+            let mut item_bytes = 80 + doc.path.len();
             for line_idx in (start - 1)..clamped_end {
                 let line = doc.line(line_idx);
                 lines_bound += 2 + crate::context::string_bound(line);
-                est_wire_bytes += line.len() + 4;
+                item_bytes = item_bytes.saturating_add(line.len() + 4);
             }
             total_bound += 192
                 + crate::context::string_bound(&doc.path)
                 + crate::context::string_bound(&doc.sha256_hex)
                 + lines_bound;
-            est_wire_bytes += 128;
+            est_wire_bytes = est_wire_bytes.saturating_add(item_bytes + if compact { 16 } else { 64 });
+            per_item_bytes.push(item_bytes);
             if total_bound > crate::workspace::MAX_RESPONSE {
                 return None;
             }
@@ -2333,13 +2372,11 @@ impl Watched {
             std::collections::HashSet::with_capacity(planned.len());
         let mut notices: Vec<Option<String>> = Vec::with_capacity(planned.len());
         let mut approx_bytes = 64usize;
-        for (idx, &(doc_id, start, clamped_end)) in planned.iter().enumerate() {
+        for (idx, (&(doc_id, start, clamped_end), item_bytes)) in
+            planned.iter().zip(per_item_bytes).enumerate()
+        {
             let first_in_call = seen_in_call.insert(doc_id);
             let doc_ref = &self.resident.documents[doc_id];
-            let mut item_bytes = 80 + doc_ref.path.len();
-            for line_idx in (start - 1)..clamped_end {
-                item_bytes = item_bytes.saturating_add(doc_ref.line(line_idx).len() + 4);
-            }
             approx_bytes = approx_bytes.saturating_add(item_bytes);
             let line_count = clamped_end - start + 1;
             let record_history =
@@ -2367,7 +2404,7 @@ impl Watched {
                     path: &doc.path,
                     start,
                     end: clamped_end,
-                    sha256: &doc.sha256_hex,
+                    sha256: compact_sha(&doc.sha256_hex),
                     lines,
                     notice: notice.as_deref(),
                 }
@@ -3290,7 +3327,7 @@ impl Watched {
     }
 
     fn verified_context(
-        &self,
+        &mut self,
         result: &crate::context::ContextResult,
         compact: bool,
     ) -> Result<Value> {
@@ -3298,7 +3335,16 @@ impl Watched {
         if let Some(path) = self.stale_snippet_path_with_workspace(ws.as_ref(), &result.snippets)? {
             return Err(self.stale_search_error(&path).into());
         }
+        drop(ws);
         if compact {
+            let mut approx_bytes = 512usize;
+            for s in &result.snippets {
+                let line_bytes: usize = s.lines.iter().map(|l| l.len() + 4).sum();
+                approx_bytes = approx_bytes.saturating_add(80 + s.path.len() + line_bytes);
+                if approx_bytes <= crate::inline_budget::INLINE_BUDGET && s.lines.len() >= 12 {
+                    self.record_read_history(&s.path, &s.sha256, s.start, s.end);
+                }
+            }
             #[derive(serde::Serialize)]
             struct CompactHit<'a> {
                 path: &'a str,
@@ -3311,9 +3357,17 @@ impl Watched {
                 truncated: bool,
             }
             #[derive(serde::Serialize)]
+            struct CompactSnippet<'a> {
+                path: &'a str,
+                start: usize,
+                end: usize,
+                sha256: &'a str,
+                lines: &'a [String],
+            }
+            #[derive(serde::Serialize)]
             struct CompactContext<'a> {
                 search: CompactSearch<'a>,
-                snippets: &'a [Snippet],
+                snippets: Vec<CompactSnippet<'a>>,
                 freshness: Value,
             }
             let matches = result
@@ -3325,13 +3379,24 @@ impl Watched {
                     line: hit.line,
                 })
                 .collect();
+            let snippets = result
+                .snippets
+                .iter()
+                .map(|s| CompactSnippet {
+                    path: s.path.as_str(),
+                    start: s.start,
+                    end: s.end,
+                    sha256: compact_sha(&s.sha256),
+                    lines: &s.lines,
+                })
+                .collect();
             return Ok(serde_json::to_value(CompactContext {
                 search: CompactSearch {
                     matches,
                     total_matches: result.search.total_matches,
                     truncated: result.search.truncated,
                 },
-                snippets: &result.snippets,
+                snippets,
                 freshness: self.search_freshness("sha256"),
             })?);
         }
@@ -4023,6 +4088,24 @@ impl Watched {
         Ok(())
     }
 
+    fn record_read_history(&mut self, path: &str, sha256: &str, start: usize, end: usize) {
+        if sha256 == "READ_UNAVAILABLE" {
+            return;
+        }
+        let caller = self.active_caller_id;
+        let short_sha = compact_sha(sha256);
+        if self.recent_read_history.iter().any(|(cid, p, h, pst, pen)| {
+            *cid == caller && p == path && compact_sha(h) == short_sha && *pst == start && *pen == end
+        }) {
+            return;
+        }
+        if self.recent_read_history.len() >= 128 {
+            self.recent_read_history.pop_front();
+        }
+        self.recent_read_history
+            .push_back((caller, path.to_owned(), short_sha.to_owned(), start, end));
+    }
+
     fn compute_single_snippet_notice(
         &mut self,
         path: &str,
@@ -4036,12 +4119,8 @@ impl Watched {
         if sha256 == "READ_UNAVAILABLE" {
             return None;
         }
-        let doc = self
-            .resident
-            .paths
-            .get(path)
-            .map(|&id| &self.resident.documents[id]);
-        let total_lines = doc.map_or(end, |d| d.starts.len());
+        let doc_id = self.resident.paths.get(path).copied();
+        let total_lines = doc_id.map_or(end, |id| self.resident.documents[id].starts.len());
         let mut notes = Vec::new();
         if let Some((req_s, req_e, tot)) = clamped_req {
             notes.push(format!(
@@ -4053,34 +4132,73 @@ impl Watched {
             ));
         }
         let caller = self.active_caller_id;
-        let mut overlap_found = None;
+        let req_sha = compact_sha(sha256);
+        let req_len = end.saturating_sub(start).saturating_add(1);
+        let mut overlap_found: Option<(usize, usize, usize, usize, usize)> = None;
         for (cid, p, h, pst, pen) in &self.recent_read_history {
-            if *cid == caller && p == path && h == sha256 {
+            if *cid == caller && p == path && compact_sha(h) == req_sha {
                 let ov_s = start.max(*pst);
                 let ov_e = end.min(*pen);
-                if ov_e >= ov_s && (ov_e - ov_s + 1) >= 20 {
-                    overlap_found = Some((ov_s, ov_e, *pst, *pen));
-                    break;
+                if ov_e >= ov_s {
+                    let ov_len = ov_e - ov_s + 1;
+                    let full_subset = ov_s == start && ov_e == end;
+                    let heavy_partial = ov_len >= 20 || (ov_len >= 16 && ov_len * 3 >= req_len * 2);
+                    if (full_subset && ov_len >= 12) || heavy_partial {
+                        let is_better = overlap_found
+                            .is_none_or(|(_, _, _, _, best_len)| ov_len > best_len);
+                        if is_better {
+                            overlap_found = Some((ov_s, ov_e, *pst, *pen, ov_len));
+                        }
+                    }
                 }
             }
         }
-        if let Some((ov_s, ov_e, pst, pen)) = overlap_found {
+        if let Some((ov_s, ov_e, pst, pen, _)) = overlap_found {
             notes.push(format!(
                 "OVERLAP_READ: lines {ov_s}..{ov_e} already read in {pst}..{pen} (sha256 unchanged); reuse context"
             ));
         }
         if record_history {
-            if self.recent_read_history.len() >= 128 {
-                self.recent_read_history.pop_front();
-            }
-            self.recent_read_history
-                .push_back((caller, path.to_owned(), sha256.to_owned(), start, end));
+            // Only record up to the lines likely delivered within the inline budget (<8KiB),
+            // so lines trimmed into `next_ranges` are never falsely elided as OVERLAP_READ.
+            let delivered_end = if let Some(id) = doc_id
+                && end > start
+            {
+                const SAFE_DELIVERED_BYTES: usize = 6_200;
+                let doc = &self.resident.documents[id];
+                let mut acc = 256usize;
+                let mut last_fit = start;
+                for line_no in start..=end {
+                    let line_cost = doc.line(line_no - 1).len() + 4;
+                    if line_no > start && acc.saturating_add(line_cost) > SAFE_DELIVERED_BYTES {
+                        break;
+                    }
+                    acc = acc.saturating_add(line_cost);
+                    last_fit = line_no;
+                }
+                last_fit
+            } else {
+                end
+            };
+            self.record_read_history(path, sha256, start, delivered_end);
         }
 
         let streak_key = (caller, path.to_owned());
         if self.file_read_streaks.len() >= 256 && !self.file_read_streaks.contains_key(&streak_key)
         {
-            self.file_read_streaks.clear();
+            self.file_read_streaks
+                .retain(|_, (_, _, _, last_at)| last_at.elapsed() <= Duration::from_secs(300));
+            if self.file_read_streaks.len() >= 256 {
+                let mut oldest: Vec<((u64, String), Instant)> = self
+                    .file_read_streaks
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.3))
+                    .collect();
+                oldest.sort_unstable_by_key(|(_, ts)| *ts);
+                for (k, _) in oldest.into_iter().take(128) {
+                    self.file_read_streaks.remove(&k);
+                }
+            }
         }
         let now_inst = Instant::now();
         let streak = if is_batch_call {
@@ -4107,8 +4225,9 @@ impl Watched {
         if streak >= 2
             && end < total_lines
             && total_lines > 120
-            && let Some(doc) = doc
+            && let Some(id) = doc_id
         {
+            let doc = &self.resident.documents[id];
             let outline = extract_unread_outline(doc, end, 10);
             if !outline.is_empty() {
                 notes.push(format!(
@@ -4121,8 +4240,9 @@ impl Watched {
             && start <= 5
             && end < total_lines
             && total_lines > 120
-            && let Some(doc) = doc
+            && let Some(id) = doc_id
         {
+            let doc = &self.resident.documents[id];
             let outline = extract_unread_outline(doc, end, 8);
             if !outline.is_empty() {
                 notes.push(format!(
@@ -4215,8 +4335,16 @@ impl Watched {
             ) {
                 obj.insert("notice".into(), Value::String(joined));
             }
+            if sha256.len() == 64 {
+                obj.insert("sha256".into(), Value::String(compact_sha(&sha256).to_owned()));
+            }
         }
     }
+}
+
+#[inline]
+fn compact_sha(sha: &str) -> &str {
+    if sha.len() == 64 { &sha[..12] } else { sha }
 }
 
 fn is_zero_capped(value: &usize) -> bool {
@@ -4282,7 +4410,7 @@ fn extract_unread_outline(
         "interface ",
         "## ",
     ];
-    let mut out = Vec::new();
+    let mut entries = Vec::new();
     let total = doc.starts.len();
     for idx in from_line_1based..total {
         let trimmed = doc.line(idx).trim_start();
@@ -4294,14 +4422,27 @@ fn extract_unread_outline(
                 .trim();
             let compact_head: String = head.chars().take(48).collect();
             if !compact_head.is_empty() {
-                out.push(format!("L{}:{}", idx + 1, compact_head));
-                if out.len() >= max_items {
+                entries.push(crate::doc_outline::OutlineEntry {
+                    line: idx + 1,
+                    label: compact_head,
+                });
+                if entries.len() >= max_items {
                     break;
                 }
             }
         }
     }
-    out
+    let formatted = crate::doc_outline::format_compact_outline(&entries, 512);
+    if formatted.is_empty() {
+        return Vec::new();
+    }
+    formatted
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(", ")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn looks_like_unintended_literal_regex(pattern: &str, regex: bool) -> bool {

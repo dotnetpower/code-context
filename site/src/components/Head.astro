@@ -93,9 +93,9 @@ const filteredHead = head.filter((item) => {
 
 const verifiedDateStr = data.verified instanceof Date && !Number.isNaN(data.verified.valueOf())
   ? data.verified.toISOString().slice(0, 10)
-  : "2026-11-14";
+  : "2026-12-02";
 const publishedIso = `${verifiedDateStr}T00:00:00Z`;
-const modifiedIso = "2026-11-16T03:00:00Z";
+const modifiedIso = "2026-12-02T00:00:00Z";
 
 const orgNode = {
   "@type": "Organization",
@@ -154,7 +154,7 @@ const softwareNode = {
     "Fast local file discovery, trigram-indexed source search, smart block-clamped context cache, declarative probes (pctx), and compaction continuity journal for AI coding agents.",
   applicationCategory: "DeveloperApplication",
   operatingSystem: "Linux, Windows, WSL, SSH",
-  softwareVersion: "0.26.4",
+  softwareVersion: "0.27.0",
   url: SITE_ROOT_URL,
   downloadUrl: "https://marketplace.visualstudio.com/items?itemName=dotnetpower.code-context-native",
   codeRepository: "https://github.com/dotnetpower/code-context",

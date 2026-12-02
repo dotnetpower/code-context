@@ -122,6 +122,8 @@ fn inspect_png(label: &str, data: &[u8], header_only: bool) -> Result<ImageInfo>
     if width == 0 || height == 0 {
         return Err(invalid(format!("zero-dimension PNG in {label}")).into());
     }
+    let header_only = header_only
+        || crate::security_guards::is_image_pixel_bomb(width, height, 65_536, 64_000_000);
 
     let (color_name, channels, has_alpha_type) = match color_type {
         0 => ("Grayscale", 1usize, false),
@@ -462,6 +464,10 @@ fn inspect_jpeg(label: &str, data: &[u8]) -> Result<ImageInfo> {
                 4 => format!("CMYK/{precision}b"),
                 other => format!("{other}ch/{precision}b"),
             };
+            let mut flags = Vec::new();
+            if crate::security_guards::is_image_pixel_bomb(width, height, 65_536, 64_000_000) {
+                flags.push("pixel_bomb_dimensions".to_string());
+            }
             return Ok(ImageInfo {
                 path: label.to_string(),
                 format: "JPEG",
@@ -473,7 +479,7 @@ fn inspect_jpeg(label: &str, data: &[u8]) -> Result<ImageInfo> {
                 view_box: None,
                 svg_elements: None,
                 exposure: None,
-                flags: Vec::new(),
+                flags,
             });
         }
         i += seg_len;
@@ -515,6 +521,10 @@ fn inspect_webp(label: &str, data: &[u8]) -> Result<ImageInfo> {
         }
         _ => return Err(invalid(format!("unsupported WebP chunk in {label}")).into()),
     };
+    let mut flags = Vec::new();
+    if crate::security_guards::is_image_pixel_bomb(width, height, 65_536, 64_000_000) {
+        flags.push("pixel_bomb_dimensions".to_string());
+    }
     Ok(ImageInfo {
         path: label.to_string(),
         format: "WebP",
@@ -526,7 +536,7 @@ fn inspect_webp(label: &str, data: &[u8]) -> Result<ImageInfo> {
         view_box: None,
         svg_elements: None,
         exposure: None,
-        flags: Vec::new(),
+        flags,
     })
 }
 
@@ -536,6 +546,10 @@ fn inspect_gif(label: &str, data: &[u8]) -> Result<ImageInfo> {
     }
     let width = u16::from_le_bytes([data[6], data[7]]) as u32;
     let height = u16::from_le_bytes([data[8], data[9]]) as u32;
+    let mut flags = Vec::new();
+    if crate::security_guards::is_image_pixel_bomb(width, height, 65_536, 64_000_000) {
+        flags.push("pixel_bomb_dimensions".to_string());
+    }
     Ok(ImageInfo {
         path: label.to_string(),
         format: "GIF",
@@ -547,7 +561,7 @@ fn inspect_gif(label: &str, data: &[u8]) -> Result<ImageInfo> {
         view_box: None,
         svg_elements: None,
         exposure: None,
-        flags: Vec::new(),
+        flags,
     })
 }
 
@@ -568,6 +582,9 @@ fn inspect_svg(label: &str, text: &str, byte_len: usize) -> Result<ImageInfo> {
 
     let mut vb_dims: Option<(u32, u32)> = None;
     let mut flags = Vec::new();
+    if crate::security_guards::detect_svg_security_threat(text) {
+        flags.push("SVG_SECURITY_THREAT".to_string());
+    }
     if let Some(ref vb) = view_box {
         let nums: Vec<f64> = vb
             .split(|c: char| c.is_whitespace() || c == ',')

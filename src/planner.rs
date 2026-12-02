@@ -34,6 +34,15 @@ impl CandidateExpr {
         }
     }
 
+    fn selectivity_rank(&self) -> (u8, usize) {
+        match self {
+            Self::Literal(bytes) => (0, usize::MAX - bytes.len().min(usize::MAX - 1)),
+            Self::ByteClasses(pos) => (1, usize::MAX - pos.len().min(usize::MAX - 1)),
+            Self::And(children) => (2, children.len()),
+            Self::Or(children) => (3, children.len()),
+        }
+    }
+
     pub(crate) fn evaluate(&self, resident: &Resident) -> CandidateEvaluation {
         match self {
             Self::Literal(bytes) => CandidateEvaluation {
@@ -47,21 +56,29 @@ impl CandidateExpr {
                 set_operations: 0,
             },
             Self::And(children) => {
-                let mut parts: Vec<_> = children
-                    .iter()
-                    .map(|part| part.evaluate(resident))
-                    .collect();
-                let posting_lookups = parts.iter().map(|part| part.posting_lookups).sum();
-                let mut set_operations = parts.iter().map(|part| part.set_operations).sum();
-                parts.sort_unstable_by_key(|part| part.ids.len());
-                let mut iter = parts.into_iter();
-                let Some(first) = iter.next() else {
+                if children.is_empty() {
                     return CandidateEvaluation::default();
-                };
+                }
+                let mut order: Vec<usize> = (0..children.len()).collect();
+                order.sort_unstable_by_key(|&idx| children[idx].selectivity_rank());
+                let mut iter = order.into_iter();
+                let first_idx = iter.next().expect("nonempty and children");
+                let first = children[first_idx].evaluate(resident);
+                let mut posting_lookups = first.posting_lookups;
+                let mut set_operations = first.set_operations;
                 let mut ids = first.ids;
-                for part in iter {
+                if ids.is_empty() {
+                    return CandidateEvaluation {
+                        ids,
+                        posting_lookups,
+                        set_operations,
+                    };
+                }
+                for idx in iter {
+                    let part = children[idx].evaluate(resident);
+                    posting_lookups += part.posting_lookups;
+                    set_operations += part.set_operations + 1;
                     intersect_in_place(&mut ids, &part.ids);
-                    set_operations += 1;
                     if ids.is_empty() {
                         break;
                     }
@@ -577,6 +594,42 @@ fn simplify_group(mut children: Vec<CandidateExpr>, and: bool) -> CandidateExpr 
     }
 }
 
+#[inline]
+fn gallop_find_usize(slice: &[usize], target: usize) -> std::result::Result<usize, usize> {
+    let len = slice.len();
+    if len == 0 || slice[0] >= target {
+        return if len > 0 && slice[0] == target {
+            Ok(0)
+        } else {
+            Err(0)
+        };
+    }
+    if len <= 16 {
+        let mut idx = 1usize;
+        while idx < len && slice[idx] < target {
+            idx += 1;
+        }
+        return if idx < len && slice[idx] == target {
+            Ok(idx)
+        } else {
+            Err(idx)
+        };
+    }
+    let mut lo = 0usize;
+    let mut step = 1usize;
+    let mut hi = 1usize;
+    while hi < len && slice[hi] < target {
+        lo = hi;
+        step <<= 1;
+        hi = hi.saturating_add(step);
+    }
+    let end = hi.min(len);
+    match slice[lo..end].binary_search(&target) {
+        Ok(rel) => Ok(lo + rel),
+        Err(rel) => Err(lo + rel),
+    }
+}
+
 fn intersect_in_place(left: &mut Vec<usize>, right: &[usize]) {
     if left.is_empty()
         || right.is_empty()
@@ -602,11 +655,11 @@ fn intersect_in_place(left: &mut Vec<usize>, right: &[usize]) {
         });
         return;
     }
-    left.retain(|id| {
+    left.retain(|&id| {
         if cursor.is_empty() {
             return false;
         }
-        match cursor.binary_search(id) {
+        match gallop_find_usize(cursor, id) {
             Ok(pos) => {
                 cursor = &cursor[pos + 1..];
                 true

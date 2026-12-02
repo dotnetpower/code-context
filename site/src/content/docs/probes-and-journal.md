@@ -2,7 +2,7 @@
 title: "Zero-Schema Probes (pctx), Journal & Formula Prompts"
 description: "Use pctx to inspect JSON, APIs, tables, images, and logs; preserve compact continuity with cctx journal and compile formula prompts."
 category: tools
-verified: 2026-11-14
+verified: 2026-12-02
 sidebar:
   order: 4
 ---
@@ -57,9 +57,9 @@ cctx --root /path/to/project journal hook-config
 
 ---
 
-## 3. BPE-Aligned Formula Prompts (`cctx prompt`)
+## 3. BPE-Aligned Formula Prompts & Session-Adaptive Builder (`cctx prompt`)
 
-Verbose prose instructions in `AGENTS.md`, `CLAUDE.md`, MCP descriptions, and subagent definitions get re-tokenized on every single turn. `cctx prompt` compiles agent instructions and user task prompts into compact, BPE-aligned symbolic specs while preserving domain nouns and safety invariants:
+Verbose prose instructions in `AGENTS.md`, `CLAUDE.md`, MCP descriptions, and subagent definitions get re-tokenized on every single turn. `cctx prompt` compiles agent instructions and user task prompts into compact, BPE-aligned symbolic specs while preserving domain nouns and safety invariants—and can learn safe, corpus-specific merges from local Copilot session logs:
 
 ```sh
 # Render BPE-aligned formula instructions (-63.1% tokens: 2,048 -> 756 tok)
@@ -67,8 +67,27 @@ cctx --root /path/to/project prompt --style formula --target instructions
 
 # Compress an English or Korean task prompt while preserving technical identifiers
 cctx prompt --compress "Analyze planner.rs and fix case-insensitive regex fallback" --json
+
+# Build, inspect, and self-audit a session-adaptive BPE profile across Linux, WSL, and Windows
+cctx prompt build-bpe --window 7d --if-needed
+cctx prompt bpe-status
+cctx prompt bpe-audit
+
+# Patch local VS Code / Copilot SDK subagent YAML definitions (@microsoft/copilot-sdk-* & @github/copilot-sdk-*)
+python3 scripts/configure_subagents.py --style formula
 ```
 
-Supported `--target` outputs include `instructions`, `mcp`, `subagent-yaml`, `subagent-md`, and `claude-md`.
+Supported `--target` outputs include `instructions`, `mcp`, `subagent-yaml`, `subagent-md`, `claude-md`, and `codex-agents-md`.
+
+---
+
+## 4. Built-In 189-Rule Self-Audit (`cctx audit`)
+
+Verify every runtime security guard, inline budget contract, BPE safety boundary, and live kernel hotpath wiring in one command:
+
+```sh
+cctx audit
+cctx audit --json
+```
 
 Continue to [Benchmarks & Token Suites](../benchmarks/) for the full experimental methodology and confidence intervals.

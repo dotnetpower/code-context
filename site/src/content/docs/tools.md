@@ -2,7 +2,7 @@
 title: "7 Native VS Code & MCP Tools"
 description: "Reference for 7 native VS Code and MCP tools: context, grep, read, files, status, sync, and workspaces, with inline budgets and document anchors."
 category: tools
-verified: 2026-11-14
+verified: 2026-12-02
 sidebar:
   order: 3
 ---

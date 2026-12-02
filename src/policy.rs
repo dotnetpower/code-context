@@ -39,6 +39,9 @@ impl Default for MemoryPolicy {
 
 impl MemoryPolicy {
     pub fn validate(&self) -> Result<(), &'static str> {
+        if self.max_unique_trigrams_per_file > self.max_unique_trigrams {
+            return Err("max_unique_trigrams_per_file cannot exceed max_unique_trigrams");
+        }
         if self.max_files == 0
             || self.max_source_bytes == 0
             || self.max_file_bytes == 0
@@ -59,5 +62,23 @@ impl MemoryPolicy {
             return Err("max_staged_bytes cannot exceed max_source_bytes");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod policy_invariant_tests {
+    use super::*;
+
+    #[test]
+    fn per_file_trigram_limit_cannot_exceed_aggregate_limit() {
+        let mut bad = MemoryPolicy::default();
+        bad.max_unique_trigrams_per_file = bad.max_unique_trigrams + 1;
+        assert!(bad.validate().is_err());
+        let small_files = MemoryPolicy {
+            max_files: 500,
+            ..Default::default()
+        };
+        assert!(small_files.validate().is_ok());
+        assert!(MemoryPolicy::default().validate().is_ok());
     }
 }

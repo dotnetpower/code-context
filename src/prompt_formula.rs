@@ -97,6 +97,17 @@ pub enum TokenizerProfile {
         alias = "claude"
     )]
     Claude47,
+    /// Google Gemini 4 (Neon/Carbon/Hydrogen/Argon) 256k SentencePiece profile (1-digit splits, ~0.85 tok/Hangul syllable).
+    #[value(
+        name = "gemini-4",
+        alias = "gemini4",
+        alias = "gemini",
+        alias = "gemini-4-neon",
+        alias = "gemini-4-carbon",
+        alias = "gemini-4-hydrogen",
+        alias = "gemini-4-argon"
+    )]
+    Gemini4,
 }
 
 impl TokenizerProfile {
@@ -105,12 +116,25 @@ impl TokenizerProfile {
             Self::O200k => "o200k",
             Self::Claude46 => "claude-4-6",
             Self::Claude47 => "claude-4-7",
+            Self::Gemini4 => "gemini-4",
+        }
+    }
+
+    pub fn parse_exact(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "o200k" => Some(Self::O200k),
+            "claude-4-6" => Some(Self::Claude46),
+            "claude-4-7" => Some(Self::Claude47),
+            "gemini-4" => Some(Self::Gemini4),
+            _ => None,
         }
     }
 
     pub fn for_model(model: &str) -> Self {
         let lower = model.to_ascii_lowercase();
-        if lower.contains("claude-4-7")
+        if lower.contains("gemini") {
+            Self::Gemini4
+        } else if lower.contains("claude-4-7")
             || lower.contains("claude-4.7")
             || lower.contains("claude47")
             || lower.contains("opus-4-7")
@@ -195,7 +219,7 @@ pub fn estimate_bpe_tokens_for(text: &str, profile: TokenizerProfile) -> usize {
                 }
             }
             match profile {
-                TokenizerProfile::O200k => {
+                TokenizerProfile::O200k | TokenizerProfile::Gemini4 => {
                     if case_splits > 0 {
                         let segs = case_splits + 1;
                         let extra = if len > segs * 8 { segs } else { 0 };
@@ -242,29 +266,34 @@ pub fn estimate_bpe_tokens_for(text: &str, profile: TokenizerProfile) -> usize {
                 }
             }
             let group = match profile {
+                TokenizerProfile::Gemini4 => 1, // Gemini SentencePiece tokenizes digits 1-by-1
                 TokenizerProfile::Claude47 => 2,
                 _ => 3,
             };
             quarter_tokens += 4 * len.div_ceil(group);
         } else if ch.is_ascii_punctuation() {
-            let mut run = String::from(ch);
+            let mut buf = [0u8; 4];
+            buf[0] = ch as u8;
+            let mut run_len = 1usize;
             while let Some(&next) = chars.peek() {
-                if next.is_ascii_punctuation() && run.len() < 4 {
-                    run.push(next);
+                if next.is_ascii_punctuation() && run_len < 4 {
+                    buf[run_len] = next as u8;
+                    run_len += 1;
                     chars.next();
                 } else {
                     break;
                 }
             }
-            let base = match run.as_str() {
+            let run = std::str::from_utf8(&buf[..run_len]).unwrap_or("");
+            let base = match run {
                 "->" | "=>" | "<=>" | "<=" | ">=" | "!=" | "==" | ".." | "..." | "--" | "::"
                 | "//" | "/*" | "*/" | "**" | "||" | "&&" => 4,
                 "," | "." | ":" | ";" | "_" | "-" | "/" => 3,
-                _ if run.len() == 1 => 4,
-                _ => 3 * run.len(),
+                _ if run_len == 1 => 4,
+                _ => 3 * run_len,
             };
             quarter_tokens += match profile {
-                TokenizerProfile::Claude47 => base + usize::from(run.len() >= 2),
+                TokenizerProfile::Claude47 => base + usize::from(run_len >= 2),
                 _ => base,
             };
         } else if ('\u{AC00}'..='\u{D7A3}').contains(&ch) {
@@ -277,10 +306,11 @@ pub fn estimate_bpe_tokens_for(text: &str, profile: TokenizerProfile) -> usize {
                     break;
                 }
             }
-            // Hangul syllable density varies across BPE vocabularies:
-            // o200k (~0.75 tok/syl), Claude 4.6 (~0.95 tok/syl), Claude 4.7 (~1.20 tok/syl).
+            // Hangul syllable density varies across BPE/SentencePiece vocabularies:
+            // o200k (~0.75 tok/syl), Gemini 4 (~0.85 tok/syl), Claude 4.6 (~0.95 tok/syl), Claude 4.7 (~1.20 tok/syl).
             quarter_tokens += match profile {
                 TokenizerProfile::O200k => syllables * 3,
+                TokenizerProfile::Gemini4 => (syllables * 17).div_ceil(5),
                 TokenizerProfile::Claude46 => (syllables * 19).div_ceil(5),
                 TokenizerProfile::Claude47 => (syllables * 24).div_ceil(5),
             };
@@ -320,12 +350,13 @@ Dispatch:\n\
 - filename|glob(!content) => code_files / #cctxNativeFiles (glob=G) ; content(a|b=>regex=true) => code_grep / #cctxNativeGrep (max_matches_per_file:1..64)\n\
 - range|anchor(path:line,path#Lstart-Lend,doc.md#slug,@/) => code_read / #cctxNativeRead (<=150L,<8KiB; >150=>page=true->next_ranges->complete=true)\n\
 - Swap: view|read_file=>code_read/#cctxNativeRead ; rg|grep=>code_grep/#cctxNativeGrep ; glob|find=>code_files/#cctxNativeFiles ; 한글 요청 => 동일 디스패치 & 한글 답변\n\
-- Shell: bash|run_in_terminal grep|rg|sed -n|cat|head|tail|find|ls on saved source => same Swap (bash is NOT exempt; 1 code_context > grep+sed -n chain) ; bash only for build|test|git|non-source\n\
+- Shell: bash|run_in_terminal `cd ... && sed -n|grep|rg|cat|head|tail|find|ls` on saved source => same Swap (bash is NOT exempt; 1 code_context > grep+sed -n chain) ; bash only for build|test|git|non-source\n\
 - Probe & Continuity: API/STAC/tiles | JSON/JSONL/GeoJSON//tmp offload | SQLite/Parquet/CSV | PNG/WebP/SVG | large logs/CLI batch | compaction journal => pctx {{http|json|table|image|log|batch|journal}} (cctx probe / cctx journal) & !(python3 -c | raw curl/jq)\n\
 Guards:\n\
 - known(R) => root={root_binding} ; before(edit) => Context(radius>=8)|Read(around_line) ; multi-edit => 1 Read(ranges=[...]) (!parallel view)\n\
 - deferred (ONLY when CCTX tools are absent/hidden from active declarations, even if rg/view/glob visible on turn 0; skip if already declared, and invoke whichever of tool_search_tool / tool_search is declared) => <=2 names/call in 2 parallel calls (4 names drop code_read/code_files: result cap 5 incl. GitHub-* noise): AgentHost/SDK/subagent \"code-context-code_context code-context-code_grep\" + \"code-context-code_read code-context-code_files\" | Editor Chat \"cctxNativeContext cctxNativeGrep\" + \"cctxNativeRead cctxNativeFiles\" ; all 4 loaded before 1st lookup, else re-search the missing name\n\
 - subagent(explore,general-purpose,code-review,rubber-duck,research,security-review,task) => pass root={root_binding} & require code-context-code_* | #cctxNative* (via tool_search_tool if hidden) first\n\
+- Cache TTL & Session Hygiene: near >=120..150 turns or ~250K tok => `cctx --root {root_binding} journal record` then compact or hand off to a fresh session (`journal resume`); on short implicit-cache TTL models (e.g. Gemini 4 ~2m TTL), use `test-context-test_run`/`#tctxNativeRun` or `bash(mode=\"async\")` instead of >60..90s blocking shell waits.\n\
 Transitions:\n\
 - CACHE_MISS != (0 matches|missing) -> 1 Host read -> resume CCTX next turn & !(poll|repeat|switch transport|code_sync) ; CACHE_LOAD_FAILED => Host ; STALE_INDEX => Read|Host ; TARGET_NOT_INDEXED != absent\n\
 - READ_RANGE_OUT_OF_BOUNDS(N) => clamp(1..N) ; code_sync <=> exhaustive absence claims only ; TTL>=15m|LRU => evict. Do not enumerate or prepare sibling worktrees speculatively (authorize-worktrees is operator-only).\n\
@@ -430,19 +461,23 @@ CCTX & TCTX Formula Rules (root={root_binding}):\n\
 - On `CACHE_MISS`, use a permitted host search/read for that single lookup only, then resume using Code Context on subsequent turns.\n"
         ),
         (PromptTarget::ClaudeMd, PromptStyle::Formula | PromptStyle::Hybrid) => format!(
-            "# CCTX, TCTX & PCTX Formula (root={root_binding})\n\
-- Source: mcp__code-context__code_context/code_read/code_grep/code_files | #cctxNative* > cctx --backend shared --root {root_binding} > Host(Read,Grep,Glob,view,rg)\n\
-- Tests & Probes: mcp__test-context__test_run/test_affected/test_graph | #tctxNative* > tctx --root {root_binding} run > Bash ; pctx {{http|json|table|image}} > python3 -c/curl/jq\n\
-- Dispatch: symbol+context => code_context(radius:25..50,limit<=64,!1..150 slicing); glob => code_files; a|b(regex:true) => code_grep(max_matches_per_file:1..64); ranges => 1 code_read(<=150L).\n\
-- Deferred & Subagents: hidden => ToolSearch/tool_search_tool(\"cctxNative|code-context|tctxNative|test-context\") FIRST; Task/Agent => pass root={root_binding} & require CCTX/TCTX.\n\
+            "# CCTX, TCTX & PCTX Formula — Claude/Opus/Sonnet (root={root_binding})\n\
+- Source: mcp__code-context__code_context/code_read/code_grep/code_files | code-context-code_* | #cctxNative* > cctx --backend shared --root {root_binding} > Host(Read,Grep,Glob,view,rg)\n\
+- Shell NOT exempt: !(bash `cd ... && sed -n|grep|rg|cat|head|tail|ls|find` on saved source) => code_context (1 turn > grep+read) | code_read(ranges) | code_files ; bash only for build/test/git/process.\n\
+- Tests & Probes: mcp__test-context__test_run/test_affected/test_graph | test-context-test_* | #tctxNative* > tctx --root {root_binding} run > Bash ; pctx {{http|json|table|image|log|batch|journal}} > python3 -c/sqlite3/jq/curl.\n\
+- Dispatch: symbol+context => code_context(radius:25..50,limit<=64,!1..150 slicing); glob => code_files; a|b(regex:true) => code_grep(max_matches_per_file:1..64); multi-hunk => 1 code_read(ranges,<=150L,<8KiB).\n\
+- Deferred (turn 0 even if Bash/view/Grep visible): ToolSearch/tool_search_tool <=2 exact names/call in 2 parallel calls (4 names drop code_read/code_files at 5-tool cap): \"code-context-code_context code-context-code_grep\" + \"code-context-code_read code-context-code_files\" (Claude Code: \"mcp__code-context__code_context mcp__code-context__code_grep\" + \"mcp__code-context__code_read mcp__code-context__code_files\"); Task/Agent => pass root={root_binding} & require CCTX/TCTX.\n\
+- Claude Cache Economics: cache_write = 1.25x (25x cache_read) with 5m ephemeral TTL even in main sessions -> prefer 1-turn code_context & batched code_read, avoid >4m idle waits, record state with `cctx journal` near 200K-250K tok or before breaks.\n\
 - Guards: CACHE_MISS => 1 Host Read -> resume CCTX ; .github/*,.vscode/*,ignored,/tmp/*,/dev/shm/* => Host only.\n"
         ),
         (PromptTarget::ClaudeMd, PromptStyle::Prose) => format!(
             "# Code Context (`cctx`), Test Context (`tctx`), and Probe (`pctx`) for Claude Agents\n\n\
-- For saved source in a registered workspace, always use `mcp__code-context__code_context`, `mcp__code-context__code_read`, `mcp__code-context__code_grep`, and `mcp__code-context__code_files` (or `#cctxNative*` / `code-context-code_*` / `cctx --backend shared --root {root_binding}`) FIRST before built-in `Read`, `Grep`, `Glob`, `view`, or `rg`.\n\
-- For running or inspecting tests and lints (`pytest`, `cargo test`, `vitest`, `jest`), always use `mcp__test-context__test_run`, `mcp__test-context__test_affected`, and `mcp__test-context__test_graph` (or `#tctxNative*` / `tctx --root {root_binding} run`) FIRST before shell runners, and prefer `pctx {{http|json|table|image}}` over ad-hoc `python3 -c`, `curl`, or `jq` scripts.\n\
-- Pass the explicit absolute `root` (`{root_binding}`), use `code_context` (`radius: 25..50`, `limit <= 64`) instead of sequential `1..150` line slicing, use `code_files` for filename globs, set `regex: true` on `code_grep` (`max_matches_per_file: 1..64`) for alternation, and batch multiple ranges into one `code_read` call (`<= 150` lines).\n\
-- When tools are deferred behind tool search (`ToolSearch` / `tool_search_tool`), search for `\"cctxNative|code-context|tctxNative|test-context\"` on turn 0 before calling built-in `Read`/`Grep`/`Glob`. When spawning `Task`/`Agent` subagents, pass `root` (`{root_binding}`) and require `code-context` and `test-context` tools first.\n\
+- For saved source in a registered workspace, always use `mcp__code-context__code_context`, `mcp__code-context__code_read`, `mcp__code-context__code_grep`, and `mcp__code-context__code_files` (or `code-context-code_*` / `#cctxNative*` / `cctx --backend shared --root {root_binding}`) FIRST before built-in `Read`, `Grep`, `Glob`, `view`, or `rg`.\n\
+- Shell commands are NOT exempt: never run `bash` `cd <repo> && sed -n`, `grep`, `rg`, `cat`, `head`, `tail`, `ls`, or `find` to inspect saved source files; replace them with a single `code_context` call (preferred over `code_grep` -> `code_read` chains), batched `code_read(ranges=[...])`, or `code_files`. Keep `bash` strictly for builds, tests, git, and process inspection.\n\
+- For running or inspecting tests and lints (`pytest`, `cargo test`, `vitest`, `jest`), always use `mcp__test-context__test_run`, `mcp__test-context__test_affected`, and `mcp__test-context__test_graph` (or `test-context-test_*` / `#tctxNative*` / `tctx --root {root_binding} run`) FIRST before shell runners, and prefer `pctx {{http|json|table|image|log|batch|journal}}` over ad-hoc `python3 -c`, `sqlite3`, `curl`, or `jq` scripts.\n\
+- Pass the explicit absolute `root` (`{root_binding}`), prefer `code_context` (`radius: 25..50`, `limit <= 64`) over sequential `1..150` line slicing or `code_grep` + `code_read` pairs, use `code_files` for filename globs, set `regex: true` on `code_grep` (`max_matches_per_file: 1..64`) for alternation, and batch multiple ranges into one `code_read` call (`<= 150` lines, `<8KiB`).\n\
+- When tools are deferred behind tool search (`ToolSearch` / `tool_search_tool`), call it on turn 0 BEFORE `Bash`/`Read`/`Grep`/`Glob` using at most 2 exact names per call in two parallel calls (results cap at 5 and a 4-name query drops `code_read`/`code_files`): `\"code-context-code_context code-context-code_grep\"` and `\"code-context-code_read code-context-code_files\"` (or `mcp__code-context__*` equivalents). When spawning `Task`/`Agent` subagents, pass `root` (`{root_binding}`) and require `code-context` and `test-context` tools first.\n\
+- Claude prompt-cache economics: Claude `cache_write` costs `1.25x` (`25x` of `cache_read`) and uses a `5m` ephemeral TTL even in main sessions. Keep tool outputs compact (`code_context` + `pctx` instead of raw `bash sed/grep`), avoid `>4m` idle waits mid-task, and snapshot state with `cctx --root {root_binding} journal record` near 200K-250K tokens or before breaks.\n\
 - On `CACHE_MISS`, use a permitted host read/search for that single lookup only and resume Code Context next turn; keep `.github/*`, `.vscode/*`, ignored files, `/tmp/*`, and `/dev/shm/*` on host tools only.\n"
         ),
         (PromptTarget::CodexAgentsMd, PromptStyle::Formula | PromptStyle::Hybrid) => format!(
@@ -484,9 +519,9 @@ pub fn contains_hangul(text: &str) -> bool {
 }
 
 /// Replaces multi-token Unicode math operators with spaced single-token ASCII BPE operators
-/// and strips redundant inline backticks around single identifier tokens.
+/// and strips redundant inline backticks around single identifier tokens while preserving fenced code blocks.
 pub fn normalize_bpe_operators(input: &str) -> (String, usize, usize) {
-    let unicode_map = [
+    const UNICODE_MAP: &[(&str, &str)] = &[
         ("⇒", " => "),
         ("→", " -> "),
         ("↦", " -> "),
@@ -508,39 +543,65 @@ pub fn normalize_bpe_operators(input: &str) -> (String, usize, usize) {
         ("∪", " | "),
         ("∩", " & "),
     ];
-    let mut s = input.to_string();
+    let mut out = String::with_capacity(input.len());
     let mut unicode_replaced = 0usize;
-    for (sym, ascii) in unicode_map {
-        let count = s.matches(sym).count();
-        if count > 0 {
-            unicode_replaced += count;
-            s = s.replace(sym, ascii);
-        }
-    }
-
-    // Strip inline backticks around single non-whitespace tokens (`foo_bar` -> foo_bar)
-    let mut out = String::with_capacity(s.len());
     let mut backticks_removed = 0usize;
-    let mut rest = s.as_str();
-    while let Some(start) = rest.find('`') {
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start + 1..];
-        if let Some(end) = after_open.find('`') {
-            let inner = &after_open[..end];
-            if !inner.is_empty()
-                && !inner.contains(char::is_whitespace)
-                && !inner.contains('`')
-            {
-                out.push_str(inner);
-                backticks_removed += 1;
-                rest = &after_open[end + 1..];
-                continue;
-            }
+    let mut in_fence = false;
+    let mut first_line = true;
+    for line in input.split('\n') {
+        if !first_line {
+            out.push('\n');
         }
-        out.push('`');
-        rest = after_open;
+        first_line = false;
+        let trimmed_start = line.trim_start();
+        if trimmed_start.starts_with("```") {
+            in_fence = !in_fence;
+            out.push_str(line);
+            continue;
+        }
+        if in_fence {
+            out.push_str(line);
+            continue;
+        }
+        let segment = if line.is_ascii() {
+            std::borrow::Cow::Borrowed(line)
+        } else {
+            let mut s = line.to_string();
+            for &(sym, ascii) in UNICODE_MAP {
+                let count = s.matches(sym).count();
+                if count > 0 {
+                    unicode_replaced += count;
+                    s = s.replace(sym, ascii);
+                }
+            }
+            std::borrow::Cow::Owned(s)
+        };
+        if !segment.contains('`') {
+            out.push_str(&segment);
+            continue;
+        }
+        // Strip inline backticks around single non-whitespace tokens (`foo_bar` -> foo_bar)
+        let mut rest = segment.as_ref();
+        while let Some(start) = rest.find('`') {
+            out.push_str(&rest[..start]);
+            let after_open = &rest[start + 1..];
+            if let Some(end) = after_open.find('`') {
+                let inner = &after_open[..end];
+                if !inner.is_empty()
+                    && !inner.contains(char::is_whitespace)
+                    && !inner.contains('`')
+                {
+                    out.push_str(inner);
+                    backticks_removed += 1;
+                    rest = &after_open[end + 1..];
+                    continue;
+                }
+            }
+            out.push('`');
+            rest = after_open;
+        }
+        out.push_str(rest);
     }
-    out.push_str(rest);
     (out, unicode_replaced, backticks_removed)
 }
 
@@ -1254,6 +1315,10 @@ pub fn build_report_with_tokenizer(
                     "input": estimate_bpe_tokens_for(raw_task, TokenizerProfile::Claude47),
                     "output": estimate_bpe_tokens_for(&compressed, TokenizerProfile::Claude47),
                 },
+                "gemini_4": {
+                    "input": estimate_bpe_tokens_for(raw_task, TokenizerProfile::Gemini4),
+                    "output": estimate_bpe_tokens_for(&compressed, TokenizerProfile::Gemini4),
+                },
             },
             "unicode_math_symbols_replaced": unicode_replaced,
             "backtick_wrappers_removed": backticks_removed,
@@ -1286,6 +1351,7 @@ pub fn build_report_with_tokenizer(
             "o200k": estimate_bpe_tokens_for(&rendered, TokenizerProfile::O200k),
             "claude_4_6": estimate_bpe_tokens_for(&rendered, TokenizerProfile::Claude46),
             "claude_4_7": estimate_bpe_tokens_for(&rendered, TokenizerProfile::Claude47),
+            "gemini_4": estimate_bpe_tokens_for(&rendered, TokenizerProfile::Gemini4),
         },
         "prompt": rendered,
     })
@@ -2855,6 +2921,15 @@ Q2. Which function calculates retry delay, what formula does it use, and what ca
         assert!(ko_o200k < ko_c46 && ko_c46 < ko_c47);
         assert_eq!(TokenizerProfile::for_model("claude-opus-4-7"), TokenizerProfile::Claude47);
         assert_eq!(TokenizerProfile::for_model("claude-sonnet-4-6"), TokenizerProfile::Claude46);
+        assert_eq!(TokenizerProfile::for_model("gemini-4-neon"), TokenizerProfile::Gemini4);
+        assert_eq!(TokenizerProfile::for_model("gemini-4-carbon"), TokenizerProfile::Gemini4);
         assert_eq!(TokenizerProfile::for_model("gpt-6.1-sol"), TokenizerProfile::O200k);
+        // Gemini 4 SentencePiece splits digits 1-by-1 and sits between o200k and Claude 4.6 on Hangul.
+        let ko_g4 = estimate_bpe_tokens_for(ko_sentence, TokenizerProfile::Gemini4);
+        assert!(ko_o200k < ko_g4 && ko_g4 < ko_c46, "{ko_o200k} < {ko_g4} < {ko_c46}");
+        assert!(
+            estimate_bpe_tokens_for("123456", TokenizerProfile::Gemini4)
+                > estimate_bpe_tokens_for("123456", TokenizerProfile::O200k)
+        );
     }
 }

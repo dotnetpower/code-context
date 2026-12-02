@@ -177,12 +177,17 @@ impl FileInventory {
 
 pub(crate) fn inventory_priority_key(path: &Path, len: u64) -> (u8, bool, u64) {
     let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let tier = match ext.as_str() {
+    let raw_ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let mut ext_buf = [0u8; 16];
+    let ext = if raw_ext.len() <= ext_buf.len() && raw_ext.is_ascii() {
+        for (dst, &src) in ext_buf.iter_mut().zip(raw_ext.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&ext_buf[..raw_ext.len()]).unwrap_or("")
+    } else {
+        ""
+    };
+    let tier = match ext {
         "rs" | "py" | "pyi" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"
         | "go" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "cs" | "java" | "kt"
         | "kts" | "scala" | "swift" | "rb" | "php" | "lua" | "zig" | "nim" | "dart" | "ex"
@@ -1123,14 +1128,18 @@ pub fn normalize(path: &Path) -> PathBuf {
 }
 
 pub fn safe_relative(path: &Path) -> Result<()> {
-    if let Some(raw) = path.to_str()
-        && !raw.is_empty()
-        && !raw.starts_with(['/', '\\', '.'])
-        && !raw.contains(['\\', ':'])
-        && !raw.contains("/.")
-        && !raw.contains("//")
-    {
-        return Ok(());
+    if let Some(raw) = path.to_str() {
+        if raw.contains('\0') {
+            return Err(invalid("NUL byte is forbidden in relative path").into());
+        }
+        if !raw.is_empty()
+            && !raw.starts_with(['/', '\\', '.'])
+            && !raw.contains(['\\', ':'])
+            && !raw.contains("/.")
+            && !raw.contains("//")
+        {
+            return Ok(());
+        }
     }
     if path.as_os_str().is_empty()
         || path.components().any(|c| match c {

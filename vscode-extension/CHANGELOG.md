@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.27.0
+
+- **189-Rule Red-Team Self-Audit Engine & 18 Live-Wired Pure-Rust Runtime Kernels:**
+  - Add `cctx audit [--json]` evaluating 189 security, performance, token-budget,
+    and contract invariants across the entire codebase, including live
+    anti-ceremonial-kernel enforcement (`RT189_ZERO_CEREMONIAL_ORPHAN_KERNELS`)
+    that verifies every kernel module is invoked on production hotpaths.
+  - Wire 18 Pure-Rust runtime kernels across daemon, MCP, probe, document,
+    watcher, and journal hotpaths: HTTP URL/userinfo/CRLF & cross-host redirect
+    auth-strip guards, ZIP-slip/Windows reserved device name + XML billion-laughs
+    + BiDi control sanitization, PNG/JPEG/WebP/GIF pixel-bomb parity, ReDoS
+    nested-quantifier query guard, MCP `Content-Length: 0` & safe RPC method
+    validation, Git worktree path guards, Drain-lite log template clustering,
+    snippet hash deduplication, dynamic session inline budgets, adaptive watcher
+    debounce & editor-temp filtering, high-churn full-rebuild switching, and
+    Wilson LB95 adoption + long-session handoff advisories.
+- **Optimization Advisories Remediation & Subagent Hygiene:**
+  - Extend `scripts/configure_subagents.py` to discover `@microsoft/copilot-sdk-*`
+    and VS Code Insiders bundles across WSL and Windows so subagent models
+    (`explore`, `general-purpose`, etc.) consistently receive compact BPE formula
+    instructions.
+  - Add Cache TTL & Long-Session Hygiene (`>150` turns / `~250K` tok journal
+    handoff and non-blocking checks for short implicit-cache TTL models) across
+    extension instructions and `cctx prompt`.
+  - Harden VS Code extension root resolution (LRU cache), cancellation isolation
+    in `nativeTools.ts`, queue tail detachment in `registration.ts`, and
+    telemetry formatting.
+
 ## 0.26.4
 
 - Add built-in red-team BPE self-audit engine and harden all 22 red-team

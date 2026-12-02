@@ -316,4 +316,50 @@ void test('non-empty searches suppress watcher_snapshot boilerplate, shorten 64-
   ]);
   assert.match(dupOut, /32 unchanged lines \(5\.\.36\) omitted on exact duplicate read/);
   assert.doesNotMatch(dupOut, /\n20: line_20\n/);
+
+  const subsetLines = Array.from({ length: 16 }, (_, i) => `sub_${i + 40}`);
+  const subsetOut = formatToolResult('code_read', [
+    {
+      path: 'src/dup.rs',
+      start: 40,
+      end: 55,
+      sha256: fullSha,
+      notice: 'OVERLAP_READ: lines 40..55 already read in 1..150 (sha256 unchanged); reuse context',
+      lines: subsetLines,
+    },
+  ]);
+  assert.match(subsetOut, /10 unchanged lines \(43\.\.52\) omitted on exact duplicate read/);
+  assert.doesNotMatch(subsetOut, /\n48: sub_48\n/);
+
+  const partialLines = Array.from({ length: 50 }, (_, i) => `part_${i + 80}`);
+  const partialOut = formatToolResult('code_read', [
+    {
+      path: 'src/dup.rs',
+      start: 80,
+      end: 129,
+      sha256: fullSha,
+      notice: 'OVERLAP_READ: lines 80..105 already read in 1..105 (sha256 unchanged); reuse context',
+      lines: partialLines,
+    },
+  ]);
+  assert.match(partialOut, /22 unchanged lines \(82\.\.103\) already read/);
+  assert.match(partialOut, /\n106: part_106\n/);
+  assert.match(partialOut, /\n129: part_129/);
+  assert.doesNotMatch(partialOut, /\n92: part_92\n/);
+
+  // Pre-budget overlap elision allows a wide 120-line partial overlap to fit all unread tail lines inline!
+  const wideLines = Array.from({ length: 121 }, (_, i) => `fn fn_${80 + i}() { let s = "${'x'.repeat(58)}"; }`);
+  const wideOut = formatToolResult('code_read', [
+    {
+      path: 'src/wide.rs',
+      start: 80,
+      end: 200,
+      sha256: fullSha,
+      notice: 'OVERLAP_READ: lines 80..150 already read in 1..150 (sha256 unchanged); reuse context',
+      lines: wideLines,
+    },
+  ]);
+  assert.match(wideOut, /67 unchanged lines \(82\.\.148\) already read/);
+  assert.match(wideOut, /\n200: fn fn_200\(\)/);
+  assert.doesNotMatch(wideOut, /next_ranges=/);
 });

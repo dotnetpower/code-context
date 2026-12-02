@@ -134,7 +134,9 @@ impl PostingList {
         match self {
             Self::Inline { len, ids } => {
                 let l = usize::from(*len);
-                let pos = ids[..l].binary_search(&id).unwrap_or_else(|i| i);
+                let Err(pos) = ids[..l].binary_search(&id) else {
+                    return;
+                };
                 if l < 6 {
                     ids.copy_within(pos..l, pos + 1);
                     ids[pos] = id;
@@ -148,8 +150,9 @@ impl PostingList {
                 }
             }
             Self::Heap(v) => {
-                let pos = v.binary_search(&id).unwrap_or_else(|i| i);
-                v.insert(pos, id);
+                if let Err(pos) = v.binary_search(&id) {
+                    v.insert(pos, id);
+                }
             }
         }
     }
@@ -174,11 +177,95 @@ impl PostingList {
                             len: v.len() as u8,
                             ids,
                         };
+                    } else if v.capacity() > v.len().saturating_mul(2) && v.capacity() > 32 {
+                        v.shrink_to_fit();
                     }
                 }
             }
         }
     }
+}
+
+#[inline]
+pub(crate) fn gallop_find_u32(slice: &[u32], target: u32) -> std::result::Result<usize, usize> {
+    let len = slice.len();
+    if len == 0 || slice[0] >= target {
+        return if len > 0 && slice[0] == target {
+            Ok(0)
+        } else {
+            Err(0)
+        };
+    }
+    if len <= 16 {
+        let mut idx = 1usize;
+        while idx < len && slice[idx] < target {
+            idx += 1;
+        }
+        return if idx < len && slice[idx] == target {
+            Ok(idx)
+        } else {
+            Err(idx)
+        };
+    }
+    let mut lo = 0usize;
+    let mut step = 1usize;
+    let mut hi = 1usize;
+    while hi < len && slice[hi] < target {
+        lo = hi;
+        step <<= 1;
+        hi = hi.saturating_add(step);
+    }
+    let end = hi.min(len);
+    match slice[lo..end].binary_search(&target) {
+        Ok(rel) => Ok(lo + rel),
+        Err(rel) => Err(lo + rel),
+    }
+}
+
+#[inline]
+pub(crate) fn intersect_posting_cursors(
+    first: &[u32],
+    first_max: u32,
+    cursors: &mut [&[u32]],
+) -> Vec<usize> {
+    if first_max < u32::MAX {
+        let upper = first_max + 1;
+        for cursor in cursors.iter_mut() {
+            let end_pos = match gallop_find_u32(cursor, upper) {
+                Ok(p) | Err(p) => p,
+            };
+            *cursor = &cursor[..end_pos];
+            if cursor.is_empty() {
+                return Vec::new();
+            }
+        }
+    }
+    let cap_hint = cursors
+        .iter()
+        .map(|c| c.len())
+        .min()
+        .unwrap_or(first.len())
+        .min(first.len())
+        .min(1024);
+    let mut out = Vec::with_capacity(cap_hint);
+    'outer: for &id in first {
+        for cursor in cursors.iter_mut() {
+            match gallop_find_u32(cursor, id) {
+                Ok(pos) => {
+                    *cursor = &cursor[pos + 1..];
+                }
+                Err(pos) => {
+                    if pos == cursor.len() {
+                        break 'outer;
+                    }
+                    *cursor = &cursor[pos..];
+                    continue 'outer;
+                }
+            }
+        }
+        out.push(id as usize);
+    }
+    out
 }
 
 pub(crate) const MAX_POSTINGS: usize = 64 * 1024 * 1024;
@@ -1083,25 +1170,7 @@ impl Resident {
                 cursors[i] = list;
             }
             let active_cursors = &mut cursors[..cursor_len];
-            let mut out = Vec::with_capacity(first.len());
-            'outer_small: for &id in first {
-                for cursor in active_cursors.iter_mut() {
-                    match cursor.binary_search(&id) {
-                        Ok(pos) => {
-                            *cursor = &cursor[pos + 1..];
-                        }
-                        Err(pos) => {
-                            if pos == cursor.len() {
-                                break 'outer_small;
-                            }
-                            *cursor = &cursor[pos..];
-                            continue 'outer_small;
-                        }
-                    }
-                }
-                out.push(id as usize);
-            }
-            return out;
+            return intersect_posting_cursors(first, first_max, active_cursors);
         }
         let mut keys: Vec<_> = if window_count <= 24 {
             pattern.windows(3).map(trigram).collect()
@@ -1150,25 +1219,7 @@ impl Resident {
             cursors[i] = list;
         }
         let active_cursors = &mut cursors[..cursor_len];
-        let mut out = Vec::with_capacity(first.len());
-        'outer: for &id in first {
-            for cursor in active_cursors.iter_mut() {
-                match cursor.binary_search(&id) {
-                    Ok(pos) => {
-                        *cursor = &cursor[pos + 1..];
-                    }
-                    Err(pos) => {
-                        if pos == cursor.len() {
-                            break 'outer;
-                        }
-                        *cursor = &cursor[pos..];
-                        continue 'outer;
-                    }
-                }
-            }
-            out.push(id as usize);
-        }
-        out
+        intersect_posting_cursors(first, first_max, active_cursors)
     }
 
     pub(crate) fn candidates_byte_classes(&self, positions: &[[u8; 2]]) -> Vec<usize> {
@@ -1238,25 +1289,7 @@ impl Resident {
             cursors[i] = list.as_slice();
         }
         let active_cursors = &mut cursors[..cursor_len];
-        let mut out = Vec::with_capacity(first.len());
-        'outer: for &id in first {
-            for cursor in active_cursors.iter_mut() {
-                match cursor.binary_search(&id) {
-                    Ok(pos) => {
-                        *cursor = &cursor[pos + 1..];
-                    }
-                    Err(pos) => {
-                        if pos == cursor.len() {
-                            break 'outer;
-                        }
-                        *cursor = &cursor[pos..];
-                        continue 'outer;
-                    }
-                }
-            }
-            out.push(id as usize);
-        }
-        out
+        intersect_posting_cursors(first, first_max, active_cursors)
     }
 
     pub(crate) fn candidate_bytes(&self, ids: &[usize]) -> usize {
@@ -1536,7 +1569,13 @@ fn trigram_selectivity_penalty(k: u32) -> usize {
     let b1 = ((k >> 8) & 0xff) as u8;
     let b2 = ((k >> 16) & 0xff) as u8;
     if b0 < 0x80 && b1 < 0x80 && b2 < 0x80 {
-        0
+        if b0.is_ascii_whitespace() && b1.is_ascii_whitespace() && b2.is_ascii_whitespace() {
+            3
+        } else if b0.is_ascii_whitespace() || b1.is_ascii_whitespace() || b2.is_ascii_whitespace() {
+            1
+        } else {
+            0
+        }
     } else if (b0 & 0xF0) == 0xE0 && (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
         // Complete aligned 3-byte UTF-8 CJK/Hangul syllable
         1

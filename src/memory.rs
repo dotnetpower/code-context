@@ -17,8 +17,8 @@ pub struct Limits {
 
 impl Limits {
     pub fn fixed(max: usize) -> Self {
-        Self { target: max / 4 * 3, high: max / 8 * 7, max }
-    }
+    Self { target: max.saturating_sub(max / 4), high: max.saturating_sub(max / 8), max }
+}
 
     pub fn root_limit(self) -> usize {
         (self.target / (384 * MIB)).clamp(1, 24)
@@ -58,7 +58,7 @@ impl Policy {
     pub fn from_env() -> Result<Self> {
         let fixed_max = mib_setting("CCTX_MEMORY_MAX_MIB")?;
         if fixed_max.is_some_and(|max| max < 256 * MIB) {
-            return Err(invalid("CCTX_MEMORY_MAX_MIB must be at least256MiB").into());
+            return Err(invalid("CCTX_MEMORY_MAX_MIB must be at least 256 MiB").into());
         }
         Ok(Self { fixed_max, reserve: mib_setting("CCTX_MEMORY_RESERVE_MIB")? })
     }
@@ -91,13 +91,34 @@ fn parent_room(group: &Path, own: usize, managed: bool) -> Result<usize> {
     for parent in group.ancestors().skip(usize::from(managed)).take_while(|path| path.starts_with(hierarchy)) {
         let limit = match std::fs::read_to_string(parent.join("memory.max")) {
             Ok(value) => value,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error.into()),
         };
         if limit.trim() != "max" {
             let max = limit.trim().parse::<usize>()?;
-            let current = std::fs::read_to_string(parent.join("memory.current"))?
-                .trim().parse::<usize>()?;
+            let current = match std::fs::read_to_string(parent.join("memory.current")) {
+                Ok(raw) => raw.trim().parse::<usize>()?,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             room = room.min(max.saturating_sub(max / 5).saturating_sub(current.saturating_sub(own)));
         }
     }

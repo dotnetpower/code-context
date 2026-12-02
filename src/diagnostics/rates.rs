@@ -43,10 +43,13 @@ pub(crate) fn extract_token_rates(usage: &Value, model: Option<&str>) -> TokenRa
                 .and_then(Value::as_f64)
                 .unwrap_or(1_000_000.0);
             let cost_nano = item.get("costPerBatch").and_then(Value::as_f64).unwrap_or(0.0);
-            if batch <= 0.0 {
+            if !batch.is_finite() || batch <= 0.0 || !cost_nano.is_finite() || cost_nano < 0.0 {
                 continue;
             }
             let rate = (cost_nano / 1_000_000_000.0) / batch;
+            if !rate.is_finite() || rate < 0.0 {
+                continue;
+            }
             match item.get("tokenType").and_then(Value::as_str) {
                 Some("input") => rates.input = rate,
                 Some("cache_read") => rates.cache_read = rate,
@@ -78,6 +81,9 @@ pub(crate) fn rates_for_claude_turn(
         (500.0e-6, 50.0e-6, 2500.0e-6)
     } else if lower.contains("haiku") {
         (100.0e-6, 10.0e-6, 500.0e-6)
+    } else if lower.contains("sonnet-5") || lower.contains("claude-5") {
+        // Verified Copilot/Claude 5.x Sonnet tier: 0.05x cache_read, 1.25x/2.0x cache_write.
+        (200.0e-6, 10.0e-6, 1000.0e-6)
     } else {
         (300.0e-6, 30.0e-6, 1500.0e-6)
     };
@@ -176,13 +182,39 @@ pub(crate) fn rates_for_openai_or_generic(model: &str, cw_total: u64, cw_12h: u6
             output: 1000.0e-6,
         };
     }
-    if lower.contains("gemini") && lower.contains("flash") {
-        return TokenRates {
-            input: 50.0e-6,
-            cache_read: 5.0e-6,
-            cache_write: 0.0,
-            output: 200.0e-6,
-        };
+    if lower.contains("gemini") {
+        if lower.contains("flash") {
+            return TokenRates {
+                input: 50.0e-6,
+                cache_read: 5.0e-6,
+                cache_write: 0.0,
+                output: 200.0e-6,
+            };
+        }
+        if lower.contains("neon") {
+            return TokenRates {
+                input: 300.0e-6,
+                cache_read: 15.0e-6, // 0.05x (95% implicit cache discount)
+                cache_write: 0.0,
+                output: 1500.0e-6,
+            };
+        }
+        if lower.contains("hydrogen") {
+            return TokenRates {
+                input: 150.0e-6,
+                cache_read: 7.5e-6, // 0.05x
+                cache_write: 0.0,
+                output: 750.0e-6,
+            };
+        }
+        if lower.contains("carbon") || lower.contains("argon") || lower.contains("gemini-4") {
+            return TokenRates {
+                input: 200.0e-6,
+                cache_read: 10.0e-6, // 0.05x
+                cache_write: 0.0,
+                output: 1000.0e-6,
+            };
+        }
     }
     TokenRates::default()
 }
@@ -219,4 +251,37 @@ pub(crate) fn premium_request_multiplier(model: &str) -> f64 {
         return 0.33;
     }
     1.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_4_family_rates_match_verified_billing_tiers() {
+        let neon = rates_for_openai_or_generic("gemini-4-neon", 0, 0);
+        assert!((neon.input - 300.0e-6).abs() < 1e-12);
+        assert!((neon.cache_read - 15.0e-6).abs() < 1e-12);
+        assert_eq!(neon.cache_write, 0.0);
+        assert!((neon.output - 1500.0e-6).abs() < 1e-12);
+
+        let carbon = rates_for_openai_or_generic("gemini-4-carbon", 0, 0);
+        assert!((carbon.input - 200.0e-6).abs() < 1e-12);
+        assert!((carbon.cache_read - 10.0e-6).abs() < 1e-12);
+        assert!((carbon.output - 1000.0e-6).abs() < 1e-12);
+
+        let hydrogen = rates_for_openai_or_generic("gemini-4-hydrogen", 0, 0);
+        assert!((hydrogen.input - 150.0e-6).abs() < 1e-12);
+        assert!((hydrogen.cache_read - 7.5e-6).abs() < 1e-12);
+        assert!((hydrogen.output - 750.0e-6).abs() < 1e-12);
+
+        let flash = rates_for_openai_or_generic("gemini-3.8-flash", 0, 0);
+        assert!((flash.input - 50.0e-6).abs() < 1e-12);
+
+        let s55 = rates_for_claude_turn("claude-sonnet-5.5", 10_000, 10_000, 0, false);
+        assert!((s55.input - 200.0e-6).abs() < 1e-12);
+        assert!((s55.cache_read - 10.0e-6).abs() < 1e-12);
+        assert!((s55.cache_write - 250.0e-6).abs() < 1e-12);
+        assert!((s55.output - 1000.0e-6).abs() < 1e-12);
+    }
 }

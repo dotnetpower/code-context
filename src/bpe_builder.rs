@@ -732,6 +732,7 @@ fn sanitize_loaded_profile(profile: &mut BpeProfile) {
             || rule.from == rule.to
             || contains_protected_keyword(&rule.from)
             || !preserves_protected_keywords(&rule.from, &rule.to)
+            || contains_meaning_inverting_mismatch(&rule.from, &rule.to)
             || contains_secret_like_token(&rule.to)
             || rule.to.contains('\n')
             || rule.to.contains('\r')
@@ -1842,7 +1843,20 @@ fn is_noisy_token(tok: &str) -> bool {
     false
 }
 
+/// Guards against learned rewrites that drop or introduce negation or comparison operators.
+fn contains_meaning_inverting_mismatch(from: &str, to: &str) -> bool {
+    const CRITICAL_TOKENS: &[&str] = &[
+        "not", "never", "without", "don't", "do not", "안", "없", "말고", "!=", "<=", ">=",
+    ];
+    let from_l = from.to_ascii_lowercase();
+    let to_l = to.to_ascii_lowercase();
+    CRITICAL_TOKENS
+        .iter()
+        .any(|tok| from_l.contains(tok) != to_l.contains(tok))
+}
+
 /// Trains a deterministic character-level Byte-Pair Encoding (BPE) merge table on the corpus.
+/// Uses compact `u32` symbol IDs with in-place merging to eliminate per-round String cloning.
 pub fn train_corpus_bpe(messages: &[String], max_merges: usize, min_pair_freq: usize) -> Vec<BpeMergeRule> {
     let cap = max_merges.min(MAX_MERGES_LIMIT);
     if cap == 0 || messages.is_empty() {
@@ -1856,7 +1870,8 @@ pub fn train_corpus_bpe(messages: &[String], max_merges: usize, min_pair_freq: u
             let trimmed = raw_word.trim_matches(|c: char| {
                 matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | '.' | '?' | '!' | ':' | ';')
             });
-            if trimmed.chars().count() < 2 || trimmed.chars().count() > 48 {
+            let char_len = trimmed.chars().count();
+            if !(2..=48).contains(&char_len) {
                 continue;
             }
             *word_counts.entry(trimmed.to_string()).or_insert(0) += 1;
@@ -1867,58 +1882,100 @@ pub fn train_corpus_bpe(messages: &[String], max_merges: usize, min_pair_freq: u
         return Vec::new();
     }
 
-    // Represent each unique word as a sequence of symbols plus end-of-word marker `</w>`.
-    // Bound vocabulary to top MAX_BPE_VOCAB_WORDS by frequency so worst-case training stays <25ms.
-    let mut vocab: Vec<(Vec<String>, usize)> = word_counts
-        .into_iter()
-        .map(|(word, freq)| {
-            let mut syms: Vec<String> = word.chars().map(|c| c.to_string()).collect();
-            syms.push("</w>".to_string());
-            (syms, freq)
-        })
-        .collect();
-    vocab.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    vocab.truncate(MAX_BPE_VOCAB_WORDS);
+    let mut ranked_words: Vec<(String, usize)> = word_counts.into_iter().collect();
+    ranked_words.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked_words.truncate(MAX_BPE_VOCAB_WORDS);
+
+    // Intern initial character symbols + `</w>` into compact u32 IDs.
+    let mut sym_table: Vec<String> = Vec::with_capacity(256 + cap);
+    let mut sym_to_id: HashMap<String, u32> = HashMap::with_capacity(256);
+    let intern = |s: String, table: &mut Vec<String>, map: &mut HashMap<String, u32>| -> u32 {
+        if let Some(&id) = map.get(&s) {
+            return id;
+        }
+        let id = table.len() as u32;
+        table.push(s.clone());
+        map.insert(s, id);
+        id
+    };
+    let eow_id = intern("</w>".to_string(), &mut sym_table, &mut sym_to_id);
+    let mut vocab: Vec<(Vec<u32>, usize)> = Vec::with_capacity(ranked_words.len());
+    for (word, freq) in ranked_words {
+        let mut syms: Vec<u32> = Vec::with_capacity(word.len() + 1);
+        for ch in word.chars() {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            let id = if let Some(&existing) = sym_to_id.get(s) {
+                existing
+            } else {
+                intern(s.to_owned(), &mut sym_table, &mut sym_to_id)
+            };
+            syms.push(id);
+        }
+        syms.push(eow_id);
+        vocab.push((syms, freq));
+    }
 
     let mut merges: Vec<BpeMergeRule> = Vec::with_capacity(cap);
+    let mut pair_counts: HashMap<u64, usize> = HashMap::with_capacity(4096);
     for _ in 0..cap {
-        let mut pair_counts: HashMap<(&str, &str), usize> = HashMap::new();
+        pair_counts.clear();
         for (syms, freq) in &vocab {
             if syms.len() < 2 {
                 continue;
             }
             for win in syms.windows(2) {
-                *pair_counts.entry((win[0].as_str(), win[1].as_str())).or_insert(0) += *freq;
+                let packed = (u64::from(win[0]) << 32) | u64::from(win[1]);
+                *pair_counts.entry(packed).or_insert(0) += *freq;
             }
         }
-        let best = pair_counts
-            .into_iter()
-            .filter(|(_, count)| *count >= min_freq)
-            .max_by(|(p1, c1), (p2, c2)| c1.cmp(c2).then_with(|| p2.cmp(p1)));
+        let mut best: Option<(u32, u32, usize)> = None;
+        for (&packed, &count) in &pair_counts {
+            if count < min_freq {
+                continue;
+            }
+            let left_id = (packed >> 32) as u32;
+            let right_id = packed as u32;
+            let is_better = match best {
+                None => true,
+                Some((bl, br, bc)) => {
+                    count > bc
+                        || (count == bc
+                            && (sym_table[left_id as usize].as_str(), sym_table[right_id as usize].as_str())
+                                < (sym_table[bl as usize].as_str(), sym_table[br as usize].as_str()))
+                }
+            };
+            if is_better {
+                best = Some((left_id, right_id, count));
+            }
+        }
 
-        let Some(((left, right), frequency)) = best else {
+        let Some((left_id, right_id, frequency)) = best else {
             break;
         };
-        let left_s = left.to_string();
-        let right_s = right.to_string();
+        let left_s = sym_table[left_id as usize].clone();
+        let right_s = sym_table[right_id as usize].clone();
         let merged = format!("{left_s}{right_s}");
+        let merged_id = intern(merged.clone(), &mut sym_table, &mut sym_to_id);
 
         for (syms, _) in &mut vocab {
             if syms.len() < 2 {
                 continue;
             }
-            let mut i = 0;
-            let mut next: Vec<String> = Vec::with_capacity(syms.len());
-            while i < syms.len() {
-                if i + 1 < syms.len() && syms[i] == left_s && syms[i + 1] == right_s {
-                    next.push(merged.clone());
-                    i += 2;
+            let mut read_i = 0usize;
+            let mut write_i = 0usize;
+            let len = syms.len();
+            while read_i < len {
+                if read_i + 1 < len && syms[read_i] == left_id && syms[read_i + 1] == right_id {
+                    syms[write_i] = merged_id;
+                    read_i += 2;
                 } else {
-                    next.push(syms[i].clone());
-                    i += 1;
+                    syms[write_i] = syms[read_i];
+                    read_i += 1;
                 }
+                write_i += 1;
             }
-            *syms = next;
+            syms.truncate(write_i);
         }
 
         merges.push(BpeMergeRule {
@@ -3043,6 +3100,32 @@ pub fn audit_bpe_profile(config: &BpeBuildConfig) -> Result<BpeAuditReport> {
                                     raw_prof.schema_version, PROFILE_SCHEMA_VERSION
                                 ),
                                 "Rebuild profile with current cctx binary.",
+                            );
+                        }
+                        if TokenizerProfile::parse_exact(&raw_prof.tokenizer).is_none() {
+                            push(
+                                "BPE_UNKNOWN_TOKENIZER",
+                                AuditSeverity::Medium,
+                                "integrity",
+                                format!(
+                                    "unknown or tampered tokenizer profile \"{}\"",
+                                    raw_prof.tokenizer
+                                ),
+                                "Rebuild profile with `cctx prompt build-bpe`.",
+                            );
+                        } else if raw_prof.calibration.samples >= 50
+                            && !raw_prof.calibration.recommended_tokenizer.is_empty()
+                            && raw_prof.calibration.recommended_tokenizer != raw_prof.tokenizer
+                        {
+                            push(
+                                "BPE_TOKENIZER_DRIFT",
+                                AuditSeverity::Low,
+                                "freshness",
+                                format!(
+                                    "profile tokenizer \"{}\" differs from dominant recent model tokenizer \"{}\"",
+                                    raw_prof.tokenizer, raw_prof.calibration.recommended_tokenizer
+                                ),
+                                "Run `cctx prompt build-bpe --window 7d` to recalibrate for your current primary model.",
                             );
                         }
                         if let Some(ref stored) = raw_prof.profile_digest {

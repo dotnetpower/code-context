@@ -11,7 +11,7 @@ const benchSvgUrl = `${base}benchmarks/latency-speedup.svg`;
     <div class="cctx-hero-copy">
       <span class="cctx-eyebrow">
         <i class="cctx-eyebrow-dot" aria-hidden="true"></i>
-        LOCAL RUST CONTEXT ENGINE · NATIVE VS CODE TOOLS &amp; MCP
+        v0.27.0 &middot; LOCAL RUST CONTEXT ENGINE &middot; 189-RULE SELF-AUDIT &amp; MCP
       </span>
 
       <h1 id="_top" data-page-title="" class="cctx-hero-title">
@@ -197,10 +197,10 @@ const benchSvgUrl = `${base}benchmarks/latency-speedup.svg`;
         </article>
         <article class="cctx-engine-node" data-engine-step="3" data-active="false">
           <span class="cctx-engine-node-num">STAGE 04</span>
-          <h3>Watcher &amp; Adaptive Memory</h3>
+          <h3>Watcher, Adaptive Memory &amp; 189-Rule Audit</h3>
           <p>
-            Incremental filesystem watchers reconcile edits live while the memory controller respects Linux cgroup v2
-            headroom, Windows physical RAM reports, and 15m TTL eviction.
+            Incremental watchers filter editor temp noise with adaptive debounce while 18 live-wired Rust kernels
+            enforce cgroup v2 headroom, SSRF/ReDoS/pixel-bomb guards, and <code>cctx audit</code> zero-regression checks.
           </p>
         </article>
       </div>
@@ -274,18 +274,18 @@ const benchSvgUrl = `${base}benchmarks/latency-speedup.svg`;
 
       <article class="cctx-micro-card">
         <div class="cctx-micro-top">
-          <span class="cctx-micro-kicker">03 &middot; cctx journal &amp; cctx usage</span>
-          <h3>&lt;=2 KiB Continuity &amp; Live Cost Telemetry</h3>
+          <span class="cctx-micro-kicker">03 &middot; cctx journal, usage &amp; audit</span>
+          <h3>&lt;=2 KiB Continuity, Live Cost &amp; 189-Rule Audit</h3>
           <p>
-            Preserve architectural decisions across compactions in strictly <code>&lt;= 2,048 B</code> with fail-open
-            hooks (<code>0</code> <code>PreToolUse</code> denials), and track live AIC/USD savings in VS Code or
-            <code>cctx usage --hours 24</code>.
+            Preserve decisions across compactions in <code>&lt;= 2,048 B</code> with fail-open hooks, train
+            session-adaptive BPE rules (<code>cctx prompt build-bpe</code>), track Wilson LB95 adoption &amp; AIC/USD
+            savings, and run <code>cctx audit --json</code> (189 checks, 0 findings).
           </p>
         </div>
         <div class="cctx-micro-screen">
-          <div><code>$ cctx usage --hours 24</code></div>
+          <div><code>$ cctx usage --hours 24 &amp;&amp; cctx audit --json</code></div>
           <div style="color:#54ead2">&#128176; $48.88 saved &middot; 26.6% less (~$183.78 &rarr; $134.90)</div>
-          <div style="color:#ffd43b">&#9889; Avoided ~1.58B tok &middot; Warm hits 95.5%</div>
+          <div style="color:#ffd43b">&#9889; Avoided ~1.58B tok &middot; 189/189 self-audit PASS</div>
           <div class="cctx-meter-row">
             <div class="cctx-meter-head"><span>40-step journal resume (1,829 B)</span><span style="color:#54ead2">-99.58%</span></div>
             <div class="cctx-meter-track"><div class="cctx-meter-fill" style="width:6%"></div></div>
@@ -451,6 +451,16 @@ const benchSvgUrl = `${base}benchmarks/latency-speedup.svg`;
           native tool dispatch and automatic BPE-aligned agent instructions, and optionally configure
           <code>cctx shared-mcp</code> for background subagents or MCP-only clients (Claude Code, Cursor, CLI agents).
           Both surfaces share the exact same resident Rust daemon and cache.
+        </p>
+      </details>
+
+      <details class="cctx-faq-item">
+        <summary>How does cctx verify security and runtime invariants?</summary>
+        <p>
+          Run <code>cctx audit --json</code> to execute all <strong>189 built-in red-team self-audit checks</strong>
+          in milliseconds—verifying live runtime wiring across 18 Pure-Rust kernels (HTTP userinfo/redirect auth-strip,
+          ZIP-slip &amp; XML entity bomb guards, PNG/JPEG/WebP/GIF pixel-bomb checks, ReDoS nested-quantifier
+          rejection, MCP framing, and worktree containment) with zero ceremonial or orphan modules.
         </p>
       </details>
 

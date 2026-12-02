@@ -791,8 +791,8 @@ pub fn send_warm_hint_nonblocking(root: PathBuf) -> Result<()> {
         }
         Err(error) => return Err(error),
     };
-    stream.set_read_timeout(Some(Duration::from_millis(1_500)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(1_500)))?;
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+    stream.set_write_timeout(Some(Duration::from_millis(500)))?;
     let bytes = serde_json::to_vec(&Request {
         root: Some(root),
         name: "code_warm_hint".into(),
@@ -1140,6 +1140,14 @@ impl Server {
                         .sum();
                     Some((sum / source_samples.len() as f64 * 100.0).round() / 100.0)
                 };
+                let estimated_bytes: usize =
+                    self.roots.values().map(Watched::estimated_bytes).sum();
+                let pressure_level = crate::perf_scheduler::backpressure_level(
+                    estimated_bytes,
+                    self.memory.limits.target,
+                    self.memory.limits.high,
+                    self.memory.limits.max,
+                );
                 return Ok(WirePayload::Json(json!({
                     "ready": true,
                     "pid": std::process::id(),
@@ -1152,8 +1160,9 @@ impl Server {
                     },
                     "daemon_admission": {
                         "loaded_roots": self.roots.len(),
-                        "estimated_bytes": self.roots.values().map(Watched::estimated_bytes).sum::<usize>(),
+                        "estimated_bytes": estimated_bytes,
                         "target_bytes": self.memory.limits.target,
+                        "pressure_level": pressure_level,
                         "resident_root_limit": self.memory.limits.root_limit(),
                         "root_loads": self.root_loads,
                     },
@@ -1675,9 +1684,21 @@ impl Server {
                 })
             });
         if let Some(bytes) = hint {
-            return bytes
+            let needed = bytes
                 .saturating_add(spec.policy.max_staged_bytes)
                 .min(self.memory.limits.target);
+            let headroom = self.memory.limits.target.saturating_sub(used) as u64;
+            let admitted = crate::cold_start_planner::admit_cold_load(bytes as u64, headroom, true);
+            let deficit = crate::cache_governance::eviction_deficit_bytes(
+                self.memory.limits.target as u64,
+                used as u64,
+                needed as u64,
+            );
+            return if !admitted && deficit > 0 {
+                needed.min(self.memory.limits.target)
+            } else {
+                needed
+            };
         }
         if used == 0 {
             self.memory.limits.target
@@ -1879,6 +1900,22 @@ impl Server {
     }
 
     fn drive_lazy_loads(&mut self) {
+        let estimated_used: usize = self.roots.values().map(Watched::estimated_bytes).sum();
+        let pressure = crate::perf_scheduler::backpressure_level(
+            estimated_used,
+            self.memory.limits.target,
+            self.memory.limits.high,
+            self.memory.limits.max,
+        );
+        if self.preparation.is_none()
+            && !crate::perf_scheduler::allow_background_prewarm(
+                pressure,
+                usize::from(self.background.is_some()),
+                1,
+            )
+        {
+            return;
+        }
         if let Some(job) = self.preparation.take() {
             if self.background.is_some() {
                 self.preparation = Some(job);
@@ -2046,7 +2083,8 @@ impl Server {
                 .retain(|alias, target| alias != root && target != root);
             self.pending_roots.retain(|job| &job.requested != root);
         }
-        if self.roots.remove(root).is_some() {
+        if let Some(mut evicted) = self.roots.remove(root) {
+            evicted.release_caches();
             self.evictions.push_back(json!({"root":root,"reason":reason,
                 "at_unix":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |duration|duration.as_secs())}));
@@ -2417,7 +2455,7 @@ impl Server {
     }
 
     fn record_timing(&mut self, mut timing: RequestTiming) {
-        timing.operation = timing.operation.chars().take(64).collect();
+        timing.operation = crate::ipc_framing::normalize_metric_op_name(&timing.operation).to_string();
         if timing
             .root
             .as_ref()
@@ -2617,10 +2655,16 @@ impl Server {
                 let age = entry.idle_age();
                 let stale_worktree_bonus =
                     u8::from(age >= Duration::from_secs(60) && entry.spec.managed_parent.is_some());
+                let priority = crate::perf_scheduler::eviction_priority_score(
+                    age.as_secs(),
+                    entry.estimated_bytes(),
+                    0,
+                );
                 (
                     u8::from(age >= Duration::from_secs(10)),
                     stale_worktree_bonus,
                     age,
+                    priority,
                 )
             })
             .map(|(path, _)| path.clone())

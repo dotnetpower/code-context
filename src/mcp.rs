@@ -56,11 +56,20 @@ pub fn call(workspace: &Workspace, name: &str, arguments: Value) -> Result<Value
 }
 
 pub fn call_engine(engine: &mut Engine, name: &str, mut arguments: Value) -> Result<Value> {
-    if matches!(name, "code_files" | "code_grep" | "code_read" | "code_context")
+    let name = if matches!(name, "code_files" | "code_grep" | "code_read" | "code_context")
         && let Some(map) = arguments.as_object_mut()
     {
-        crate::shared_mcp::normalize_mcp_argument_aliases(name, map);
-    }
+        let eff = crate::shared_mcp::normalize_mcp_argument_aliases(name, map);
+        // Standalone live `Search` only supports pattern/regex/ignore_case/limit (daemon `Query` supports glob/paths/max_matches_per_file).
+        if matches!(eff, "code_grep" | "code_context") {
+            map.remove("glob");
+            map.remove("paths");
+            map.remove("max_matches_per_file");
+        }
+        eff
+    } else {
+        name
+    };
     match name {
         "code_files" => Ok(serde_json::to_value(engine.files(
             &serde_json::from_value::<crate::files::FileQuery>(arguments)?,
@@ -106,6 +115,9 @@ pub fn handle(workspace: &Workspace, request: Value) -> Option<Value> {
 pub fn handle_engine(engine: &mut Engine, request: Value) -> Option<Value> {
     let id = request.get("id")?.clone();
     let method = request["method"].as_str().unwrap_or("");
+    if !crate::ipc_framing::is_safe_rpc_method(method) {
+        return Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"invalid RPC method"}}));
+    }
     let params = &request["params"];
     let result = match method {
         "initialize" => {
@@ -277,8 +289,13 @@ pub(crate) fn read_mcp_frame<R: BufRead>(
             }
             let body_len = content_len
                 .ok_or_else(|| invalid("missing Content-Length in MCP header block"))?;
-            if body_len > max_message {
-                return Err(invalid(exceed_msg).into());
+            if !crate::ipc_framing::validate_frame_length(body_len, max_message) {
+                return Err(invalid(if body_len == 0 {
+                    "empty MCP Content-Length frame is forbidden"
+                } else {
+                    exceed_msg
+                })
+                .into());
             }
             bytes.clear();
             bytes.resize(body_len, 0);

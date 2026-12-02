@@ -2,7 +2,7 @@ use crate::usage_insights::Advisory;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) struct UsageSummary<'a> {
     pub hours: f64,
@@ -77,27 +77,38 @@ impl UsageDisplay {
                     .count()
                     .min(self.width.saturating_sub(2)),
             );
+            let indent_len = indent.len();
             let mut line = indent.clone();
+            let mut line_width = indent_len;
             for word in raw.split_whitespace() {
-                if line.len() > indent.len() {
-                    if line.width() + 1 + word.width() > self.width {
+                let word_width = word.width();
+                if line.len() > indent_len {
+                    if line_width + 1 + word_width > self.width {
                         lines.push(self.paint(&line, style));
                         line.clone_from(&indent);
+                        line_width = indent_len;
                     } else {
                         line.push(' ');
+                        line_width += 1;
                     }
                 }
-                for ch in word.chars() {
-                    let mut next = line.clone();
-                    next.push(ch);
-                    if next.width() > self.width && line.len() > indent.len() {
-                        lines.push(self.paint(&line, style));
-                        line.clone_from(&indent);
+                if line_width + word_width <= self.width {
+                    line.push_str(word);
+                    line_width += word_width;
+                } else {
+                    for ch in word.chars() {
+                        let ch_w = ch.width().unwrap_or(0);
+                        if line_width + ch_w > self.width && line.len() > indent_len {
+                            lines.push(self.paint(&line, style));
+                            line.clone_from(&indent);
+                            line_width = indent_len;
+                        }
+                        line.push(ch);
+                        line_width += ch_w;
                     }
-                    line.push(ch);
                 }
             }
-            if line.len() > indent.len() {
+            if line.len() > indent_len {
                 lines.push(self.paint(&line, style));
             }
         }

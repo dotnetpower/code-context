@@ -2,7 +2,7 @@
 title: "Architecture, Adaptive Memory & Privacy"
 description: "Code Context architecture: Rust trigram indexing, regex planning, incremental file watching, adaptive memory, and local source-code privacy boundaries."
 category: architecture
-verified: 2026-11-14
+verified: 2026-12-02
 sidebar:
   order: 6
 ---
@@ -64,5 +64,15 @@ A resident cache on a developer workstation or WSL2 VM must never starve compile
 - **Strict exclusion boundaries (`src/exclusion_policy.rs`, `src/policy.rs`):** Automatically respects `.gitignore`, build outputs (`target/`, `node_modules/`, `.venv*/`, `dist/`), secret files (`.env`, `.env.*`), and sensitive agent/editor configuration directories (`.github`, `.vscode`).
 - **No policy bypass across transports:** Neither Native tools, MCP, nor shared CLI will serve files excluded by workspace trust or repository ignore policies.
 - **Authenticated Windows loopback:** On native Windows, local TCP loopback RPC requires a per-user secret token stored with restricted user permissions under `%LOCALAPPDATA%\code-context`.
+
+---
+
+## 5. 18 Live-Wired Pure-Rust Runtime Kernels & 189-Rule Self-Audit (`cctx audit`)
+
+Starting in **`v0.27.0`**, Code Context includes **18 dedicated Pure-Rust runtime kernels** live-wired directly into production hotpaths alongside a built-in **189-rule Red-Team Self-Audit Engine** (`cctx audit --json`):
+
+- **Input & protocol hardening (`security_guards`, `ipc_framing`, `worktree_guard`, `query_rewrite`):** Rejects embedded URL credentials (`user:pass@`), strips sensitive headers on cross-host HTTP redirects, blocks ZIP-slip paths, Windows reserved device names, and XML billion-laughs bombs, applies raster pixel-bomb guards consistently across PNG/JPEG/WebP/GIF, blocks nested-quantifier ReDoS regexes, rejects empty `Content-Length: 0` MCP frames and unsafe RPC methods, and validates Git worktree paths.
+- **Adaptive throughput & token compression (`perf_scheduler`, `cache_governance`, `cold_start_planner`, `watcher_coalesce`, `token_compressor`, `log_cluster`, `snippet_dedup`, `session_budget`, `doc_outline`, `ranking_kernels`, `diff_budget`, `dep_graph_lite`, `telemetry_math`, `prompt_cache_plan`):** Filters editor temporary file noise with adaptive debounce, switches high-churn commits cleanly to full verification, deduplicates identical snippets, clusters noisy logs with Drain-lite templates, and tracks Wilson 95% lower-bound (LB95) adoption and long-session handoff risk.
+- **Zero ceremonial or orphan modules (`RT189_ZERO_CEREMONIAL_ORPHAN_KERNELS`):** `cctx audit --json` continuously verifies that every kernel module has live production callers outside the audit harness—preventing dead or audit-only code regressions.
 
 Have more questions? Check the [FAQ](../faq/).

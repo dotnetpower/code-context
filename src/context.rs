@@ -59,31 +59,50 @@ pub struct ContextResult {
 pub fn read_many(workspace: &Workspace, ranges: &[ReadRange]) -> Result<Vec<Snippet>> {
     validate_ranges(ranges)?;
     let allowed = workspace.files()?;
-    let mut loaded = BTreeMap::new();
-    let mut snippets = Vec::new();
+    let mut loaded: BTreeMap<String, (String, String, Vec<usize>)> = BTreeMap::new();
+    let mut snippets = Vec::with_capacity(ranges.len());
     for range in ranges {
         if !loaded.contains_key(&range.path) {
             let bytes = workspace.read_allowed(&range.path, &allowed)?;
             let hash = format!("{:x}", Sha256::digest(&bytes));
             let text = String::from_utf8(bytes)?;
-            let lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
-            loaded.insert(range.path.clone(), (hash, lines));
+            let mut starts = Vec::new();
+            if !text.is_empty() {
+                starts.push(0usize);
+                for nl in memchr::memchr_iter(b'\n', text.as_bytes()) {
+                    let next = nl + 1;
+                    if next < text.len() {
+                        starts.push(next);
+                    }
+                }
+            }
+            loaded.insert(range.path.clone(), (hash, text, starts));
         }
-        let (hash, lines) = &loaded[&range.path];
-        if range.start > lines.len() {
-            let tail_start = lines.len().saturating_sub(79).max(1);
+        let (hash, text, starts) = &loaded[&range.path];
+        let total_lines = starts.len();
+        if range.start > total_lines {
+            let tail_start = total_lines.saturating_sub(79).max(1);
             return Err(invalid(format!(
                 "READ_RANGE_OUT_OF_BOUNDS root={} path={} requested={}..{} lines={} valid_tail={}..{}: start exceeds EOF; locate current lines with code_context instead of repeating this range",
-                workspace.root.display(), range.path, range.start, range.end, lines.len(), tail_start, lines.len().max(1)
+                workspace.root.display(), range.path, range.start, range.end, total_lines, tail_start, total_lines.max(1)
             )).into());
         }
-        let end = range.end.min(lines.len());
+        let end = range.end.min(total_lines);
+        let mut out_lines = Vec::with_capacity(end - range.start + 1);
+        for idx in (range.start - 1)..end {
+            let line_start = starts[idx];
+            let mut line_end = starts.get(idx + 1).copied().unwrap_or(text.len());
+            if line_end > line_start && text.as_bytes()[line_end - 1] == b'\n' {
+                line_end -= 1;
+            }
+            out_lines.push(text[line_start..line_end].to_owned());
+        }
         snippets.push(Snippet {
             path: range.path.clone(),
             start: range.start,
             end,
             sha256: hash.clone(),
-            lines: lines[range.start - 1..end].to_vec(),
+            lines: out_lines,
         });
     }
     check_snippets_size(&snippets)?;
@@ -113,6 +132,9 @@ pub(crate) fn is_response_budget(error: &(dyn std::error::Error + 'static)) -> b
 #[inline]
 pub(crate) fn string_bound(value: &str) -> usize {
     let bytes = value.as_bytes();
+    if bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
+        return 2 + bytes.len();
+    }
     let mut extra = 0usize;
     for &byte in bytes {
         if byte < 0x20 {
@@ -1055,19 +1077,26 @@ fn assemble_inner(
         };
         let start = hit.line.saturating_sub(above).max(1);
         let end = hit.line.saturating_add(below);
+        let max_gap = if has_definition_hit { 1 } else { 0 };
         if let Some(last) = ranges.last_mut()
             && last.path == hit.path
-            && start <= last.end.saturating_add(if has_definition_hit { 2 } else { 1 })
-            && end - last.start < max_span
+            && end.saturating_sub(last.start) < max_span
         {
-            last.end = last.end.max(end);
-        } else {
-            ranges.push(ReadRange {
-                path: hit.path.clone(),
-                start,
-                end,
-            });
+            let merged = crate::ranking_kernels::merge_adjacent_line_spans(
+                &[(last.start, last.end), (start, end)],
+                max_gap,
+            );
+            if merged.len() == 1 {
+                last.start = merged[0].0;
+                last.end = merged[0].1;
+                continue;
+            }
         }
+        ranges.push(ReadRange {
+            path: hit.path.clone(),
+            start,
+            end,
+        });
     }
     let mut snippets = if ranges.is_empty() {
         Vec::new()

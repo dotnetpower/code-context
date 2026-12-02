@@ -4,42 +4,157 @@
 //! read turn. Trimming tails server-side with an explicit continuation hint avoids that.
 
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 /// Matches the Native formatter budget (`MAX_INLINE_CHARS`), safely below 8 KiB.
 pub const INLINE_BUDGET: usize = 7_400;
 
-const NOTICE: &str = "inline budget reached (<8KiB): tail omitted. Narrow with paths/glob, lower limit/radius, set max_matches_per_file, or continue with next_ranges.";
+/// Reserves 1 byte (`INLINE_BUDGET - 1`) so MCP can append a trailing newline before `CCTX_TRACE`.
+pub const TARGET_BUDGET: usize = INLINE_BUDGET - 1;
 
+const NOTICE: &str = "inline budget (<8KiB): tail omitted; narrow paths/glob/limit or use next_ranges.";
+
+/// Zero-allocation byte counter implementing `fmt::Write` for float formatting lengths.
+struct LenWriter(usize);
+impl std::fmt::Write for LenWriter {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0 += s.len();
+        Ok(())
+    }
+}
+
+/// Exact UTF-8 JSON-encoded byte length of `s` (including enclosing quotes and escapes) without allocating.
+#[inline]
+fn json_string_len(s: &str) -> usize {
+    let mut len = s.len() + 2;
+    for &b in s.as_bytes() {
+        match b {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => len += 1,
+            0x00..=0x1f => len += 5, // \u00XX
+            _ => {}
+        }
+    }
+    len
+}
+
+/// Exact JSON-encoded byte length of a `serde_json::Value` without heap allocation.
+pub(crate) fn json_value_len(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                if u == 0 {
+                    1
+                } else {
+                    (u.ilog10() as usize) + 1
+                }
+            } else if let Some(i) = n.as_i64() {
+                let abs = i.unsigned_abs();
+                let digits = if abs == 0 { 1 } else { (abs.ilog10() as usize) + 1 };
+                digits + usize::from(i < 0)
+            } else {
+                let mut w = LenWriter(0);
+                let _ = write!(&mut w, "{n}");
+                w.0
+            }
+        }
+        Value::String(s) => json_string_len(s),
+        Value::Array(items) => {
+            if items.is_empty() {
+                2
+            } else {
+                2 + (items.len() - 1) + items.iter().map(json_value_len).sum::<usize>()
+            }
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                2
+            } else {
+                2 + (map.len() - 1)
+                    + map
+                        .iter()
+                        .map(|(k, v)| json_string_len(k) + 1 + json_value_len(v))
+                        .sum::<usize>()
+            }
+        }
+    }
+}
+
+#[inline]
 fn item_cost(item: &Value) -> usize {
-    serde_json::to_string(item).map_or(0, |s| s.len() + 1)
+    json_value_len(item) + 1
 }
 
 /// Drops tail items of `items` until `excess` bytes are removed; keeps at least one item.
-fn trim_tail(items: &mut Vec<Value>, mut excess: usize) -> Vec<Value> {
+/// Returns `(dropped_in_original_order, bytes_removed)`.
+fn trim_tail(items: &mut Vec<Value>, excess: usize) -> (Vec<Value>, usize) {
     let mut dropped = Vec::new();
-    while excess > 0 && items.len() > 1 {
+    let mut removed = 0usize;
+    while removed < excess && items.len() > 1 {
         let item = items.pop().expect("length checked");
-        excess = excess.saturating_sub(item_cost(&item));
+        removed += item_cost(&item);
         dropped.push(item);
     }
     dropped.reverse();
-    dropped
+    (dropped, removed)
 }
 
 fn trim_matches(data: &mut Value, pointer: &str, excess: usize) -> usize {
     let Some(items) = data.pointer_mut(pointer).and_then(Value::as_array_mut) else {
         return excess;
     };
-    let dropped = trim_tail(items, excess);
-    let removed: usize = dropped.iter().map(item_cost).sum();
+    let (dropped, removed) = trim_tail(items, excess);
     if !dropped.is_empty() {
+        let top_dirs = if pointer == "/paths" {
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for item in &dropped {
+                if let Some(path) = item.as_str() {
+                    let dir = path.split('/').next().unwrap_or(path);
+                    *counts.entry(dir).or_default() += 1;
+                }
+            }
+            let mut ranked: Vec<(&str, usize)> = counts.into_iter().collect();
+            ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            ranked.truncate(5);
+            let entries: Vec<Value> = ranked
+                .into_iter()
+                .map(|(dir, count)| json!({"dir": dir, "omitted": count}))
+                .collect();
+            (!entries.is_empty()).then_some(Value::Array(entries))
+        } else {
+            None
+        };
         let parent = pointer.rsplit_once('/').map_or("", |(parent, _)| parent);
         if let Some(object) = data.pointer_mut(parent).and_then(Value::as_object_mut) {
+            let prev_omitted = object
+                .get("omitted")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
             object.insert("truncated".into(), json!(true));
-            object.insert("omitted".into(), json!(dropped.len()));
+            object.insert("omitted".into(), json!(prev_omitted + dropped.len()));
+            if let Some(dirs) = top_dirs {
+                object.entry("top_dirs").or_insert(dirs);
+            }
         }
     }
     excess.saturating_sub(removed)
+}
+
+/// Truncates a string to at most `max_bytes` on a UTF-8 char boundary.
+#[inline]
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 /// Moves overflowing snippets (and surplus lines of a lone snippet) into `next_ranges`.
@@ -47,29 +162,67 @@ fn trim_snippets(data: &mut Value, excess: usize) -> usize {
     let Some(items) = data.get_mut("snippets").and_then(Value::as_array_mut) else {
         return excess;
     };
-    let mut dropped = trim_tail(items, excess);
-    let mut removed: usize = dropped.iter().map(item_cost).sum();
+    let (mut dropped, mut removed) = trim_tail(items, excess);
     if removed < excess
         && let Some(last) = items.last_mut()
     {
         let original_end = last.get("end").and_then(Value::as_u64);
         let start = last.get("start").and_then(Value::as_u64).unwrap_or(1);
-        let mut kept = 0usize;
+        let mut popped = 0u64;
         if let Some(lines) = last.get_mut("lines").and_then(Value::as_array_mut) {
             let mut need = excess - removed;
             while need > 0 && lines.len() > 1 {
+                // Never pop an interior elision marker; stop tail trimming before it so line numbers stay exact.
+                if lines
+                    .last()
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.starts_with("... ["))
+                {
+                    break;
+                }
                 let line = lines.pop().expect("length checked");
-                let cost = line.as_str().map_or(2, |s| s.len() + 3);
+                let cost = line.as_str().map_or(2, |s| json_string_len(s) + 1);
                 need = need.saturating_sub(cost);
                 removed += cost;
+                popped += 1;
             }
-            kept = lines.len();
+            // If a lone/remaining minified line still overflows <8KiB, truncate it safely in-place.
+            if need > 0 {
+                const SUFFIX: &str = "... [line truncated to stay inline (<8KiB)]";
+                for entry in lines.iter_mut().rev() {
+                    if need == 0 {
+                        break;
+                    }
+                    if let Some(raw) = entry.as_str()
+                        && !raw.starts_with("... [")
+                        && raw.len() > SUFFIX.len() + 128
+                    {
+                        let old_cost = json_string_len(raw);
+                        let target_raw = raw
+                            .len()
+                            .saturating_sub(need + SUFFIX.len() + 32)
+                            .max(128);
+                        let cut = floor_char_boundary(raw, target_raw);
+                        let truncated = format!("{}{SUFFIX}", &raw[..cut]);
+                        let new_cost = json_string_len(&truncated);
+                        if new_cost < old_cost {
+                            let saved = old_cost - new_cost;
+                            *entry = Value::String(truncated);
+                            need = need.saturating_sub(saved);
+                            removed += saved;
+                        }
+                    }
+                }
+            }
         }
-        if kept > 0 && original_end.is_some_and(|end| start + kept as u64 - 1 < end) {
-            let kept_end = start + kept as u64 - 1;
+        if popped > 0
+            && let Some(orig_end) = original_end
+            && orig_end >= start + popped
+        {
+            let kept_end = orig_end - popped;
             last["end"] = json!(kept_end);
             if let Some(path) = last.get("path").cloned() {
-                dropped.push(json!({"path": path, "start": kept_end + 1, "end": original_end}));
+                dropped.push(json!({"path": path, "start": kept_end + 1, "end": orig_end}));
             }
         }
     }
@@ -81,7 +234,20 @@ fn trim_snippets(data: &mut Value, excess: usize) -> usize {
         let object = data.as_object_mut().expect("data object");
         let mut merged = next;
         if let Some(existing) = object.get("next_ranges").and_then(Value::as_array) {
-            merged.extend(existing.iter().cloned());
+            for item in existing {
+                if let (Some(last), Some(cur_path), Some(cur_start), Some(cur_end)) = (
+                    merged.last_mut(),
+                    item.get("path").and_then(Value::as_str),
+                    item.get("start").and_then(Value::as_u64),
+                    item.get("end").and_then(Value::as_u64),
+                ) && last.get("path").and_then(Value::as_str) == Some(cur_path)
+                    && last.get("end").and_then(Value::as_u64) == Some(cur_start.saturating_sub(1))
+                {
+                    last["end"] = json!(cur_end);
+                } else {
+                    merged.push(item.clone());
+                }
+            }
         }
         object.insert("next_ranges".into(), Value::Array(merged));
         object.insert("complete".into(), json!(false));
@@ -104,6 +270,101 @@ fn paged_from_snippets(snippets: Vec<Value>, root: Option<&str>) -> Value {
     Value::Object(object)
 }
 
+fn trim_status_value(data: &mut Value) -> bool {
+    let Some(obj) = data.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(cov) = obj.get_mut("coverage").and_then(Value::as_object_mut)
+        && let Some(globs) = cov.get_mut("globs").and_then(Value::as_array_mut)
+        && globs.len() > 8
+    {
+        let total = globs.len();
+        globs.truncate(8);
+        cov.insert("globs_count".into(), json!(total));
+        changed = true;
+    }
+    if let Some(perf) = obj.get_mut("performance").and_then(Value::as_object_mut) {
+        for key in ["recent_requests", "recent_clients", "recent_background", "evictions"] {
+            if let Some(arr) = perf.get_mut(key).and_then(Value::as_array_mut)
+                && arr.len() > 2
+            {
+                let total = arr.len();
+                let keep_from = total - 2;
+                arr.drain(..keep_from);
+                perf.insert(format!("{key}_total"), json!(total));
+                changed = true;
+            }
+        }
+    }
+    if json_value_len(data) > TARGET_BUDGET {
+        for heavy in ["performance", "recent_requests", "recent_clients", "recent_background"] {
+            let removed = data
+                .as_object_mut()
+                .is_some_and(|obj| obj.remove(heavy).is_some());
+            if removed {
+                changed = true;
+                if json_value_len(data) <= TARGET_BUDGET {
+                    break;
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn trim_workspaces_value(data: &mut Value) -> bool {
+    let mut changed = false;
+    if let Some(arr) = data.as_array_mut() {
+        for item in arr.iter_mut() {
+            if let Some(obj) = item.as_object_mut() {
+                if obj.remove("policy").is_some() {
+                    changed = true;
+                }
+                if let Some(globs) = obj.get_mut("globs").and_then(Value::as_array_mut)
+                    && globs.len() > 6
+                {
+                    let total = globs.len();
+                    globs.truncate(6);
+                    obj.insert("globs_count".into(), json!(total));
+                    changed = true;
+                }
+                if obj.remove("default_excludes").is_some() {
+                    changed = true;
+                }
+            }
+        }
+        let mut total_len = if arr.is_empty() {
+            2
+        } else {
+            2 + (arr.len() - 1) + arr.iter().map(json_value_len).sum::<usize>()
+        };
+        if total_len > TARGET_BUDGET {
+            let total = arr.len();
+            let cap = TARGET_BUDGET.saturating_sub(140);
+            while arr.len() > 1 && total_len > cap {
+                if let Some(popped) = arr.pop() {
+                    total_len = total_len.saturating_sub(json_value_len(&popped) + 1);
+                    changed = true;
+                }
+            }
+            if arr.len() < total {
+                let omitted = total - arr.len();
+                let kept = std::mem::take(arr);
+                *data = json!({
+                    "workspaces": kept,
+                    "total_workspaces": total,
+                    "omitted": omitted,
+                    "truncated": true,
+                    "inline_notice": NOTICE,
+                });
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn trim_value(name: &str, data: &mut Value, excess: usize) -> usize {
     match name {
         "code_files" => trim_matches(data, "/paths", excess),
@@ -116,46 +377,92 @@ fn trim_value(name: &str, data: &mut Value, excess: usize) -> usize {
     }
 }
 
+pub(crate) fn is_inline_managed_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "code_files" | "code_grep" | "code_context" | "code_read" | "code_status" | "code_workspaces"
+    )
+}
+
+/// Trims an already-parsed `Value` in-place to fit `TARGET_BUDGET` without cloning the tree.
+/// Returns `Ok(serialized)` when within budget or trimmed, or `Err(original)` when untouched/unsupported.
+pub(crate) fn fit_inline_value_owned(
+    name: &str,
+    root: Option<&str>,
+    parsed: Value,
+) -> std::result::Result<String, Value> {
+    if !is_inline_managed_tool(name) {
+        return Err(parsed);
+    }
+    let initial_len = json_value_len(&parsed);
+    if initial_len <= TARGET_BUDGET {
+        return serde_json::to_string(&parsed).map_err(|_| parsed);
+    }
+    if name == "code_status" {
+        let mut value = parsed;
+        if trim_status_value(&mut value) {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("inline_notice".into(), json!(NOTICE));
+            }
+            return serde_json::to_string(&value).map_err(|_| value);
+        }
+        return Err(value);
+    }
+    if name == "code_workspaces" {
+        let mut value = parsed;
+        if trim_workspaces_value(&mut value) {
+            return serde_json::to_string(&value).map_err(|_| value);
+        }
+        return Err(value);
+    }
+    let mut value = match parsed {
+        Value::Array(snippets) if name == "code_read" => paged_from_snippets(snippets, root),
+        Value::Object(_) => parsed,
+        other => return Err(other),
+    };
+    let mut need = json_value_len(&value).saturating_sub(TARGET_BUDGET) + NOTICE.len() + 96;
+    let mut trimmed_any = false;
+    for _ in 0..5 {
+        let left = trim_value(name, &mut value, need);
+        if left == need {
+            break;
+        }
+        trimmed_any = true;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("inline_notice".into(), json!(NOTICE));
+        }
+        let current_len = json_value_len(&value);
+        if current_len <= TARGET_BUDGET {
+            break;
+        }
+        need = current_len - TARGET_BUDGET + 16;
+    }
+    if !trimmed_any {
+        return Err(value);
+    }
+    serde_json::to_string(&value).map_err(|_| value)
+}
+
+/// Trims an already-parsed `Value` in-place to fit `TARGET_BUDGET` without cloning the tree.
+/// Returns `Some(serialized)` if trimming occurred or serialization succeeded within budget,
+/// or `None` if the value could not be trimmed safely.
+pub(crate) fn fit_inline_value(name: &str, root: Option<&str>, parsed: Value) -> Option<String> {
+    fit_inline_value_owned(name, root, parsed).ok()
+}
+
 /// Returns `text` unchanged when it fits or cannot be safely trimmed.
 /// Reserves 1 byte (`INLINE_BUDGET - 1`) so MCP can append a trailing newline before `CCTX_TRACE`.
 pub fn fit_inline(name: &str, root: Option<&str>, text: String) -> String {
-    const TARGET_BUDGET: usize = INLINE_BUDGET - 1;
-    if text.len() <= TARGET_BUDGET || !matches!(name, "code_files" | "code_grep" | "code_context" | "code_read") {
+    if text.len() <= TARGET_BUDGET || !is_inline_managed_tool(name) {
         return text;
     }
     let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
         return text;
     };
-    let original = match parsed {
-        Value::Array(snippets) if name == "code_read" => paged_from_snippets(snippets, root),
-        Value::Object(_) => parsed,
-        _ => return text,
-    };
-    // Continuation metadata grows the output, so widen the trim until it fits.
-    let mut extra = NOTICE.len() + 120;
-    let mut best = text.clone();
-    for _ in 0..5 {
-        let mut value = original.clone();
-        let excess = text.len().saturating_sub(TARGET_BUDGET) + extra;
-        if trim_value(name, &mut value, excess) == excess {
-            break;
-        }
-        if let Some(object) = value.as_object_mut() {
-            object.insert("inline_notice".into(), json!(NOTICE));
-        }
-        let Ok(out) = serde_json::to_string(&value) else {
-            break;
-        };
-        let size = out.len();
-        if size < best.len() {
-            best = out;
-        }
-        if size <= TARGET_BUDGET {
-            break;
-        }
-        extra += size - TARGET_BUDGET + 16;
+    match fit_inline_value(name, root, parsed) {
+        Some(out) if out.len() < text.len() => out,
+        _ => text,
     }
-    best
 }
 
 #[cfg(test)]
@@ -258,5 +565,26 @@ mod tests {
         let value: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(value["search"]["matches"][0]["line"], 1);
         assert!(!value["next_ranges"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn json_value_len_matches_serde_json_exact_bytes() {
+        let samples = [
+            json!(null),
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(123456),
+            json!(-98765),
+            json!("plain \"quoted\" \\slash\n\t\x01한글"),
+            json!({"a": [1, 2, "x\"y"], "b": {"nested": true}}),
+        ];
+        for sample in samples {
+            assert_eq!(
+                json_value_len(&sample),
+                serde_json::to_string(&sample).unwrap().len(),
+                "mismatch for {sample}"
+            );
+        }
     }
 }

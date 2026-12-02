@@ -476,6 +476,22 @@ fn append_entry_to_store(store: &mut JournalStore, draft: EntryDraft<'_>) -> Res
         return Ok(last.clone());
     }
 
+    let cleaned_detail = clean_detail(detail);
+    // Collapse identical recent entries in the same session to save ring capacity & compaction tokens.
+    let recent_start = store.entries.len().saturating_sub(8);
+    if let Some(existing) = store.entries[recent_start..].iter_mut().rev().find(|e| {
+        e.session_id == session_id
+            && e.kind == kind
+            && e.summary == clean_sum
+            && e.files == clean_files
+            && e.tags == clean_tags
+            && (cleaned_detail.is_none() || e.detail == cleaned_detail)
+    }) {
+        existing.ts_unix = now_unix();
+        existing.pinned |= pinned;
+        return Ok(existing.clone());
+    }
+
     let seq = store.next_seq.max(1);
     store.next_seq = seq + 1;
     let entry = JournalEntry {
@@ -487,7 +503,7 @@ fn append_entry_to_store(store: &mut JournalStore, draft: EntryDraft<'_>) -> Res
         summary: clean_sum,
         files: clean_files,
         tags: clean_tags,
-        detail: clean_detail(detail),
+        detail: cleaned_detail,
     };
     store.entries.push(entry.clone());
     Ok(entry)
@@ -593,6 +609,21 @@ pub fn render_state_block(
     }
     if !edited_files.is_empty() {
         let preview: Vec<&str> = edited_files.iter().take(10).map(String::as_str).collect();
+        let all_refs: Vec<&str> = entries
+            .iter()
+            .flat_map(|e| e.files.iter().map(String::as_str))
+            .collect();
+        let related_tests = preview
+            .first()
+            .map(|first| crate::dep_graph_lite::related_test_candidates(first, &all_refs))
+            .unwrap_or_default();
+        let diff_stat = crate::diff_budget::format_compact_diff_stat(edited_files.len(), 0);
+        if !related_tests.is_empty() && body.len() + 128 < main_limit {
+            body.push_str(&format!(
+                "related_tests({diff_stat}): {}\n",
+                related_tests.into_iter().take(4).collect::<Vec<_>>().join(", ")
+            ));
+        }
         let extra = if edited_files.len() > 10 {
             format!(" (+{} more)", edited_files.len() - 10)
         } else {

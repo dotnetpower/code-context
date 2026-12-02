@@ -40,6 +40,9 @@ pub fn classify(error: Option<&str>) -> &'static str {
 
 /// Fine-grained failure code used by `cctx usage` to explain why a call failed.
 pub fn detail(error: Option<&str>) -> &'static str {
+    if error.is_some_and(|m| m.contains("ZIP bomb") || m.contains("SVG_SECURITY_THREAT") || m.contains("NUL byte is forbidden")) {
+        return "security_rejected";
+    }
     let Some(message) = error else { return "success"; };
     if message.contains("CACHE_LOAD_FAILED") {
         "cache_load_failed"
@@ -144,5 +147,17 @@ mod tests {
         assert_eq!(classify(Some("READ_RANGE_OUT_OF_BOUNDS")), "invalid_request");
         assert_eq!(classify(Some("READ_UNAVAILABLE reason=missing_on_disk")), "invalid_request");
         assert_eq!(classify(Some("CACHE_LOAD_FAILED: cannot allocate")), "system_error");
+    }
+}
+
+#[cfg(test)]
+mod security_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn security_rejections_classify_distinctly_in_detail() {
+        assert_eq!(detail(Some("ZIP bomb detected: compression ratio exceeds safety limit")), "security_rejected");
+        assert_eq!(detail(Some("NUL byte is forbidden in relative path")), "security_rejected");
+        assert_eq!(detail(Some("CACHE_MISS root=/a")), "cache_miss");
     }
 }

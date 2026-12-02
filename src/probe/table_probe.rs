@@ -1075,6 +1075,9 @@ pub fn validate_readonly_sql(raw: &str) -> Result<String> {
                 | "COMMIT"
                 | "ROLLBACK"
                 | "SAVEPOINT"
+                | "RELEASE"
+                | "ANALYZE"
+                | "TRIGGER"
                 | "LOAD_EXTENSION"
                 | "WRITEFILE"
                 | "READFILE"
@@ -2128,7 +2131,10 @@ fn render_csv_text(s: &CsvSummary) -> String {
     }
     for (i, sample) in s.samples.iter().enumerate() {
         if let Ok(txt) = serde_json::to_string(sample) {
-            lines.push(format!("  sample[{i}]: {}", truncate_utf8_chars(&txt, 480)));
+            lines.push(format!(
+                "  sample[{i}]: {}",
+                crate::token_compressor::truncate_utf8_to_budget(&txt, 480)
+            ));
         }
     }
     clamp_utf8_bytes(&lines.join("\n"), INLINE_BUDGET)

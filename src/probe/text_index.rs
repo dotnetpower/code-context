@@ -49,7 +49,11 @@ pub struct AnomalyDigest {
 
 /// Strips ANSI CSI/OSC terminal escape sequences so log chunks neither waste BPE tokens nor break matching.
 pub fn strip_ansi_escapes(input: &str) -> String {
-    if !input.as_bytes().contains(&0x1b) {
+    let bytes = input.as_bytes();
+    if memchr::memchr2(0x1b, b'\r', bytes).is_none() {
+        return input.to_owned();
+    }
+    if memchr::memchr(0x1b, bytes).is_none() {
         return input.replace("\r\n", "\n").replace('\r', "\n");
     }
     let mut out = String::with_capacity(input.len());
@@ -104,8 +108,19 @@ fn looks_like_token_prefix(tok: &str) -> bool {
             || trimmed.starts_with("ghs_")
             || trimmed.starts_with("github_pat_")
             || trimmed.starts_with("sk-")
+            || trimmed.starts_with("sk_live_")
+            || trimmed.starts_with("rk_live_")
+            || trimmed.starts_with("whsec_")
             || trimmed.starts_with("xoxb-")
             || trimmed.starts_with("xoxp-")
+            || trimmed.starts_with("xoxe-")
+            || trimmed.starts_with("xoxa-")
+            || trimmed.starts_with("xapp-")
+            || trimmed.starts_with("hf_")
+            || trimmed.starts_with("npm_")
+            || trimmed.starts_with("pypi-")
+            || trimmed.starts_with("SG.")
+            || trimmed.starts_with("AIza")
             || trimmed.starts_with("eyJ"))
     {
         return true;
@@ -117,6 +132,40 @@ fn looks_like_token_prefix(tok: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Fast pre-check: returns false when a line cannot contain URLs, tokens, auth headers, PEM blocks, or key=val pairs.
+#[inline]
+fn line_may_contain_secret(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if memchr::memchr3(b'=', b':', b'@', bytes).is_some() {
+        return true;
+    }
+    if memchr::memmem::find(bytes, b"-----BEGIN").is_some() {
+        return true;
+    }
+    let lower = line.to_ascii_lowercase();
+    lower.contains("bearer")
+        || lower.contains("basic ")
+        || line.contains("ghp_")
+        || line.contains("gho_")
+        || line.contains("ghu_")
+        || line.contains("ghs_")
+        || line.contains("github_pat_")
+        || line.contains("sk-")
+        || line.contains("sk_live_")
+        || line.contains("rk_live_")
+        || line.contains("whsec_")
+        || line.contains("xox")
+        || line.contains("xapp-")
+        || line.contains("AIza")
+        || line.contains("AKIA")
+        || line.contains("ASIA")
+        || line.contains("eyJ")
+        || line.contains("hf_")
+        || line.contains("npm_")
+        || line.contains("pypi-")
+        || line.contains("SG.")
 }
 
 fn redact_token_preserving_punct(tok: &str) -> String {
@@ -135,11 +184,28 @@ fn redact_token_preserving_punct(tok: &str) -> String {
     format!("{}<REDACTED>{}", &tok[..lead_len], &tok[end..])
 }
 
-/// Redacts URLs, Bearer headers, GitHub/OpenAI/AWS tokens, and sensitive `KEY=VALUE` / `"key": "value"` pairs.
+/// Redacts URLs, Bearer/Basic headers, PEM private key blocks, cloud/API tokens, BIDI Trojan controls, and sensitive `KEY=VALUE` / `"key": "value"` pairs.
 pub fn redact_unstructured_text(raw: &str, extra_secrets: &[String]) -> String {
-    let cleaned = strip_ansi_escapes(raw);
+    let ansi_clean = strip_ansi_escapes(raw);
+    let cleaned = crate::security_guards::strip_bidi_controls(&ansi_clean);
     let mut out_lines = Vec::new();
+    let mut in_pem_private = false;
     for line in cleaned.split('\n') {
+        if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
+            in_pem_private = true;
+            out_lines.push("<REDACTED_PRIVATE_KEY>".to_string());
+            continue;
+        }
+        if in_pem_private {
+            if line.contains("-----END") && line.contains("PRIVATE KEY") {
+                in_pem_private = false;
+            }
+            continue;
+        }
+        if !line_may_contain_secret(line) {
+            out_lines.push(line.to_string());
+            continue;
+        }
         let mut redacted_line = redact_json_like_pairs(line);
         let tokens: Vec<&str> = redacted_line.split_whitespace().collect();
         let mut rebuilt = Vec::with_capacity(tokens.len());
@@ -191,7 +257,10 @@ pub fn redact_unstructured_text(raw: &str, extra_secrets: &[String]) -> String {
                 let clean_k = k
                     .trim_start_matches('-')
                     .trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | '['));
-                if !v.is_empty() && !clean_k.is_empty() && is_sensitive_key_name(clean_k) {
+                if !v.is_empty()
+                    && ((!clean_k.is_empty() && is_sensitive_key_name(clean_k))
+                        || looks_like_token_prefix(v))
+                {
                     rebuilt.push(format!("{k}=<REDACTED>"));
                     continue;
                 }
@@ -264,9 +333,29 @@ fn redact_json_like_pairs(line: &str) -> String {
     out
 }
 
-/// Scans text lines to summarize `FATAL`/`PANIC`, `ERROR`/`FAIL`, and `WARN` counts with representative lines.
+/// Normalizes volatile digits/hex/UUID spans so duplicate error lines collapse into a single highlight with `xN` count.
+fn anomaly_signature(trimmed: &str) -> String {
+    let mut sig = String::with_capacity(trimmed.len().min(140));
+    let mut in_num = false;
+    for ch in trimmed.chars().take(160) {
+        if ch.is_ascii_digit() {
+            if !in_num {
+                sig.push('#');
+                in_num = true;
+            }
+        } else {
+            in_num = false;
+            sig.push(ch.to_ascii_lowercase());
+        }
+    }
+    sig
+}
+
+/// Scans text lines to summarize `FATAL`/`PANIC`, `ERROR`/`FAIL`, and `WARN` counts with deduplicated representative lines.
 pub fn summarize_anomalies(text: &str, max_highlights: usize) -> AnomalyDigest {
     let mut digest = AnomalyDigest::default();
+    let mut sig_to_idx: HashMap<(u8, String), usize> = HashMap::new();
+    let mut entries: Vec<(u8, usize, String, usize)> = Vec::new();
     for (idx, raw_line) in text.lines().enumerate() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
@@ -289,30 +378,46 @@ pub fn summarize_anomalies(text: &str, max_highlights: usize) -> AnomalyDigest {
                 || lower.contains("[fail]"));
         let is_warn = !is_fatal && !is_error && (lower.contains("warn") || lower.contains("deprecated"));
 
-        if is_fatal {
+        let sev = if is_fatal {
             digest.fatal_count += 1;
-            if digest.highlights.len() < max_highlights {
-                digest.highlights.push(format!(
-                    "L{line_no} [FATAL]: {}",
-                    super::truncate_utf8_chars(trimmed, 140)
-                ));
-            }
+            2u8
         } else if is_error {
             digest.error_count += 1;
-            if digest.highlights.len() < max_highlights {
-                digest.highlights.push(format!(
-                    "L{line_no} [ERROR]: {}",
-                    super::truncate_utf8_chars(trimmed, 140)
-                ));
-            }
+            1u8
         } else if is_warn {
             digest.warn_count += 1;
-            if digest.highlights.len() < max_highlights && digest.fatal_count == 0 && digest.error_count == 0 {
-                digest.highlights.push(format!(
-                    "L{line_no} [WARN]: {}",
-                    super::truncate_utf8_chars(trimmed, 140)
-                ));
+            if digest.fatal_count > 0 || digest.error_count > 0 {
+                continue;
             }
+            0u8
+        } else {
+            continue;
+        };
+
+        let key = (sev, anomaly_signature(trimmed));
+        if let Some(&existing_idx) = sig_to_idx.get(&key) {
+            entries[existing_idx].3 += 1;
+        } else if entries.len() < max_highlights.saturating_mul(4).max(16) {
+            let slot = entries.len();
+            sig_to_idx.insert(key, slot);
+            entries.push((sev, line_no, super::truncate_utf8_chars(trimmed, 140), 1));
+        }
+    }
+    let has_err_or_fatal = digest.fatal_count > 0 || digest.error_count > 0;
+    if has_err_or_fatal {
+        entries.retain(|e| e.0 > 0);
+    }
+    entries.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (sev, line_no, preview, count) in entries.into_iter().take(max_highlights) {
+        let tag = match sev {
+            2 => "FATAL",
+            1 => "ERROR",
+            _ => "WARN",
+        };
+        if count > 1 {
+            digest.highlights.push(format!("L{line_no} [{tag} x{count}]: {preview}"));
+        } else {
+            digest.highlights.push(format!("L{line_no} [{tag}]: {preview}"));
         }
     }
     digest

@@ -106,7 +106,13 @@ function formatCompactStatusJson(value: JsonValue): string {
     }
     clone.performance = perf;
   }
-  return JSON.stringify(clone);
+  let serialized = JSON.stringify(clone);
+  if (utf8Bytes(serialized) > MAX_INLINE_CHARS) {
+    delete clone.performance;
+    clone.inline_notice = 'status trimmed to stay inline (<8KiB)';
+    serialized = JSON.stringify(clone);
+  }
+  return serialized;
 }
 
 function formatCompactWorkspacesJson(value: JsonValue): string {
@@ -136,7 +142,27 @@ function formatCompactWorkspacesJson(value: JsonValue): string {
     }
     return item;
   });
-  return JSON.stringify(compacted);
+  let serialized = JSON.stringify(compacted);
+  if (utf8Bytes(serialized) > MAX_INLINE_CHARS) {
+    const kept: JsonValue[] = [];
+    let used = 160;
+    for (const entry of compacted) {
+      const itemBytes = utf8Bytes(JSON.stringify(entry)) + 1;
+      if (kept.length > 0 && used + itemBytes > MAX_INLINE_CHARS) {
+        break;
+      }
+      kept.push(entry);
+      used += itemBytes;
+    }
+    serialized = JSON.stringify({
+      workspaces: kept,
+      total_workspaces: compacted.length,
+      omitted: compacted.length - kept.length,
+      truncated: kept.length < compacted.length,
+      inline_notice: 'workspaces trimmed to stay inline (<8KiB)',
+    });
+  }
+  return serialized;
 }
 
 export function validateDaemonStatus(value: JsonValue): void {
@@ -330,9 +356,57 @@ function formatSnippets(value: JsonValue, maxChars = MAX_INLINE_CHARS): string {
       }
       break;
     }
+    const displaySha = item.sha.length === 64 ? item.sha.slice(0, 12) : item.sha;
+    // Pre-compute overlap elision BEFORE the charLimit budget loop so elided lines
+    // do not consume inline budget or prematurely push unread lines into next_ranges.
+    let elideStart = -1;
+    let elideEnd = -1;
+    let elideMarker: string | undefined;
+    const overlapMatch = item.notice?.match(/OVERLAP_READ: lines (\d+)\.\.(\d+) already read/);
+    if (overlapMatch) {
+      const ovStart = Number(overlapMatch[1]);
+      const ovEnd = Number(overlapMatch[2]);
+      const ovLen = ovEnd - ovStart + 1;
+      const totalLen = item.rawLines.length;
+      if (ovStart === item.start && ovEnd === item.end && totalLen >= 12) {
+        const keep = totalLen >= 30 ? 4 : 3;
+        if (totalLen > keep * 2) {
+          elideStart = keep;
+          elideEnd = totalLen - keep - 1;
+          elideMarker = `... [${totalLen - keep * 2} unchanged lines (${item.start + keep}..${item.end - keep}) omitted on exact duplicate read; sha256=${displaySha} unchanged — reuse context] ...`;
+        }
+      } else if (
+        (ovLen >= 20 || (ovLen >= 16 && ovLen * 3 >= totalLen * 2)) &&
+        ovStart >= item.start &&
+        ovEnd <= item.end &&
+        totalLen === item.end - item.start + 1
+      ) {
+        const cutStart = ovStart - item.start + 2;
+        const cutEnd = ovEnd - item.start - 2;
+        if (cutEnd < totalLen && cutEnd >= cutStart && cutEnd - cutStart + 1 >= 12) {
+          const omitted = cutEnd - cutStart + 1;
+          elideStart = cutStart;
+          elideEnd = cutEnd;
+          elideMarker = `... [${omitted} unchanged lines (${item.start + cutStart}..${item.start + cutEnd}) already read; sha256=${displaySha} unchanged — reuse context] ...`;
+        }
+      }
+    }
     const keptLines: string[] = [];
     let snippetChars = baseHeaderLen;
+    let actualEnd = item.start - 1;
     for (let k = 0; k < item.rawLines.length; k += 1) {
+      if (elideMarker !== undefined && k >= elideStart && k <= elideEnd) {
+        if (k === elideStart) {
+          const markerBytes = utf8Bytes(elideMarker);
+          if ((output.length > 0 || keptLines.length > 0) && used + snippetChars + markerBytes + 1 > charLimit) {
+            break;
+          }
+          snippetChars += markerBytes + 1;
+          keptLines.push(elideMarker);
+        }
+        actualEnd = item.start + k;
+        continue;
+      }
       const formatted = formatLine(item.rawLines[k] as string, item.start + k);
       const formattedBytes = utf8Bytes(formatted);
       if (
@@ -343,12 +417,12 @@ function formatSnippets(value: JsonValue, maxChars = MAX_INLINE_CHARS): string {
       }
       snippetChars += formattedBytes + 1;
       keptLines.push(formatted);
+      actualEnd = item.start + k;
     }
     if (keptLines.length === 0 && item.rawLines.length > 0) {
       keptLines.push(formatLine(item.rawLines[0] as string, item.start));
+      actualEnd = item.start;
     }
-    const actualEnd = item.start + keptLines.length - 1;
-    const displaySha = item.sha.length === 64 ? item.sha.slice(0, 12) : item.sha;
     const header = sameFileHeader
       ? `--- ${item.path}:${item.start}-${actualEnd}`
       : `--- ${item.path}:${item.start}-${actualEnd} sha256=${displaySha}`;
@@ -361,16 +435,7 @@ function formatSnippets(value: JsonValue, maxChars = MAX_INLINE_CHARS): string {
       output.push(noticeLine);
       used += utf8Bytes(noticeLine) + 1;
     }
-    const exactOverlapTag = `OVERLAP_READ: lines ${item.start}..${actualEnd} already read`;
-    const renderedLines =
-      item.notice?.includes(exactOverlapTag) && keptLines.length >= 30
-        ? [
-            ...keptLines.slice(0, 4),
-            `... [${keptLines.length - 8} unchanged lines (${item.start + 4}..${actualEnd - 4}) omitted on exact duplicate read; sha256=${displaySha} unchanged — reuse context] ...`,
-            ...keptLines.slice(keptLines.length - 4),
-          ]
-        : keptLines;
-    for (const line of renderedLines) {
+    for (const line of keptLines) {
       output.push(line);
       used += utf8Bytes(line) + 1;
     }

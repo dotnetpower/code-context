@@ -2,7 +2,7 @@
 title: "Quickstart & Agent Workflow"
 description: "Run your first block-clamped symbol lookup with #cctxNativeContext, handle cold-cache responses cleanly, configure subagents, and inspect live AIC/USD savings."
 category: setup
-verified: 2026-11-14
+verified: 2026-12-02
 sidebar:
   order: 2
 ---
@@ -57,11 +57,17 @@ Built-in subagents (`explore`, `general-purpose`, `code-review`, `research`, `se
 
 1. Always pass the explicit absolute `root` path in your subagent prompt.
 2. If tools are deferred in the subagent harness, have it discover `cctxNative*` or `code-context-code_*` via `tool_search` first.
-3. Optional: patch local subagent definitions into compact BPE-aligned formula specs so every subagent turn saves ~`63.1%` of instruction overhead:
+3. Patch local subagent definitions (covering both `@microsoft/copilot-sdk-*` and `@github/copilot-sdk-*` bundles across WSL and Windows) into compact BPE-aligned formula specs so every subagent turn saves ~`63.1%` of instruction overhead and routes source lookups to `cctx` first:
 
 ```sh
+python3 scripts/configure_subagents.py --style formula
 cctx --root /path/to/project prompt --style formula --target instructions
 ```
+
+### Cache TTL & long-session hygiene
+
+- **Long sessions (`>= 150` turns or `~250K` tokens):** Record verified decisions and active files with `cctx --root /path/to/project journal record`, then compact or hand off to a fresh session via `cctx --root /path/to/project journal resume` to stop re-paying large cached-prefix costs on every turn.
+- **Short implicit-cache TTL models (e.g., ~2-minute cache windows):** Avoid synchronous `>60–90s` blocking shell waits while holding large context; run incremental tests first or launch long builds asynchronously so warm prompt caches stay hot.
 
 ---
 

@@ -16,11 +16,13 @@ pub(crate) fn is_shell_tool_name(name: &str) -> bool {
             | "Bash"
             | "run_in_terminal"
             | "exec_command"
+            | "run_command"
             | "shell"
             | "local_shell"
             | "shell_command"
             | "container.exec"
             | "mcp__acp__Bash"
+            | "mcp__acp__Terminal"
     )
 }
 
