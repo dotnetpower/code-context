@@ -1392,15 +1392,15 @@ export class UsageSummary {
       const { sCount, cCount, pCount, eCount, savedTok: saved, savedAic, savedSecs } = this.effectiveBackendTotals(bu);
       const totalCalls = sCount + cCount + pCount + eCount;
       if (saved > 0 || savedAic > 0) {
-        const parts: string[] = [`$(database) CCTX +$${(savedAic * 0.001).toFixed(2)}`];
+        const costBase = bu.usedAic + savedAic;
+        const costPctTag = costBase > 0 && savedAic > 0 ? ` (-${Math.round((100 * savedAic) / costBase)}%)` : '';
+        const parts: string[] = [`$(database) CCTX Saved $${(savedAic * 0.001).toFixed(2)}${costPctTag}`];
         if (savedSecs >= 1) {
           parts.push(`~${formatCompactDuration(savedSecs, true)}`);
         }
         parts.push(`${formatShortTokens(saved)} tok`);
         if (eCount >= 5 && totalCalls > 0 && eCount / totalCalls >= 0.02) {
           parts.push(`$(warning) Err ${eCount}`);
-        } else if (bu.selectionPercent !== undefined) {
-          parts.push(`${Math.round(bu.selectionPercent)}%`);
         }
         return parts.join(' · ');
       }
@@ -1415,10 +1415,10 @@ export class UsageSummary {
     const savedAic = this.estimatedAicSaved;
     const topModel = this.sessionTelemetry?.models[0]?.displayName;
     if (topModel && saved > 0) {
-      return `${base} · ${topModel} · ~${formatCompactTokens(saved)} tok (+$${(savedAic * 0.001).toFixed(2)})`;
+      return `${base} · ${topModel} · ~${formatCompactTokens(saved)} tok (saved $${(savedAic * 0.001).toFixed(2)})`;
     }
     if (saved > 0) {
-      return `${base} · ~${formatCompactTokens(saved)} tok (+$${(savedAic * 0.001).toFixed(2)})`;
+      return `${base} · ~${formatCompactTokens(saved)} tok (saved $${(savedAic * 0.001).toFixed(2)})`;
     }
     return base;
   }
@@ -1430,17 +1430,19 @@ export class UsageSummary {
       const effMs = this.effectiveLatencyMs();
       const latLabel = formatSmartMs(effMs);
       const adoptLabel = bu.selectionPercent !== undefined ? `${bu.selectionPercent.toFixed(1)}%` : 'n/a';
+      const costBase = bu.usedAic + savedAic;
+      const costPctStr = costBase > 0 ? `-${((100 * savedAic) / costBase).toFixed(1)}%` : '0%';
       const activeModels = bu.models.filter((m) => m.inputTokens > 0 || m.outputTokens > 0 || m.usedAic > 0 || m.cctxCalls > 0);
       const modelLine = activeModels.length > 0
-        ? `Models (${bu.sessions} sessions, ${bu.turns} turns, spend $${(bu.usedAic * 0.001).toFixed(2)}): ` +
+        ? `Models (${bu.sessions} sessions, ${bu.turns} turns, est. $${(costBase * 0.001).toFixed(2)} → actual $${(bu.usedAic * 0.001).toFixed(2)}): ` +
           activeModels
             .slice(0, 6)
-            .map((m) => `${m.displayName} (${m.effort}, ${m.turns}t, +$${(m.savedAic * 0.001).toFixed(2)}, ~${formatCompactDuration(m.savedSecs)})`)
+            .map((m) => `${m.displayName} (${m.effort}, ${m.turns}t, -$${(m.savedAic * 0.001).toFixed(2)}, ~${formatCompactDuration(m.savedSecs)})`)
             .join('; ')
         : undefined;
       return [
         `Code Context ${Math.round(bu.hours)}h savings (${bu.sessions} sessions · ${bu.turns} turns · adoption ${adoptLabel}).`,
-        `Saved: +$${(savedAic * 0.001).toFixed(2)} · ~${formatCompactDuration(savedSecs)} · ~${formatCompactTokens(savedTok)} tok (median speed ${latLabel}; OK ${sCount}, miss ${cCount}, denied ${pCount}, err ${eCount}).`,
+        `Saved: -$${(savedAic * 0.001).toFixed(2)} (${costPctStr}) · ~${formatCompactDuration(savedSecs)} · -${formatCompactTokens(savedTok)} tok (median speed ${latLabel}; OK ${sCount}, miss ${cCount}, denied ${pCount}, err ${eCount}).`,
         ...(modelLine ? [modelLine] : []),
         'Click for full 24h dashboard, daemon status and adaptive memory.',
       ].join('\n');
@@ -1475,8 +1477,7 @@ export class UsageSummary {
     const bu = this.backendUsage;
     if (bu) {
       const c = this.counts;
-      const { sCount, cCount, pCount, eCount, savedTok, savedAic, savedSecs } = this.effectiveBackendTotals(bu);
-      const totalCalls = sCount + cCount + pCount + eCount;
+      const { sCount, cCount, savedTok, savedAic, savedSecs } = this.effectiveBackendTotals(bu);
       const warmHitPct = bu.warmHitPercent !== undefined
         ? `${bu.warmHitPercent.toFixed(1)}%`
         : (sCount + cCount) > 0
@@ -1487,38 +1488,95 @@ export class UsageSummary {
       const latStr = formatSmartMs(effMs);
       const costBase = bu.usedAic + savedAic;
       const costPctStr = costBase > 0 ? `-${((100 * savedAic) / costBase).toFixed(1)}%` : '0%';
+      const estCostUsd = (costBase * 0.001).toFixed(2);
+      const actualCostUsd = (bu.usedAic * 0.001).toFixed(2);
+      const savedCostUsd = (savedAic * 0.001).toFixed(2);
+      const estInputWithout = bu.inputTokens + savedTok;
+      const tokPctStr = estInputWithout > 0 ? `-${((100 * savedTok) / estInputWithout).toFixed(1)}%` : '0%';
       const effTurns = Math.round(bu.effectiveAvoidedTurns > 0 ? bu.effectiveAvoidedTurns : bu.turnCompressionCalls);
       const cachePct = bu.promptCacheHitPercent !== undefined
         ? `${bu.promptCacheHitPercent.toFixed(1)}%`
         : bu.inputTokens > 0
           ? `${((100 * bu.cacheReadTokens) / bu.inputTokens).toFixed(1)}%`
           : '-';
+      const freshAndWrite = Math.max(0, bu.uncachedInputTokens + bu.cacheWriteTokens);
+
+      const tokEstCell = bu.inputTokens > 0 ? `~${formatShortTokens(estInputWithout)}` : '—';
+      const tokActCell = bu.inputTokens > 0 ? formatShortTokens(bu.inputTokens) : '—';
+      const tokSavedCell = bu.inputTokens > 0
+        ? `**-${formatShortTokens(savedTok)}** (\`${tokPctStr}\`)`
+        : `**-${formatShortTokens(savedTok)} tok**`;
+      const timeSavedCell = `**~${formatCompactDuration(savedSecs)}**${effTurns > 0 ? ` _(~${effTurns.toLocaleString('en-US')} turns)_` : ''}`;
 
       const lines: string[] = [
-        `### $(sparkle) Code Context — Last ${Math.round(bu.hours)}h  ·  ${bu.sessions} sessions · ${bu.turns.toLocaleString('en-US')} turns`,
+        `### $(sparkle) Code Context — Last ${Math.round(bu.hours)}h · ${bu.sessions} sessions · ${bu.turns.toLocaleString('en-US')} turns`,
         '',
-        '| 💰 Cost Saved | ⏱️ Time Saved | 🔥 Tokens Saved | 🎯 Adopt · Speed |',
-        '| :---: | :---: | :---: | :---: |',
-        `| **+$${(savedAic * 0.001).toFixed(2)}** (\`${costPctStr}\`) | **~${formatCompactDuration(savedSecs)}** | **~${formatShortTokens(savedTok)} tok** | ${adoptMain} · **${latStr}** |`,
-        `| _Spend $${(bu.usedAic * 0.001).toFixed(2)} (API +$${Math.round(savedAic * 0.01)})_ | _~${effTurns.toLocaleString('en-US')} turns + prefill_ | _Cache ${cachePct} hit_ | _${warmHitPct} warm (${sCount.toLocaleString('en-US')}/${totalCalls.toLocaleString('en-US')})_ |`,
+        '**$(graph-line) CCTX Savings Impact** _(Est. without CCTX → Actual)_',
+        '',
+        '| Metric | Without CCTX (Est.) | Actual | Saved by CCTX |',
+        '| :--- | ---: | ---: | ---: |',
+        `| 💰 **Cost** _(AIC @$0.001)_ | $${estCostUsd} | $${actualCostUsd} | **-$${savedCostUsd}** (\`${costPctStr}\`) |`,
+        `| 🔥 **Input Tokens** | ${tokEstCell} | ${tokActCell} | ${tokSavedCell} |`,
+        `| ⏱️ **Wait Time** | — | — | ${timeSavedCell} |`,
         '',
       ];
+
+      const directTok = bu.directTokensSaved + Math.max(0, savedTok - bu.tokensSaved);
+      const tokenBreakdown: string[] = [];
+      if (directTok > 0) { tokenBreakdown.push(`Payload trim \`${formatShortTokens(directTok)}\``); }
+      if (bu.compoundedTokensSaved > 0) { tokenBreakdown.push(`History re-read \`${formatShortTokens(bu.compoundedTokensSaved)}\``); }
+      if (bu.turnTokensSaved > 0) { tokenBreakdown.push(`Fewer turns \`${formatShortTokens(bu.turnTokensSaved)}\``); }
+      if (bu.bpeTokensSaved > 0) { tokenBreakdown.push(`BPE \`${formatShortTokens(bu.bpeTokensSaved)}\``); }
+
+      const ioSecs = bu.ioTimeSavedSecs + Math.max(0, savedSecs - bu.timeSavedSecs);
+      const timeBreakdown: string[] = [];
+      if (bu.turnTimeSavedSecs >= 0.5) { timeBreakdown.push(`LLM turns \`~${formatCompactDuration(bu.turnTimeSavedSecs, true)}\``); }
+      if (bu.prefillTimeSavedSecs >= 0.5) { timeBreakdown.push(`Prefill \`~${formatCompactDuration(bu.prefillTimeSavedSecs, true)}\``); }
+      if (ioSecs >= 0.5) { timeBreakdown.push(`RAM index \`~${formatCompactDuration(ioSecs, true)}\``); }
+
+      const apiEqUsd = savedAic * 0.01;
+      const apiEqStr = apiEqUsd >= 10
+        ? `$${Math.round(apiEqUsd).toLocaleString('en-US')}`
+        : `$${apiEqUsd.toFixed(2)}`;
+
+      if (tokenBreakdown.length > 0 || timeBreakdown.length > 0 || savedAic > 0) {
+        lines.push('> **Where savings came from**');
+        if (tokenBreakdown.length > 0) {
+          lines.push(`> - **Tokens (\`-${formatShortTokens(savedTok)}\`)**: ${tokenBreakdown.join(' · ')}`);
+        }
+        if (timeBreakdown.length > 0) {
+          lines.push(`> - **Time (\`~${formatCompactDuration(savedSecs)}\`)**: ${timeBreakdown.join(' · ')}`);
+        }
+        if (savedAic > 0) {
+          lines.push(`> - _Ref: Direct API list-price eq. saved \`~${apiEqStr}\` (@$0.01/AIC)_`);
+        }
+        lines.push('');
+      }
 
       const activeModels = bu.models.filter(
         (m) => m.inputTokens > 0 || m.outputTokens > 0 || m.usedAic > 0 || m.cctxCalls > 0,
       );
       if (activeModels.length > 0) {
-        const freshAndWrite = Math.max(0, bu.uncachedInputTokens + bu.cacheWriteTokens);
+        const inputMeta = bu.inputTokens > 0
+          ? ` · Input \`${formatShortTokens(bu.inputTokens)}\` _(Prompt Cache \`${cachePct}\` · Fresh+Write \`${formatShortTokens(freshAndWrite)}\`)_`
+          : '';
         lines.push(
-          `**$(hubot) Models** · Input \`${formatShortTokens(bu.inputTokens)}\` (Cache \`${cachePct}\` · Fresh+Write \`${formatShortTokens(freshAndWrite)}\`)`,
+          `**$(hubot) Models**${inputMeta}`,
           '',
-          '| Model | Turns | Spend → Saved | Time | Adopt |',
-          '| :--- | ---: | ---: | ---: | ---: |',
+          '| Model | Turns | Est. → Actual | Saved | Time | CCTX Use |',
+          '| :--- | ---: | ---: | ---: | ---: | ---: |',
         );
         for (const m of activeModels.slice(0, 6)) {
           const safeName = escapeMdCell(m.displayName);
           const safeEffort = escapeMdCell(m.effort === 'claude-agent' ? 'agent' : m.effort);
           const effTag = safeEffort && safeEffort !== '-' ? ` \`${safeEffort}\`` : '';
+          const mBase = m.usedAic + m.savedAic;
+          const mEstUsd = (mBase * 0.001).toFixed(2);
+          const mActualUsd = (m.usedAic * 0.001).toFixed(2);
+          const mSavedUsd = (m.savedAic * 0.001).toFixed(2);
+          const hasVisibleSavings = mSavedUsd !== '0.00';
+          const mPctTag = mBase > 0 && hasVisibleSavings ? ` \`-${Math.round((100 * m.savedAic) / mBase)}%\`` : '';
+          const savedCol = hasVisibleSavings ? `**-$${mSavedUsd}**${mPctTag}` : '$0.00';
           const timeCol = m.savedSecs >= 1 ? `~${formatCompactDuration(m.savedSecs, true)}` : '-';
           let adoptCol = m.cctxCalls > 0 ? `${m.cctxCalls.toLocaleString('en-US')}` : '0';
           if (m.adoptionPercent !== undefined) {
@@ -1528,7 +1586,7 @@ export class UsageSummary {
               : `${pctRound}% (${m.cctxCalls.toLocaleString('en-US')})`;
           }
           lines.push(
-            `| **${safeName}**${effTag} | ${m.turns.toLocaleString('en-US')} | $${(m.usedAic * 0.001).toFixed(2)} → **+$${(m.savedAic * 0.001).toFixed(2)}** | ${timeCol} | ${adoptCol} |`,
+            `| **${safeName}**${effTag} | ${m.turns.toLocaleString('en-US')} | $${mEstUsd} → $${mActualUsd} | ${savedCol} | ${timeCol} | ${adoptCol} |`,
           );
         }
         lines.push('');
@@ -1542,10 +1600,11 @@ export class UsageSummary {
         const srcCalls = shownTools.reduce((acc, t) => acc + t.calls, 0);
         const srcOk = shownTools.reduce((acc, t) => acc + t.successes, 0);
         const srcOkPct = srcCalls > 0 ? ((100 * srcOk) / srcCalls).toFixed(1) : '100.0';
+        const adoptSummary = bu.selectionPercent !== undefined ? ` · Adoption ${adoptMain}` : '';
         lines.push(
-          `**$(zap) Source Tools** · \`${srcCalls.toLocaleString('en-US')}\` calls (\`${srcOkPct}%\` OK)`,
+          `**$(zap) Source Tools**${adoptSummary} · \`${srcCalls.toLocaleString('en-US')}\` calls (\`${srcOkPct}%\` OK · \`${warmHitPct}\` warm · \`${latStr}\` median)`,
           '',
-          '| Tool | Calls | Avg Size | Speed (p50 / p95) |',
+          '| Tool | Calls | Avg Payload | Speed (p50 / p95) |',
           '| :--- | ---: | ---: | ---: |',
         );
         for (const t of shownTools) {
@@ -1602,7 +1661,7 @@ export class UsageSummary {
       '',
       '| 💰 Cost Saved (@$0.001) | 💎 API Value (@$0.01) | 🔥 Tokens Saved | 🎯 Warm Hit Rate | ⚡ Avg Latency |',
       '| :---: | :---: | :---: | :---: | :---: |',
-      `| **+$${(savedAic * 0.001).toFixed(2)}** (\`~${savedAic.toFixed(1)} AIC\`) | **+$${(savedAic * 0.01).toFixed(2)}** | **~${formatCompactTokens(this.totalEstimatedTokensSaved)} tok** | **${warmHitPct}** (${c.success}/${totalCalls}) | **${avgMs}** |`,
+      `| **-$${(savedAic * 0.001).toFixed(2)}** (\`~${savedAic.toFixed(1)} AIC\`) | **-$${(savedAic * 0.01).toFixed(2)}** | **-${formatCompactTokens(this.totalEstimatedTokensSaved)} tok** | **${warmHitPct}** (${c.success}/${totalCalls}) | **${avgMs}** |`,
       '',
     ];
     if (this.sessionTelemetry && this.sessionTelemetry.models.length > 0) {
@@ -1655,14 +1714,16 @@ export class UsageSummary {
       const effMs = this.effectiveLatencyMs();
       const latStr = effMs !== undefined ? `${effMs.toFixed(2)}ms` : '-';
       const adoptStr = bu.selectionPercent !== undefined ? `${bu.selectionPercent.toFixed(1)}%` : '-';
+      const costBase = bu.usedAic + savedAic;
+      const costPctStr = costBase > 0 ? `-${((100 * savedAic) / costBase).toFixed(1)}%` : '0%';
       const lines: string[] = [
         '╔══════════════════════════════════════════════════════════════════════════════════╗',
         `║  ⚡ CODE CONTEXT — UNIFIED ${Math.round(bu.hours)}H MODEL, TIME, TOKEN & COST SAVINGS DASHBOARD       ║`,
         '╠══════════════════════════════════════════════════════════════════════════════════╣',
-        `║  💰 COST SAVED (@$0.001/AIC) : +$${(savedAic * 0.001).toFixed(2)} USD (~${savedAic.toFixed(1)} AIC across ${bu.sessions} sessions / ${bu.turns} turns)`,
+        `║  💰 COST SAVED (@$0.001/AIC) : -$${(savedAic * 0.001).toFixed(2)} USD (${costPctStr}; est. $${(costBase * 0.001).toFixed(2)} → $${(bu.usedAic * 0.001).toFixed(2)} across ${bu.sessions} sessions / ${bu.turns} turns)`,
         `║  ⏱️ TIME SAVED (EST.)        : ~${formatCompactDuration(savedSecs)} (Turns ~${formatCompactDuration(bu.turnTimeSavedSecs)} + Prefill ~${formatCompactDuration(bu.prefillTimeSavedSecs)} + Index ~${formatCompactDuration(bu.ioTimeSavedSecs)})`,
-        `║  💎 API LIST VALUE (@$0.01)  : +$${(savedAic * 0.01).toFixed(2)} USD (GitHub AI Credits / API list ref.)`,
-        `║  🔥 TOKENS SAVED             : ~${formatCompactTokens(savedTok)} tok (Direct ~${formatCompactTokens(bu.directTokensSaved)} + Cache ~${formatCompactTokens(bu.compoundedTokensSaved)} + ${bu.turnCompressionCalls}x Turn ~${formatCompactTokens(bu.turnTokensSaved)})`,
+        `║  💎 API LIST VALUE (@$0.01)  : -$${(savedAic * 0.01).toFixed(2)} USD (GitHub AI Credits / API list ref.)`,
+        `║  🔥 TOKENS SAVED             : -${formatCompactTokens(savedTok)} tok (Direct ~${formatCompactTokens(bu.directTokensSaved)} + Cache ~${formatCompactTokens(bu.compoundedTokensSaved)} + ${bu.turnCompressionCalls}x Turn ~${formatCompactTokens(bu.turnTokensSaved)})`,
         `║  ⚡ UNIFIED CCTX CALLS       : S:${sCount} C:${cCount} P:${pCount} E:${eCount} · Adopt ${adoptStr} · Median ${latStr}`,
         '╚══════════════════════════════════════════════════════════════════════════════════╝',
       ];
@@ -1692,7 +1753,7 @@ export class UsageSummary {
             cachePct,
             `${formatCompactTokens(m.outputTokens)}+${formatCompactTokens(m.reasoningTokens)}`,
             `$${(m.usedAic * 0.001).toFixed(2)}`,
-            `+$${(m.savedAic * 0.001).toFixed(2)}`,
+            (m.savedAic * 0.001).toFixed(2) !== '0.00' ? `-$${(m.savedAic * 0.001).toFixed(2)}` : '$0.00',
             m.savedSecs >= 1 ? `~${formatCompactDuration(m.savedSecs, true)}` : '-',
             adoptPct,
           ];
@@ -1883,7 +1944,7 @@ export class UsageSummary {
         <td>${escapeHtml(formatCompactTokens(m.inputTokens))} (${mCache})</td>
         <td>${escapeHtml(formatCompactTokens(m.outputTokens))} + ${escapeHtml(formatCompactTokens(m.reasoningTokens))}</td>
         <td>$${(m.usedAic * 0.001).toFixed(2)}</td>
-        <td class="good">+$${(m.savedAic * 0.001).toFixed(2)}</td>
+        <td class="${(m.savedAic * 0.001).toFixed(2) !== '0.00' ? 'good' : ''}">${(m.savedAic * 0.001).toFixed(2) !== '0.00' ? `-$${(m.savedAic * 0.001).toFixed(2)}` : '$0.00'}</td>
         <td>${m.savedSecs >= 1 ? `~${escapeHtml(formatCompactDuration(m.savedSecs))}` : '-'}</td>
         <td>${adoptCell}</td>
       </tr>`;
@@ -1937,8 +1998,8 @@ export class UsageSummary {
   <div class="cards">
     <div class="card">
       <div class="card-label">Cost Saved (@$0.001/AIC)</div>
-      <div class="card-value">+$${(savedAic * 0.001).toFixed(2)} <span style="font-size:14px;font-weight:600">(${costPct})</span></div>
-      <div class="card-sub">With cctx $${(bu.usedAic * 0.001).toFixed(2)} · API list ref +$${(savedAic * 0.01).toFixed(2)}</div>
+      <div class="card-value">-$${(savedAic * 0.001).toFixed(2)} <span style="font-size:14px;font-weight:600">(${costPct})</span></div>
+      <div class="card-sub">Est. $${(costBase * 0.001).toFixed(2)} → Actual $${(bu.usedAic * 0.001).toFixed(2)} · API list ref ~$${(savedAic * 0.01).toFixed(2)}</div>
     </div>
     <div class="card">
       <div class="card-label">Time Saved (Est.)</div>

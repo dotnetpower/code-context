@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.27.1
+
+- **Clearer VS Code Status Bar & Hover Tooltip Savings Impact:**
+  - Replace the ambiguous `+$` prefix and unlabeled adoption percentage in the status bar with an explicit savings summary (`CCTX Saved $X.XX (-Y%) · ~time · tok`) while preserving warning badges when error thresholds are exceeded.
+  - Redesign the hover tooltip around a top-level **CCTX Savings Impact** comparison table (`Without CCTX (Est.) | Actual | Saved by CCTX`) covering Cost, Input Tokens, and Wait Time, followed by a **Where savings came from** breakdown (`Payload trim · History re-read · Fewer turns · BPE`, `LLM turns · Prefill · RAM index`, and direct API list-price equivalent).
+  - Split the per-model hover column from `Spend → Saved` into explicit `Est. → Actual` and `Saved` columns (suppressing `-$0.00` sub-cent rounding noise), separate Prompt Cache stats from CCTX avoided tokens, and unify `-$` savings sign formatting across the hover tooltip, plain tooltip, ASCII dashboard, and HTML dashboard.
+
 ## 0.27.0
 
 - **189-Rule Red-Team Self-Audit Engine & 18 Live-Wired Pure-Rust Runtime Kernels:**

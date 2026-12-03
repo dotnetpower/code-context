@@ -362,19 +362,26 @@ void test('backend code_usage snapshot unifies 24h MCP and Native telemetry acro
   assert.equal(backendCalls, 1);
   assert.equal(usage.hasRenderableData, true);
 
-  // Status bar shows concise Cost + Time + Tokens + Adoption instead of cryptic S/C/P/E codes
+  // Status bar explicitly labels Saved cost (-%), time, and tokens without ambiguous +$ prefixes
   const bar = usage.text();
-  assert.equal(bar, '$(database) CCTX +$13.29 · ~1h 43m · 645M tok · 95%');
+  assert.equal(bar, '$(database) CCTX Saved $13.29 (-44%) · ~1h 43m · 645M tok');
+  assert.doesNotMatch(bar, /\+\$/);
 
-  // Hover tooltip shows 4-pillar Cost/Time/Tokens/Adopt+Speed, filters 0-token noise rows, flags <50% adoption, and folds admin ops
+  // Hover tooltip shows Without CCTX -> Actual -> Saved impact table, savings breakdown, Models Est. -> Actual, and Source Tools adoption/speed
   const md = usage.markdownTooltip();
-  assert.match(md, /Time Saved/);
-  assert.match(md, /\*\*~1h 43m\*\*/);
-  assert.match(md, /\*\*\+\$13\.29\*\* \(`-44\.0%`\)/);
-  assert.match(md, /\*\*95%\*\* · \*\*0\.7ms\*\*/);
+  assert.match(md, /CCTX Savings Impact/);
+  assert.match(md, /\| 💰 \*\*Cost\*\* _\(AIC @\$0\.001\)_ \| \$30\.18 \| \$16\.89 \| \*\*-\$13\.29\*\* \(`-44\.0%`\) \|/);
+  assert.match(md, /\| 🔥 \*\*Input Tokens\*\* \| ~1\.5B \| 820M \| \*\*-645M\*\* \(`-44\.0%`\) \|/);
+  assert.match(md, /\| ⏱️ \*\*Wait Time\*\* \| — \| — \| \*\*~1h 43m\*\* _\(~612 turns\)_ \|/);
+  assert.match(md, /Where savings came from/);
+  assert.match(md, /Payload trim `42\.0M` · History re-read `560M` · Fewer turns `38\.1M` · BPE `5\.0M`/);
+  assert.match(md, /LLM turns `~1h 13m` · Prefill `~28m` · RAM index `~3m`/);
+  assert.match(md, /Direct API list-price eq\. saved `~\$133`/);
+  assert.match(md, /\*\*95%\*\*.*`0\.7ms` median/);
   assert.doesNotMatch(md, /125\.7ms|125\.67/);
-  assert.match(md, /Claude Opus 4\.7.*~1h 22m.*96% \(1,920\)/);
-  assert.match(md, /GPT-5\.4.*~21m.*\$\(warning\) \*\*12%\*\* \(73\)/);
+  assert.doesNotMatch(md, /\+\$/);
+  assert.match(md, /Claude Opus 4\.7.*\$25\.57 → \$14\.12.*-\$11\.45.*~1h 22m.*96% \(1,920\)/);
+  assert.match(md, /GPT-5\.4.*\$4\.61 → \$2\.77.*-\$1\.84.*~21m.*\$\(warning\) \*\*12%\*\* \(73\)/);
   assert.doesNotMatch(md, /Bori Pure-Rust/, '0-token non-LLM rows must be hidden from hover tooltip');
   // `code-context-code_read` (1300) + `cctxNativeRead` (50) merged into `code_read` (1,350) with readable miss/err badges
   assert.match(md, /`code_read` \| 1,350 \(`miss 2, err 4`\)/);
@@ -385,7 +392,8 @@ void test('backend code_usage snapshot unifies 24h MCP and Native telemetry acro
   const html = usage.renderDashboardHtml();
   assert.match(html, /Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';"/);
   assert.match(html, /Unified 24h Efficiency Dashboard/);
-  assert.match(html, /\+\$13\.29/);
+  assert.match(html, /-\$13\.29/);
+  assert.match(html, /Est\. \$30\.18 → Actual \$16\.89/);
   assert.match(html, /~1h 43m/);
   assert.doesNotMatch(html, /Bori Pure-Rust/);
 
@@ -398,7 +406,7 @@ void test('backend code_usage snapshot unifies 24h MCP and Native telemetry acro
   });
   assert.match(dash, /UNIFIED 24H MODEL, TIME, TOKEN & COST SAVINGS DASHBOARD/);
   assert.match(dash, /TIME SAVED \(EST\.\)\s*:\s*~1h 43m/);
-  assert.match(dash, /\+\$13\.29 USD/);
+  assert.match(dash, /-\$13\.29 USD/);
   assert.match(dash, /Claude Opus 4\.7 \(xhigh\)/);
   assert.match(dash, /Unified CCTX Tool Breakdown \(24h MCP \+ Native\)/);
 });
@@ -470,4 +478,55 @@ void test('backend query failure clears stale backend snapshot and falls back he
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+void test('status bar and hover tooltip handle zero input tokens, small API eq, and error badges cleanly', () => {
+  const usage = new UsageSummary();
+  usage.ingestBackendPayload({
+    hours: 24,
+    sessions: 1,
+    token_summary: {
+      total_turns: 4,
+      input_tokens: 0,
+      used_aic: 0,
+      saved_aic: 20,
+      estimated_total_tokens_saved: 5_000,
+      direct_tokens_saved: 5_000,
+      estimated_time_saved_secs: 45,
+      lookup_io_time_saved_secs: 45,
+    },
+    model_usage: [
+      {
+        model: 'gpt-6-luna',
+        display_name: 'GPT-6 Luna',
+        effort: 'low',
+        sessions: 1,
+        turns: 4,
+        input_tokens: 0,
+        used_aic: 10,
+        saved_aic: 0.2,
+        saved_secs: 0,
+        cctx_calls: 0,
+        lookup_calls: 5,
+        cctx_adoption_percent: 0,
+      },
+    ],
+    insights: {
+      cctx_operations: [
+        { operation: 'code_read', calls: 10, failures: 6, failure_causes: { invalid_input: 6 }, avg_payload_tokens: 200, median_ms: 0.5 },
+      ],
+    },
+  }, 1_700_000_010_000);
+
+  const bar = usage.text();
+  assert.equal(bar, '$(database) CCTX Saved $0.02 (-100%) · ~45s · 5.0K tok · $(warning) Err 6');
+
+  const md = usage.markdownTooltip();
+  assert.match(md, /\| 🔥 \*\*Input Tokens\*\* \| — \| — \| \*\*-5\.0K tok\*\* \|/);
+  assert.match(md, /Direct API list-price eq\. saved `~\$0\.20`/);
+  assert.match(md, /Payload trim `5\.0K`/);
+  assert.match(md, /RAM index `~45s`/);
+  assert.doesNotMatch(md, /History re-read|Fewer turns|BPE|LLM turns|Prefill/);
+  assert.match(md, /GPT-6 Luna.*\$0\.01 → \$0\.01 \| \$0\.00 \| - \|/);
+  assert.doesNotMatch(md, /-\$0\.00/);
 });
