@@ -778,9 +778,22 @@ pub fn run_self_audit(repo_root: Option<&Path>) -> SelfAuditReport {
         let mut cursors = [b.as_slice(), c.as_slice()];
         let got = intersect_posting_cursors(&first, u32::MAX, &mut cursors);
         let expected = vec![5usize, 100, 500, u32::MAX as usize];
-        let bin_ok = gallop_find_u32(&b, 100) == Ok(20)
+        let mut bin_ok = gallop_find_u32(&b, 100) == Ok(20)
             && gallop_find_u32(&b, 101) == Err(21)
             && gallop_find_u32(&b, u32::MAX) == Ok(b.len() - 1);
+        for len in [0usize, 1, 16, 17, 32, 64, 128, 256] {
+            let arr: Vec<u32> = (0..len as u32).map(|i| i * 3 + 2).collect();
+            for (idx, &val) in arr.iter().enumerate() {
+                if gallop_find_u32(&arr, val) != Ok(idx)
+                    || gallop_find_u32(&arr, val - 1) != Err(idx)
+                {
+                    bin_ok = false;
+                }
+            }
+            if gallop_find_u32(&arr, (len as u32) * 3 + 5) != Err(len) {
+                bin_ok = false;
+            }
+        }
         if got != expected || !bin_ok {
             push(
                 "RT27_GALLOPING_INTERSECTION_PARITY",

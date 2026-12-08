@@ -215,7 +215,7 @@ pub(crate) fn gallop_find_u32(slice: &[u32], target: u32) -> std::result::Result
         step <<= 1;
         hi = hi.saturating_add(step);
     }
-    let end = hi.min(len);
+    let end = hi.saturating_add(1).min(len);
     match slice[lo..end].binary_search(&target) {
         Ok(rel) => Ok(lo + rel),
         Err(rel) => Err(lo + rel),
@@ -369,6 +369,22 @@ mod admission_tests {
         assert!(!is_admission_error(&invalid));
         assert_eq!(admission_required_bytes(&admission), Some(1234));
         assert_eq!(admission_required_bytes(&invalid), None);
+    }
+
+    #[test]
+    fn gallop_find_u32_matches_binary_search_across_all_lengths_and_boundaries() {
+        for len in [0usize, 1, 2, 15, 16, 17, 18, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256] {
+            let arr: Vec<u32> = (0..len as u32).map(|i| i * 2 + 1).collect();
+            for (idx, &val) in arr.iter().enumerate() {
+                assert_eq!(super::gallop_find_u32(&arr, val), Ok(idx), "len={len} idx={idx}");
+                assert_eq!(super::gallop_find_u32(&arr, val - 1), Err(idx), "len={len} before idx={idx}");
+            }
+            assert_eq!(
+                super::gallop_find_u32(&arr, (len as u32) * 2 + 1),
+                Err(len),
+                "len={len} past end"
+            );
+        }
     }
 }
 

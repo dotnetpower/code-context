@@ -8,7 +8,7 @@ import { RootResolutionError } from '../src/rootResolver.js';
 import { CacheMissError } from '../src/daemonClient.js';
 import { UsageSummary } from '../src/usage.js';
 import { formatLogDetails, singleLine } from '../src/logFormatter.js';
-import { validateDaemonStatus } from '../src/resultFormatter.js';
+import { parseWorkspacesProbeCount, validateDaemonStatus } from '../src/resultFormatter.js';
 
 const toolNames = [
   'code-context-native_codeContext',
@@ -21,7 +21,8 @@ const toolNames = [
 ];
 
 async function activateFixture(trusted: boolean, registered: boolean,
-  registration?: (path:string)=>Promise<void>, legacy = false, wsl = false): Promise<{
+  registration?: (path:string)=>Promise<void>, legacy = false, wsl = false,
+  workspaceProbePayload?: unknown): Promise<{
   calls: string[];
   messages: string[];
   events: Array<() => void>;
@@ -135,8 +136,9 @@ async function activateFixture(trusted: boolean, registered: boolean,
         await new Promise<void>((done) => setImmediate(done));
         return { content: [
           new TextPart(JSON.stringify(name === 'code-context-native_codeStatus' ? daemonStatus :
-            wsl ? [{ root: '/first' }, { root: '/second' }] :
-              registered ? [{ root: '/large-workspace' }] : [])),
+            workspaceProbePayload !== undefined ? workspaceProbePayload :
+              wsl ? [{ root: '/first' }, { root: '/second' }] :
+                registered ? [{ root: '/large-workspace' }] : [])),
           new TextPart('CCTX_TRACE {"trace_id":"startup-probe"}'),
         ] };
       },
@@ -166,7 +168,7 @@ async function activateFixture(trusted: boolean, registered: boolean,
       },
     },
     './rootResolver.js': { RootResolutionError },
-    './resultFormatter.js': { validateDaemonStatus },
+    './resultFormatter.js': { parseWorkspacesProbeCount, validateDaemonStatus },
     './usage.js': { UsageSummary },
     './logFormatter.js': { formatLogDetails, singleLine },
   };
@@ -320,4 +322,27 @@ void test('background registration failures are visible and suppress repeated pr
   await assert.rejects(fixture.prepareMissing('/denied'),/CACHE_LOAD_FAILED.*registration policy denied/);
   assert.equal(registrations,1);
   assert.ok(!fixture.calls.includes('lazy-root-request'));
+});
+
+void test('startup probe accepts inline-trimmed workspace summaries without reporting NATIVE_NOT_READY', async () => {
+  const trimmedSummary = {
+    workspaces: [{ root: '/large-workspace' }],
+    total_workspaces: 48,
+    omitted: 47,
+    truncated: true,
+    inline_notice: 'workspaces trimmed to stay inline (<8KiB)',
+  };
+  const localFixture = await activateFixture(true, true, undefined, false, false, trimmedSummary);
+  await new Promise<void>((done) => setImmediate(done));
+  await new Promise<void>((done) => setImmediate(done));
+  assert.ok(localFixture.messages.some((message) => message.includes('EXTENSION_CALLABLE') && message.includes('workspaces=48')));
+  assert.ok(!localFixture.messages.some((message) => message.includes('NATIVE_NOT_READY')));
+
+  // On WSL, total_workspaces=48 must still require an explicit Linux root even when kept slice length is 1.
+  const wslFixture = await activateFixture(true, true, undefined, false, true, trimmedSummary);
+  await new Promise<void>((done) => setImmediate(done));
+  await new Promise<void>((done) => setImmediate(done));
+  assert.ok(wslFixture.messages.some((message) => message.includes('EXTENSION_CALLABLE') && message.includes('workspaces=48')));
+  assert.ok(wslFixture.messages.some((message) => message.includes('explicit Linux root required')));
+  assert.ok(!wslFixture.messages.some((message) => message.includes('NATIVE_NOT_READY')));
 });

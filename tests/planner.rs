@@ -1112,3 +1112,36 @@ fn whole_word_symbol_priority_and_impl_first_last_method_clamping_work() {
         "last method inside impl must clamp at its own closing brace before outer impl `}}`: {last_lines:?}"
     );
 }
+
+#[test]
+fn galloping_posting_intersection_never_drops_exponential_boundary_documents() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::create_dir(directory.path().join("src")).unwrap();
+    for idx in 0..80usize {
+        let content = format!(
+            "common_prefix_alpha_{idx}\ncommon_middle_beta_{idx}\nfn marker_doc_{idx:03}_token() {{}}\n"
+        );
+        std::fs::write(
+            directory.path().join(format!("src/f_{idx:03}.rs")),
+            content,
+        )
+        .unwrap();
+    }
+    let workspace =
+        Workspace::new(directory.path(), vec!["src".into()], vec!["*.rs".into()]).unwrap();
+    let resident = Resident::load(&workspace, true, 1).unwrap();
+    let mut cache = QueryCache::default();
+
+    for idx in [1usize, 3, 7, 15, 31, 63, 79] {
+        let lit = query(&format!("marker_doc_{idx:03}_token"), false, false);
+        let lit_res = search_profiled(&resident, &lit, &mut cache).unwrap();
+        assert_eq!(lit_res.result.total_matches, 1, "literal missed doc {idx}");
+
+        let rx = query(
+            &format!("common_prefix_alpha_{idx}.*marker_doc_{idx:03}_token|common_middle_beta_{idx}"),
+            true,
+            false,
+        );
+        compare(&workspace, &resident, &rx);
+    }
+}

@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { formatToolResult, validateDaemonStatus } from '../src/resultFormatter.js';
+import {
+  formatToolResult,
+  parseWorkspacesProbeCount,
+  validateDaemonStatus,
+} from '../src/resultFormatter.js';
 import type { JsonValue } from '../src/types.js';
 
 const freshness = {
@@ -362,4 +366,46 @@ void test('non-empty searches suppress watcher_snapshot boilerplate, shorten 64-
   assert.match(wideOut, /67 unchanged lines \(82\.\.148\) already read/);
   assert.match(wideOut, /\n200: fn fn_200\(\)/);
   assert.doesNotMatch(wideOut, /next_ranges=/);
+});
+
+void test('workspace compaction preserves all roots when slimming fits and probe parser accepts trimmed summaries', () => {
+  const mediumWorkspaces = Array.from({ length: 48 }, (_, i) => ({
+    root: `/home/user/dev/project.worktrees/feature-branch-name-${i}`,
+    scopes: ['.'],
+    globs: ['*.C', '*.R', '*.adoc', '*.astro', '*.bash', '*.bib'],
+    globs_count: 129,
+    excludes: [],
+    default_excludes: true,
+    prewarm: false,
+    allow_worktrees: false,
+    managed_parent: i < 14 ? null : '/home/user/dev/project',
+  }));
+  const mediumOut = formatToolResult('code_workspaces', mediumWorkspaces);
+  assert.ok(Buffer.byteLength(mediumOut, 'utf8') <= 7400, `medium bytes=${Buffer.byteLength(mediumOut, 'utf8')}`);
+  const mediumParsed = JSON.parse(mediumOut) as JsonValue;
+  assert.ok(Array.isArray(mediumParsed), '48 workspaces should fit as a slim array without omitting roots');
+  assert.equal(parseWorkspacesProbeCount(mediumParsed), 48);
+
+  const hugeWorkspaces = Array.from({ length: 150 }, (_, i) => ({
+    root: `/home/user/dev/project.worktrees/very-long-worktree-branch-name-number-${i}`,
+    scopes: ['.'],
+    globs: ['*.rs', '*.ts'],
+    globs_count: 129,
+    managed_parent: '/home/user/dev/project',
+  }));
+  const hugeOut = formatToolResult('code_workspaces', hugeWorkspaces);
+  assert.ok(Buffer.byteLength(hugeOut, 'utf8') <= 7400, `huge bytes=${Buffer.byteLength(hugeOut, 'utf8')}`);
+  const hugeParsed = JSON.parse(hugeOut) as JsonValue;
+  assert.ok(!Array.isArray(hugeParsed) && typeof hugeParsed === 'object' && hugeParsed !== null);
+  assert.equal(parseWorkspacesProbeCount(hugeParsed), 150);
+
+  assert.equal(parseWorkspacesProbeCount([{ root: '/a' }]), 1);
+  assert.equal(parseWorkspacesProbeCount({ workspaces: [{ root: '/a' }] }), 1);
+  assert.throws(() => parseWorkspacesProbeCount(null), /workspace probe/i);
+  assert.throws(() => parseWorkspacesProbeCount('invalid'), /workspace probe/i);
+  assert.throws(() => parseWorkspacesProbeCount({ total_workspaces: 3 }), /workspace probe/i);
+  assert.throws(
+    () => parseWorkspacesProbeCount({ workspaces: [{ root: '/a' }, { root: '/b' }], total_workspaces: 1 }),
+    /workspace probe/i,
+  );
 });

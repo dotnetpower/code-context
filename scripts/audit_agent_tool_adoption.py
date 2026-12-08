@@ -106,11 +106,14 @@ _PRIMARY_SHELL_LOOKUPS = {
 _NON_SOURCE_PREFIXES = (
     "/tmp", "/var/tmp", "/dev/shm", "/proc", "/sys", "/etc", "copilot-tool-output",
 )
+_NON_SOURCE_SUBSTRINGS = (
+    "copilot-tool-output", "/.local/state/",
+)
 _NON_SOURCE_SEGMENTS = {
-    ".github", ".vscode", ".copilot", ".claude", ".codex", ".git", "node_modules", "target",
+    ".github", ".vscode", ".vscode-server", ".copilot", ".claude", ".codex", ".git", "node_modules", "target",
 }
 _NON_SOURCE_EXTS = (
-    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".vsix", ".jsonl", ".zst",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".vsix", ".jsonl", ".zst", ".log",
 )
 _SAFE_XARGS_SUBCMDS = {
     "rg", "ripgrep", "grep", "egrep", "fgrep", "cat", "head", "tail", "nl", "wc", "ls", "stat",
@@ -119,7 +122,9 @@ _SAFE_XARGS_SUBCMDS = {
 
 def _is_non_source_arg(arg: str) -> bool:
     norm = arg.strip("\"'").replace("\\", "/").split("#", 1)[0]
-    if any(norm.startswith(p) or ("copilot-tool-output" in norm) for p in _NON_SOURCE_PREFIXES):
+    if any(norm.startswith(p) for p in _NON_SOURCE_PREFIXES):
+        return True
+    if any(sub in norm for sub in _NON_SOURCE_SUBSTRINGS) or norm.endswith("/.local/state") or norm.startswith(".local/state/") or norm == ".local/state":
         return True
     if any(seg in _NON_SOURCE_SEGMENTS for seg in norm.split("/") if seg and seg not in {".", ".."}):
         return True

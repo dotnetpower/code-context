@@ -143,10 +143,42 @@ function formatCompactWorkspacesJson(value: JsonValue): string {
     return item;
   });
   let serialized = JSON.stringify(compacted);
+  let entries: JsonValue[] = compacted;
+  if (utf8Bytes(serialized) > MAX_INLINE_CHARS) {
+    entries = compacted.map((item) => {
+      if (typeof item === 'object' && item !== null && !Array.isArray(item)) {
+        const slim: Record<string, JsonValue> = { ...item };
+        delete slim.policy;
+        delete slim.default_excludes;
+        delete slim.prewarm;
+        delete slim.allow_worktrees;
+        if (slim.managed_parent === null) {
+          delete slim.managed_parent;
+        }
+        if (Array.isArray(slim.excludes)) {
+          if (slim.excludes.length === 0) {
+            delete slim.excludes;
+          } else if (typeof slim.managed_parent === 'string') {
+            slim.excludes_count = slim.excludes.length;
+            delete slim.excludes;
+          }
+        }
+        if (Array.isArray(slim.globs)) {
+          if (typeof slim.globs_count !== 'number') {
+            slim.globs_count = slim.globs.length;
+          }
+          delete slim.globs;
+        }
+        return slim;
+      }
+      return item;
+    });
+    serialized = JSON.stringify(entries);
+  }
   if (utf8Bytes(serialized) > MAX_INLINE_CHARS) {
     const kept: JsonValue[] = [];
     let used = 160;
-    for (const entry of compacted) {
+    for (const entry of entries) {
       const itemBytes = utf8Bytes(JSON.stringify(entry)) + 1;
       if (kept.length > 0 && used + itemBytes > MAX_INLINE_CHARS) {
         break;
@@ -156,13 +188,37 @@ function formatCompactWorkspacesJson(value: JsonValue): string {
     }
     serialized = JSON.stringify({
       workspaces: kept,
-      total_workspaces: compacted.length,
-      omitted: compacted.length - kept.length,
-      truncated: kept.length < compacted.length,
+      total_workspaces: entries.length,
+      omitted: entries.length - kept.length,
+      truncated: kept.length < entries.length,
       inline_notice: 'workspaces trimmed to stay inline (<8KiB)',
     });
   }
   return serialized;
+}
+
+export function parseWorkspacesProbeCount(value: JsonValue): number {
+  if (Array.isArray(value)) {
+    return value.length;
+  }
+  if (typeof value === 'object' && value !== null) {
+    const workspaces = value.workspaces;
+    if (Array.isArray(workspaces)) {
+      if (value.total_workspaces === undefined) {
+        return workspaces.length;
+      }
+      if (
+        typeof value.total_workspaces === 'number' &&
+        Number.isSafeInteger(value.total_workspaces) &&
+        value.total_workspaces >= workspaces.length
+      ) {
+        return value.total_workspaces;
+      }
+    }
+  }
+  throw new Error(
+    'Native workspace probe returned neither a workspace array nor a valid inline-trimmed workspace summary.',
+  );
 }
 
 export function validateDaemonStatus(value: JsonValue): void {

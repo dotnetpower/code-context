@@ -7,7 +7,7 @@ import {
   prepareMissingWorkspace,
 } from './registration.js';
 import { RootResolutionError } from './rootResolver.js';
-import { validateDaemonStatus } from './resultFormatter.js';
+import { parseWorkspacesProbeCount, validateDaemonStatus } from './resultFormatter.js';
 import type { ClientSettings, JsonValue } from './types.js';
 import { UsageSummary } from './usage.js';
 import { formatLogDetails, singleLine } from './logFormatter.js';
@@ -617,17 +617,15 @@ async function runStartupProbe(
       },
       source.token,
     );
-    const workspaces = JSON.parse(toolResultText(workspaceResult)) as JsonValue;
-    if (!Array.isArray(workspaces)) {
-      throw new Error('Native workspace probe returned a non-array result.');
-    }
-    const root = bridge.usesWslBridge && workspaces.length !== 1
+    const workspacePayload = JSON.parse(toolResultText(workspaceResult)) as JsonValue;
+    const workspaceCount = parseWorkspacesProbeCount(workspacePayload);
+    const root = bridge.usesWslBridge && workspaceCount !== 1
       ? 'explicit Linux root required'
       : await bridge.resolveRoot(undefined, source.token, false);
     statusBar.text = '$(database) CCTX Available';
     statusBar.tooltip = `${registered.length} native tools registered and callable for ${root}; Chat picker enablement is user-controlled`;
     output.appendLine(
-      `EXTENSION_CALLABLE tools=${registered.length} workspaces=${workspaces.length} root=${root} probe=codeWorkspaces index_initialization=on-demand source_scan=none elapsed_ms=${(performance.now() - started).toFixed(3)} agent_picker=unverified; enable Code Context tools in the agent tool settings`,
+      `EXTENSION_CALLABLE tools=${registered.length} workspaces=${workspaceCount} root=${root} probe=codeWorkspaces index_initialization=on-demand source_scan=none elapsed_ms=${(performance.now() - started).toFixed(3)} agent_picker=unverified; enable Code Context tools in the agent tool settings`,
     );
     return false;
   } catch (error: unknown) {

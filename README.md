@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/dotnetpower/code-context/releases/latest"><img src="https://img.shields.io/badge/release-v0.27.1-0ea5e9?style=flat-square" alt="Release v0.27.1"></a>
+  <a href="https://github.com/dotnetpower/code-context/releases/latest"><img src="https://img.shields.io/badge/release-v0.27.2-0ea5e9?style=flat-square" alt="Release v0.27.2"></a>
   <a href="https://marketplace.visualstudio.com/items?itemName=dotnetpower.code-context-native"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-3b5bdb?style=flat-square" alt="VS Code Marketplace"></a>
   <a href="https://dotnetpower.github.io/code-context/"><img src="https://img.shields.io/badge/docs-GitHub%20Pages-14b8a6?style=flat-square" alt="Docs & Benchmarks"></a>
   <a href="docs/REFERENCE.md"><img src="https://img.shields.io/badge/self--audit-189%20rules%20PASS-10b981?style=flat-square" alt="189-Rule Self-Audit"></a>

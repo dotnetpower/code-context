@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.27.2
+
+- **Critical Galloping Posting Intersection Fix (`resident.rs` & `planner.rs`):**
+  - Fix an off-by-one exclusive upper bound (`hi.min(len)` → `hi.saturating_add(1).min(len)`) in both `gallop_find_u32` and `gallop_find_usize` that silently dropped matching documents located on exponential galloping boundaries (`2^k - 1`) in posting lists longer than 16 entries.
+  - Strengthen `RT27_GALLOPING_INTERSECTION_PARITY` in `cctx audit` and add exhaustive `0..=256` boundary unit tests and an 80-file posting-intersection integration test.
+- **Extension Hook Overhead & Subagent Formula Diagnostics:**
+  - Add dedicated `hook_overhead` advisory and surface-accurate (`native` / `MCP`) `host_dispatch_delay` diagnostics in `src/usage_insights.rs`, plus raise `model_low_context_share` alerting to `<15%`.
+  - Extend `inspect_bpe_surfaces` in `src/prompt_formula.rs` to scan `@microsoft/copilot-sdk-*` packages across OS/arch bundles alongside `@github`.
+  - Align runtime non-source filtering (`.local/state`, `.vscode-server`, `.log`) across `src/diagnostics/shell_lookup.rs` and `scripts/audit_agent_tool_adoption.py`.
+- **VS Code Extension Compact Workspace Probe Resilience:**
+  - Slim oversized `code_workspaces` responses before trimming to stay within the `<8KiB` inline budget and support trimmed workspace summary objects via `parseWorkspacesProbeCount` during startup probing.
+
 ## 0.27.1
 
 - **Clearer VS Code Status Bar & Hover Tooltip Savings Impact:**

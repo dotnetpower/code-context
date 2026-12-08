@@ -623,7 +623,7 @@ fn gallop_find_usize(slice: &[usize], target: usize) -> std::result::Result<usiz
         step <<= 1;
         hi = hi.saturating_add(step);
     }
-    let end = hi.min(len);
+    let end = hi.saturating_add(1).min(len);
     match slice[lo..end].binary_search(&target) {
         Ok(rel) => Ok(lo + rel),
         Err(rel) => Err(lo + rel),
@@ -733,5 +733,26 @@ fn union<'a>(parts: impl Iterator<Item = &'a [usize]>) -> Vec<usize> {
                 output
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod gallop_usize_tests {
+    use super::{gallop_find_usize, intersect_in_place};
+
+    #[test]
+    fn gallop_find_usize_and_intersect_match_binary_search_across_boundaries() {
+        for len in [0usize, 1, 2, 15, 16, 17, 18, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256] {
+            let arr: Vec<usize> = (0..len).map(|i| i * 2 + 1).collect();
+            for (idx, &val) in arr.iter().enumerate() {
+                assert_eq!(gallop_find_usize(&arr, val), Ok(idx), "len={len} idx={idx}");
+                assert_eq!(gallop_find_usize(&arr, val - 1), Err(idx), "len={len} before idx={idx}");
+            }
+            assert_eq!(gallop_find_usize(&arr, len * 2 + 1), Err(len), "len={len} past end");
+        }
+        let right: Vec<usize> = (0..128).collect();
+        let mut left: Vec<usize> = vec![0, 1, 3, 7, 15, 31, 63, 127];
+        intersect_in_place(&mut left, &right);
+        assert_eq!(left, vec![0, 1, 3, 7, 15, 31, 63, 127]);
     }
 }

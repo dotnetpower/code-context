@@ -634,6 +634,10 @@ pub(crate) fn is_non_source_target(arg: &str) -> bool {
         || clean.starts_with("/sys")
         || clean.starts_with("/etc")
         || clean.contains("copilot-tool-output")
+        || clean.contains("/.local/state/")
+        || clean.ends_with("/.local/state")
+        || clean.starts_with(".local/state/")
+        || clean == ".local/state"
     {
         return true;
     }
@@ -645,6 +649,7 @@ pub(crate) fn is_non_source_target(arg: &str) -> bool {
                 seg,
                 ".github"
                     | ".vscode"
+                    | ".vscode-server"
                     | ".copilot"
                     | ".claude"
                     | ".codex"
@@ -658,7 +663,7 @@ pub(crate) fn is_non_source_target(arg: &str) -> bool {
     }
     let lower = clean.to_ascii_lowercase();
     [
-        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".vsix", ".jsonl", ".zst",
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".vsix", ".jsonl", ".zst", ".log",
     ]
     .iter()
     .any(|ext| lower.ends_with(ext))
@@ -669,4 +674,19 @@ fn looks_like_path_token(cmd: &str, arg: &str) -> bool {
         return true;
     }
     arg.contains('/') || arg.contains('.')
+}
+
+#[cfg(test)]
+mod non_source_target_tests {
+    use super::is_non_source_target;
+
+    #[test]
+    fn excludes_runtime_state_logs_and_vscode_server_paths() {
+        assert!(is_non_source_target("/home/user/.local/state/app/run.log"));
+        assert!(is_non_source_target("/home/user/.local/state/app/status.json"));
+        assert!(is_non_source_target("/home/user/.vscode-server/data/User/settings.json"));
+        assert!(is_non_source_target("logs/service.log"));
+        assert!(!is_non_source_target("src/resident.rs"));
+        assert!(!is_non_source_target("scripts/audit_agent_tool_adoption.py"));
+    }
 }

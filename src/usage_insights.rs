@@ -82,6 +82,10 @@ pub struct CacheLifecycleFacts {
     pub premature_compaction_write_tokens: u64,
     pub subagent_short_cold_spawns: usize,
     pub subagent_cold_write_tokens: u64,
+    pub hook_calls: usize,
+    pub hook_slow_calls: usize,
+    pub hook_p95_ms: f64,
+    pub hook_total_ms: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +123,10 @@ impl Advisory {
                 "Avoid habitual /compact; record decisions with cctx journal and /clear when switching tasks.",
             ),
             "host_dispatch_delay" => (4, "Host dispatch is slow; check the extension host or use MCP."),
+            "hook_overhead" => (
+                4,
+                "Extension hook latency is high; fast-path bypass read-only CCTX lookups in onPreToolUse/onPostToolUse.",
+            ),
             "unregistered_workspace" => (5, "Register missing workspaces before source lookups."),
             "cache_miss_rate" => (6, "Frequent cache misses; check root admission and memory limits."),
             "shell_lookup_bypass" | "model_shell_bypass" => (
@@ -440,7 +448,7 @@ fn advisories(
                 model.used_aic,
             ),
         });
-        if model.cctx_calls >= 30 && model.context_calls * 100 < model.cctx_calls * 6 {
+        if model.cctx_calls >= 30 && model.context_calls * 100 < model.cctx_calls * 15 {
             out.push(Advisory {
                 code: "model_low_context_share",
                 message: format!(
@@ -569,16 +577,50 @@ fn advisories(
             message: format!("{} more stalls not listed.", insights.stalls.len() - 3),
         });
     }
-    let host_delays: Vec<f64> = calls.iter().filter_map(|c| c.host_delay_ms).collect();
-    let host_slow = host_delays.iter().filter(|ms| **ms >= HOST_DELAY_ALERT_MS).count();
-    if host_slow > 0 {
+    let timed_calls: Vec<(&str, f64)> = calls
+        .iter()
+        .filter_map(|c| c.host_delay_ms.map(|ms| (c.group, ms)))
+        .collect();
+    let slow_timed: Vec<(&str, f64)> = timed_calls
+        .iter()
+        .copied()
+        .filter(|(_, ms)| *ms >= HOST_DELAY_ALERT_MS)
+        .collect();
+    if !slow_timed.is_empty() {
+        let has_native = slow_timed.iter().any(|(g, _)| *g == "native");
+        let has_mcp = slow_timed.iter().any(|(g, _)| *g == "mcp");
+        let surface_label = match (has_native, has_mcp) {
+            (true, false) => "native",
+            (false, true) => "MCP",
+            _ => "native/MCP",
+        };
+        let bottleneck_hint = if has_native && !has_mcp {
+            "VS Code host dispatch is the bottleneck"
+        } else {
+            "host dispatch or synchronous extension hooks are the bottleneck"
+        };
         out.push(Advisory {
             code: "host_dispatch_delay",
             message: format!(
-                "{host_slow}/{} timed native calls spent over {:.0}s outside the extension and daemon (max {:.1}s): VS Code host dispatch is the bottleneck.",
-                host_delays.len(),
+                "{}/{} timed {surface_label} calls spent over {:.0}s outside the extension and daemon (max {:.1}s): {bottleneck_hint}.",
+                slow_timed.len(),
+                timed_calls.len(),
                 HOST_DELAY_ALERT_MS / 1000.0,
-                host_delays.iter().copied().fold(0.0, f64::max) / 1000.0
+                slow_timed.iter().map(|(_, ms)| *ms).fold(0.0, f64::max) / 1000.0
+            ),
+        });
+    }
+    if lifecycle.hook_slow_calls >= 20
+        || (lifecycle.hook_calls >= 50 && lifecycle.hook_p95_ms >= 200.0)
+    {
+        out.push(Advisory {
+            code: "hook_overhead",
+            message: format!(
+                "Extension hook overhead detected: {} hooks ran ({} >=200ms, P95 {:.0}ms, total {:.1}s); fast-path bypass read-only CCTX lookups in onPreToolUse/onPostToolUse to keep tool latency low.",
+                lifecycle.hook_calls,
+                lifecycle.hook_slow_calls,
+                lifecycle.hook_p95_ms,
+                lifecycle.hook_total_ms / 1000.0,
             ),
         });
     }
@@ -1100,6 +1142,31 @@ mod tests {
         let insights = analyze(&[delayed, quick], &[], &[], 0, 0);
         let advisory = insights.advisories.iter().find(|a| a.code == "host_dispatch_delay").expect("host delay advisory");
         assert!(advisory.message.starts_with("1/2 timed native calls"), "{}", advisory.message);
+
+        let mut mcp_delayed = call("code-context-code_read", "mcp");
+        mcp_delayed.host_delay_ms = Some(3_500.0);
+        let mcp_insights = analyze(&[mcp_delayed], &[], &[], 0, 0);
+        let mcp_adv = mcp_insights.advisories.iter().find(|a| a.code == "host_dispatch_delay").expect("mcp delay advisory");
+        assert!(mcp_adv.message.starts_with("1/1 timed MCP calls"), "{}", mcp_adv.message);
+    }
+
+    #[test]
+    fn hook_overhead_advisory_reports_slow_extension_hooks() {
+        let lifecycle = CacheLifecycleFacts {
+            hook_calls: 120,
+            hook_slow_calls: 25,
+            hook_p95_ms: 410.0,
+            hook_total_ms: 18_500.0,
+            ..Default::default()
+        };
+        let insights = analyze_with_lifecycle(&[], &[], &[], 0, 0, &lifecycle);
+        let adv = insights
+            .advisories
+            .iter()
+            .find(|a| a.code == "hook_overhead")
+            .expect("hook_overhead advisory");
+        assert!(adv.message.contains("120 hooks ran"), "{}", adv.message);
+        assert!(adv.message.contains("P95 410ms"), "{}", adv.message);
     }
 
     #[test]

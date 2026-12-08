@@ -2443,36 +2443,48 @@ pub fn inspect_bpe_surfaces(home: &Path) -> BpeSurfaceStatus {
     // 3. Subagent definitions — dynamic delta vs Prose SubagentYaml baseline
     let mut subagent_checked = 0usize;
     let mut subagent_formula_ok = 0usize;
-    for (parent_rel, rels) in [
-        (
-            ".vscode-server/bin",
-            &[
-                "node_modules/@github/copilot-sdk-linux-x64/definitions/explore.agent.yaml",
-                "extensions/copilot/node_modules/@github/copilot/sdk/definitions/explore.agent.yaml",
-                "extensions/copilot/node_modules/@github/copilot/sdk/definitions/research.agent.yaml",
-            ][..],
-        ),
-        (
-            ".vscode-server/cli/servers",
-            &[
-                "server/node_modules/@github/copilot-sdk-linux-x64/definitions/explore.agent.yaml",
-                "server/extensions/copilot/node_modules/@github/copilot/sdk/definitions/explore.agent.yaml",
-                "server/extensions/copilot/node_modules/@github/copilot/sdk/definitions/research.agent.yaml",
-            ][..],
-        ),
+    let mut check_subagent_yaml = |candidate: &Path| {
+        if let Ok(text) = std::fs::read_to_string(candidate) {
+            subagent_checked += 1;
+            if text.contains("CCTX & TCTX Formula Rules")
+                || (text.contains("cctxNativeContext") && default_formula)
+            {
+                subagent_formula_ok += 1;
+            }
+        }
+    };
+    for (parent_rel, base_sub) in [
+        (".vscode-server/bin", ""),
+        (".vscode-server/cli/servers", "server"),
     ] {
         let root = home.join(parent_rel);
         if let Ok(entries) = std::fs::read_dir(&root) {
             for entry in entries.flatten() {
-                for rel in rels {
-                    let candidate = entry.path().join(rel);
-                    if let Ok(text) = std::fs::read_to_string(&candidate) {
-                        subagent_checked += 1;
-                        if text.contains("CCTX & TCTX Formula Rules")
-                            || (text.contains("cctxNativeContext") && default_formula)
-                        {
-                            subagent_formula_ok += 1;
+                let base = if base_sub.is_empty() {
+                    entry.path()
+                } else {
+                    entry.path().join(base_sub)
+                };
+                for scope in ["@github", "@microsoft"] {
+                    let scope_dir = base.join("node_modules").join(scope);
+                    if let Ok(pkgs) = std::fs::read_dir(&scope_dir) {
+                        for pkg in pkgs.flatten() {
+                            if pkg
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with("copilot-sdk")
+                            {
+                                check_subagent_yaml(
+                                    &pkg.path().join("definitions/explore.agent.yaml"),
+                                );
+                            }
                         }
+                    }
+                    for rel in [
+                        format!("extensions/copilot/node_modules/{scope}/copilot/sdk/definitions/explore.agent.yaml"),
+                        format!("extensions/copilot/node_modules/{scope}/copilot/sdk/definitions/research.agent.yaml"),
+                    ] {
+                        check_subagent_yaml(&base.join(rel));
                     }
                 }
             }
