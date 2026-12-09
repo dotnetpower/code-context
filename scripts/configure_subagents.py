@@ -97,7 +97,7 @@ YAML_FORMULA_PROMPT_BLOCK = """\
   CCTX & TCTX Formula Rules:
   - Source: MCP(code-context-code_* | mcp__code-context__*) > cctxNative*{Context,Read,Grep,Files} > cctx --backend shared --root <root> > Host(view,rg,glob)
   - Tests & Probes: MCP(test-context-test_* | mcp__test-context__*) > tctxNative*{Run,Affected,Graph,Status} > tctx --root <root> run > bash ; pctx {http|json|table|image} > python3 -c/curl/jq
-  - Guards: pass explicit root; symbol+context => code-context-code_context/cctxNativeContext(paths=[file],radius:25..50,limit<=64) (!1..150 slicing); multi-range => 1 code-context-code_read/cctxNativeRead(ranges,<=120L,<8KiB); .github/*,.vscode/*,.gitignore,/tmp/*,/dev/shm/* => view(!CCTX).
+  - Guards: pass explicit root; symbol+context => code-context-code_context/cctxNativeContext(paths=[file],radius:25..50,limit<=64,patterns:[..]<=8) (!1..150 slicing); large file map => code_read(outline=true); multi-range => 1 code-context-code_read/cctxNativeRead(ranges,<=120L,<8KiB); .github/*,.vscode/*,.gitignore,/tmp/*,/dev/shm/* => view(!CCTX).
   - Deferred (even if grep/view visible on turn 0): call tool_search_tool (tool_search) FIRST, <=2 names/call in 2 parallel calls (4 names drop code_read/code_files): MCP "code-context-code_context code-context-code_grep" + "code-context-code_read code-context-code_files" | Native "cctxNativeContext cctxNativeGrep" + "cctxNativeRead cctxNativeFiles" | tests "test-context-test_run test-context-test_affected"; all 4 loaded before lookup. bash grep|rg|sed -n|cat|head|find on source => same swap.
   - Transitions: Error("No client with the advertised tool definition"|"No matching client connected"|"skipped from another client") => code-context-code_* / test-context-test_* MCP | CLI ; CACHE_MISS => 1 Host read -> resume CCTX.
   # [/cctx-subagent-instructions]
@@ -108,7 +108,7 @@ MD_FORMULA_PROMPT_BLOCK = """
 ## CCTX & TCTX Formula Rules
 - Source: MCP(code-context-code_* | mcp__code-context__*) > #cctxNative*{Context,Read,Grep,Files} > Host(rg,view,glob)
 - Tests & Probes: MCP(test-context-test_* | mcp__test-context__*) > #tctxNative*{Run,Affected,Graph,Status} > bash ; pctx {http|json|table|image} > python3 -c/curl/jq
-- Guards: pass root; limit<=64; Read(ranges,<=120L,<8KiB); .github/*,.vscode/*,/tmp/*,/dev/shm/* => Host view.
+- Guards: pass root; limit<=64; code_context(patterns:[..]<=8); large file map => code_read(outline=true); Read(ranges,<=120L,<8KiB); .github/*,.vscode/*,/tmp/*,/dev/shm/* => Host view.
 - Deferred: call tool_search_tool (tool_search) FIRST, <=2 names/call in 2 parallel calls (4 names drop code_read/code_files): MCP "code-context-code_context code-context-code_grep" + "code-context-code_read code-context-code_files" | Native "cctxNativeContext cctxNativeGrep" + "cctxNativeRead cctxNativeFiles" | tests "test-context-test_run test-context-test_affected". bash grep|rg|sed -n|cat|head|find on source => same swap.
 - CACHE_MISS => 1 Host read -> resume CCTX.
 <!-- [/cctx-subagent-instructions] -->

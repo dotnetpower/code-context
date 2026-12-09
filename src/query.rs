@@ -21,9 +21,9 @@ const MATCHER_MEMORY_LIMIT: usize = 4 * 1024 * 1024;
 const MATCHER_MEMORY_ESTIMATE: usize = MATCHER_MEMORY_LIMIT * 2;
 const RESULT_CACHE_ENTRIES: usize = 32;
 const RESULT_CACHE_BYTES: usize = 4 * 1024 * 1024;
-const CONTEXT_CACHE_ENTRIES: usize = 16;
-const CONTEXT_CACHE_BYTES: usize = 4 * 1024 * 1024;
-const ELIGIBLE_CACHE_ENTRIES: usize = 16;
+const CONTEXT_CACHE_ENTRIES: usize = 64;
+const CONTEXT_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const ELIGIBLE_CACHE_ENTRIES: usize = 32;
 const INDEX_OPERATION_BYTE_EQUIVALENT: usize = 64;
 // Tuning queries showed no reliable win once candidate bytes exceeded 75% of
 // the eligible corpus. Holdout queries are not used to choose this threshold.
@@ -129,6 +129,11 @@ pub struct QueryCache {
     context_bytes: usize,
     eligible_cache: VecDeque<EligibleEntry>,
     eligible_bytes: usize,
+    result_hits: u64,
+    result_misses: u64,
+    context_hits: u64,
+    context_misses: u64,
+    partial_retains: u64,
 }
 
 impl QueryCache {
@@ -173,6 +178,14 @@ impl QueryCache {
     }
 
     pub fn stats(&self) -> serde_json::Value {
+        let hits = self.result_hits.saturating_add(self.context_hits);
+        let misses = self.result_misses.saturating_add(self.context_misses);
+        let total = hits.saturating_add(misses);
+        let hit_rate_percent = if total > 0 {
+            Some(((hits as f64 * 1000.0) / total as f64).round() / 10.0)
+        } else {
+            None
+        };
         serde_json::json!({
             "entries":self.entries.len(),
             "pattern_bytes":self.pattern_bytes,
@@ -181,11 +194,19 @@ impl QueryCache {
             "result_entries":self.results.len(),
             "result_bytes":self.result_bytes,
             "result_entry_limit":RESULT_CACHE_ENTRIES,
-            "result_byte_limit":RESULT_CACHE_BYTES
-            ,"context_entries":self.contexts.len()
-            ,"context_bytes":self.context_bytes
-            ,"context_entry_limit":CONTEXT_CACHE_ENTRIES
-            ,"context_byte_limit":CONTEXT_CACHE_BYTES
+            "result_byte_limit":RESULT_CACHE_BYTES,
+            "context_entries":self.contexts.len(),
+            "context_bytes":self.context_bytes,
+            "context_entry_limit":CONTEXT_CACHE_ENTRIES,
+            "context_byte_limit":CONTEXT_CACHE_BYTES,
+            "hits":hits,
+            "misses":misses,
+            "hit_rate_percent":hit_rate_percent,
+            "result_hits":self.result_hits,
+            "result_misses":self.result_misses,
+            "context_hits":self.context_hits,
+            "context_misses":self.context_misses,
+            "partial_retains":self.partial_retains
         })
     }
 
@@ -211,6 +232,77 @@ impl QueryCache {
             .sum();
     }
 
+    /// Selectively preserves path-scoped cache entries whose filter prefixes have zero overlap
+    /// with `dirty_paths`, promoting their generation so single-file edits never wipe unrelated
+    /// cached searches/contexts. Unscoped global queries are invalidated on any dirty path to
+    /// guarantee 100% recall accuracy.
+    pub fn retain_generation_for_dirty_paths(
+        &mut self,
+        generation: u64,
+        dirty_paths: &std::collections::BTreeSet<String>,
+    ) {
+        if dirty_paths.is_empty() {
+            for entry in &mut self.results {
+                entry.generation = generation;
+            }
+            for entry in &mut self.contexts {
+                entry.generation = generation;
+            }
+            for entry in &mut self.eligible_cache {
+                entry.generation = generation;
+            }
+            return;
+        }
+        let mut retained_extra = 0u64;
+        self.results.retain_mut(|entry| {
+            if entry.generation == generation {
+                return true;
+            }
+            if !entry.query.paths.is_empty()
+                && !query_paths_overlap_dirty(&entry.query.paths, dirty_paths)
+            {
+                entry.generation = generation;
+                retained_extra += 1;
+                return true;
+            }
+            false
+        });
+        self.result_bytes = self.results.iter().map(|entry| entry.owned_bytes).sum();
+
+        self.contexts.retain_mut(|entry| {
+            if entry.generation == generation {
+                return true;
+            }
+            if !entry.query.paths.is_empty()
+                && !query_paths_overlap_dirty(&entry.query.paths, dirty_paths)
+            {
+                entry.generation = generation;
+                retained_extra += 1;
+                return true;
+            }
+            false
+        });
+        self.context_bytes = self.contexts.iter().map(|entry| entry.owned_bytes).sum();
+
+        self.eligible_cache.retain_mut(|entry| {
+            if entry.generation == generation {
+                return true;
+            }
+            if !entry.paths.is_empty() && !query_paths_overlap_dirty(&entry.paths, dirty_paths) {
+                entry.generation = generation;
+                retained_extra += 1;
+                return true;
+            }
+            false
+        });
+        self.eligible_bytes = self
+            .eligible_cache
+            .iter()
+            .map(|entry| entry.owned_bytes)
+            .sum();
+        self.partial_retains = self.partial_retains.saturating_add(retained_extra);
+    }
+
     pub fn clear_memory(&mut self) {
         self.entries.clear();
         self.pattern_bytes = 0;
@@ -228,6 +320,7 @@ impl QueryCache {
             .iter()
             .position(|entry| entry.generation == generation && &entry.query == query)
         {
+            self.result_hits = self.result_hits.saturating_add(1);
             if position + 1 == self.results.len() || self.results.len() < RESULT_CACHE_ENTRIES / 2 {
                 return Some(self.results[position].result.clone());
             }
@@ -237,7 +330,7 @@ impl QueryCache {
             return Some(result);
         }
         // Subset-limit cache hit: reuse a cached superset result with identical filter criteria.
-        let superset_pos = self.results.iter().position(|entry| {
+        let Some(superset_pos) = self.results.iter().position(|entry| {
             entry.generation == generation
                 && entry.query.pattern == query.pattern
                 && entry.query.regex == query.regex
@@ -246,7 +339,11 @@ impl QueryCache {
                 && entry.query.glob == query.glob
                 && entry.query.max_matches_per_file == query.max_matches_per_file
                 && entry.query.limit > query.limit
-        })?;
+        }) else {
+            self.result_misses = self.result_misses.saturating_add(1);
+            return None;
+        };
+        self.result_hits = self.result_hits.saturating_add(1);
         let cached = &self.results[superset_pos].result;
         if cached.matches.len() <= query.limit && !cached.truncated {
             return Some(cached.clone());
@@ -292,9 +389,13 @@ impl QueryCache {
         query: &Query,
         radius: usize,
     ) -> Option<std::sync::Arc<ContextResult>> {
-        let position = self.contexts.iter().position(|entry| {
+        let Some(position) = self.contexts.iter().position(|entry| {
             entry.generation == generation && &entry.query == query && entry.radius == radius
-        })?;
+        }) else {
+            self.context_misses = self.context_misses.saturating_add(1);
+            return None;
+        };
+        self.context_hits = self.context_hits.saturating_add(1);
         if position + 1 == self.contexts.len() || self.contexts.len() < CONTEXT_CACHE_ENTRIES / 2 {
             return Some(self.contexts[position].result.clone());
         }
@@ -355,6 +456,28 @@ impl QueryCache {
 
 fn default_limit() -> usize {
     200
+}
+
+fn query_paths_overlap_dirty(
+    query_paths: &[String],
+    dirty_paths: &std::collections::BTreeSet<String>,
+) -> bool {
+    for raw_q in query_paths {
+        let q = raw_q.trim().trim_start_matches("./").trim_end_matches('/');
+        if q.is_empty() || q == "." {
+            return true;
+        }
+        for raw_d in dirty_paths {
+            let d = raw_d.trim().trim_start_matches("./").trim_end_matches('/');
+            if d == q
+                || d.strip_prefix(q).is_some_and(|rest| rest.starts_with('/'))
+                || q.strip_prefix(d).is_some_and(|rest| rest.starts_with('/'))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn query_owned_bytes(query: &Query) -> usize {
@@ -2455,5 +2578,66 @@ fn truncate(value: &str, limit: usize) -> String {
             end -= 1;
         }
         format!("{}…", &value[..end])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    #[test]
+    fn dirty_paths_invalidation_retains_unrelated_scoped_entries_and_tracks_hits() {
+        let mut cache = QueryCache::default();
+        let scoped_a = Query {
+            pattern: "alpha".into(),
+            regex: false,
+            ignore_case: false,
+            paths: vec!["src/a.rs".into()],
+            glob: None,
+            limit: 20,
+            max_matches_per_file: None,
+        };
+        let scoped_b = Query {
+            pattern: "beta".into(),
+            regex: false,
+            ignore_case: false,
+            paths: vec!["src/b.rs".into()],
+            glob: None,
+            limit: 20,
+            max_matches_per_file: None,
+        };
+        let unscoped = Query {
+            pattern: "gamma".into(),
+            regex: false,
+            ignore_case: false,
+            paths: vec![],
+            glob: None,
+            limit: 20,
+            max_matches_per_file: None,
+        };
+        let empty = Arc::new(SearchResult {
+            matches: vec![],
+            total_matches: 0,
+            truncated: false,
+            consistency: "snap".into(),
+        });
+        cache.put_result(1, scoped_a.clone(), empty.clone());
+        cache.put_result(1, scoped_b.clone(), empty.clone());
+        cache.put_result(1, unscoped.clone(), empty);
+
+        let mut dirty = BTreeSet::new();
+        dirty.insert("src/b.rs".to_owned());
+        cache.retain_generation_for_dirty_paths(2, &dirty);
+
+        // Unrelated scoped_a survives generation advance; dirty scoped_b & global unscoped are evicted.
+        assert!(cache.get_result(2, &scoped_a).is_some());
+        assert!(cache.get_result(2, &scoped_b).is_none());
+        assert!(cache.get_result(2, &unscoped).is_none());
+        let stats = cache.stats();
+        assert_eq!(stats["hits"], 1);
+        assert_eq!(stats["misses"], 2);
+        assert_eq!(stats["partial_retains"], 1);
     }
 }

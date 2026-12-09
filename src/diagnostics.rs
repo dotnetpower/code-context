@@ -2914,8 +2914,24 @@ fn usage_from_homes_with_label(
         let hits = cache.and_then(|c| c.get("hits")).and_then(Value::as_u64).unwrap_or(0);
         let misses = cache.and_then(|c| c.get("misses")).and_then(Value::as_u64).unwrap_or(0);
         let d_hit_pct = (hits + misses > 0).then(|| 100.0 * hits as f64 / (hits + misses) as f64);
+        let qc = d.get("query_cache");
+        let qc_hits = qc.and_then(|q| q.get("hits")).and_then(Value::as_u64).unwrap_or(0);
+        let qc_misses = qc.and_then(|q| q.get("misses")).and_then(Value::as_u64).unwrap_or(0);
+        let qc_retained = qc
+            .and_then(|q| q.get("partial_retains"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let qc_note = if qc_hits + qc_misses > 0 {
+            let qc_pct = 100.0 * qc_hits as f64 / (qc_hits + qc_misses) as f64;
+            format!(
+                " · QueryCache {qc_pct:.1}% ({qc_hits}/{}, retained {qc_retained})",
+                qc_hits + qc_misses
+            )
+        } else {
+            String::new()
+        };
         daemon_line = format!(
-            "  • Shared Daemon   : {state} ({files} files, {:.2} MiB) · {loaded}/{registered} roots ({:.1} MiB, limit {root_limit}) · Hit {} ({hits}/{})",
+            "  • Shared Daemon   : {state} ({files} files, {:.2} MiB) · {loaded}/{registered} roots ({:.1} MiB, limit {root_limit}) · Hit {} ({hits}/{}){qc_note}",
             source_bytes as f64 / (1024.0 * 1024.0),
             res_bytes as f64 / (1024.0 * 1024.0),
             fmt_pct(d_hit_pct),

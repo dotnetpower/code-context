@@ -30,6 +30,10 @@ pub struct ReadRequest {
     pub split_ranges: bool,
     #[serde(default)]
     pub page: bool,
+    #[serde(default)]
+    pub outline: bool,
+    #[serde(default)]
+    pub compress: bool,
 }
 
 fn default_split_ranges() -> bool {

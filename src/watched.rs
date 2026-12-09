@@ -63,6 +63,141 @@ mod io_tests {
         assert!(watched.idle_for(Duration::from_secs(60)));
         watched.source_lookups = 50;
         assert!(!watched.idle_for(Duration::from_secs(60)));
+        // Under abundant RAM headroom, production-length leases extend via cache_governance.
+        watched.source_lookups = 5;
+        watched.last_used = Instant::now() - Duration::from_secs(1800);
+        assert!(watched.idle_for(Duration::from_secs(900)));
+        assert!(!watched.idle_for_with_headroom(Duration::from_secs(900), true));
+        // Short test timeouts (<60s) preserve exact idle_for behavior even with abundant headroom.
+        watched.last_used = Instant::now() - Duration::from_secs(5);
+        assert!(watched.idle_for_with_headroom(Duration::from_secs(1), true));
+    }
+
+    #[test]
+    fn outline_read_and_multi_pattern_context_with_overlap_dedup_work_end_to_end() {
+        let root = tempfile::tempdir().unwrap();
+        let mut body = String::new();
+        body.push_str("pub fn alpha_entry(x: usize) -> usize {\n");
+        for i in 0..25 {
+            body.push_str(&format!("    let v{i} = x + {i};\n"));
+        }
+        body.push_str("    x + 1\n}\n\npub struct BetaConfig {\n    pub limit: usize,\n}\n");
+        std::fs::write(root.path().join("lib.rs"), &body).unwrap();
+        let spec = Spec {
+            root: root.path().into(),
+            scopes: vec![".".into()],
+            globs: vec!["*.rs".into()],
+            excludes: vec![],
+            default_excludes: true,
+            prewarm: false,
+            policy: Default::default(),
+            allow_worktrees: false,
+            managed_parent: None,
+        };
+        let mut watched = Watched::new(spec).unwrap();
+        watched.set_caller_id(42);
+
+        // 1. Outline mode compresses full file to compact symbol/line index (~80%+ savings)
+        let mut outline_args = json!({
+            "ranges": [{"path": "lib.rs", "start": 1, "end": 30}],
+            "outline": true
+        });
+        let raw_outline = watched
+            .call_raw_json("code_read", &mut outline_args, true, None)
+            .unwrap()
+            .unwrap();
+        let parsed_outline: Value = serde_json::from_str(raw_outline.get()).unwrap();
+        let notice = parsed_outline[0]["notice"].as_str().unwrap();
+        assert!(notice.contains("OUTLINE_MODE"), "{notice}");
+        let out_lines = parsed_outline[0]["lines"].as_array().unwrap();
+        assert!(out_lines.iter().any(|l| l.as_str().unwrap().contains("alpha_entry")));
+        assert!(out_lines.iter().any(|l| l.as_str().unwrap().contains("BetaConfig")));
+
+        // 2. Multi-pattern code_context resolves 2 symbols in 1 turn
+        let mut multi_args = json!({
+            "pattern": "alpha_entry",
+            "patterns": ["BetaConfig"],
+            "radius": 10
+        });
+        let raw_multi = watched
+            .call_raw_json("code_context", &mut multi_args, true, None)
+            .unwrap()
+            .unwrap();
+        let vm: Value = serde_json::from_str(raw_multi.get()).unwrap();
+        assert!(vm["search"]["matches"].as_array().unwrap().len() >= 2, "{vm}");
+
+        // 3. Re-querying an already-read >=12-line span via code_context emits OVERLAP_READ notice
+        let mut read_args = json!({
+            "ranges": [{"path": "lib.rs", "start": 1, "end": 30}]
+        });
+        let _ = watched
+            .call_raw_json("code_read", &mut read_args, true, None)
+            .unwrap()
+            .unwrap();
+        let mut ctx_args = json!({
+            "pattern": "let v10",
+            "paths": ["lib.rs"],
+            "radius": 20
+        });
+        let raw_ctx = watched
+            .call_raw_json("code_context", &mut ctx_args, true, None)
+            .unwrap()
+            .unwrap();
+        let vc: Value = serde_json::from_str(raw_ctx.get()).unwrap();
+        let has_overlap = vc["snippets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["notice"].as_str().is_some_and(|n| n.contains("OVERLAP_READ:")));
+        assert!(has_overlap, "expected cross-call OVERLAP_READ on code_context: {vc}");
+
+        // 4. Match-centered compact grep truncation strips leading indentation & keeps deep matches visible inside 240B cap
+        let indented = "                let x = 42;   ";
+        assert_eq!(
+            truncate_grep_line_centered(indented, "let x", false, false, 240),
+            "let x = 42;"
+        );
+        let long_line = format!("{}TARGET_NEEDLE_99{}", "a".repeat(500), "b".repeat(500));
+        let centered = truncate_grep_line_centered(&long_line, "TARGET_NEEDLE_99", false, false, 240);
+        assert!(centered.contains("TARGET_NEEDLE_99"), "{centered}");
+        assert!(centered.len() <= 250, "len={}", centered.len());
+
+        // 5. Compact code_context ranks production `src/` definitions ahead of `docs/`/`tests/` alphabetically earlier paths
+        std::fs::create_dir_all(root.path().join("docs")).unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("docs/guide.md"),
+            "# Guide\nMentions SpecialEngineKernel here\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("src/engine.rs"),
+            "pub struct SpecialEngineKernel {\n    pub active: bool,\n}\n",
+        )
+        .unwrap();
+        let rank_spec = Spec {
+            root: root.path().into(),
+            scopes: vec![".".into()],
+            globs: vec!["*.rs".into(), "*.md".into()],
+            excludes: vec![],
+            default_excludes: true,
+            prewarm: false,
+            policy: Default::default(),
+            allow_worktrees: false,
+            managed_parent: None,
+        };
+        let mut rank_watched = Watched::new(rank_spec).unwrap();
+        let mut rank_args = json!({"pattern": "SpecialEngineKernel", "radius": 3});
+        let raw_rank = rank_watched
+            .call_raw_json("code_context", &mut rank_args, true, None)
+            .unwrap()
+            .unwrap();
+        let vr: Value = serde_json::from_str(raw_rank.get()).unwrap();
+        assert_eq!(
+            vr["snippets"][0]["path"].as_str(),
+            Some("src/engine.rs"),
+            "expected src/ definition ranked before docs/: {vr}"
+        );
     }
 
     fn fixture() -> (tempfile::TempDir, Watched) {
@@ -624,6 +759,7 @@ pub struct Watched {
     active_caller_id: u64,
     file_read_streaks: BTreeMap<(u64, String), (usize, usize, u32, Instant)>,
     recent_read_history: std::collections::VecDeque<(u64, String, String, usize, usize)>,
+    freshness_notified_callers: BTreeSet<(u64, u64)>,
 }
 
 impl Watched {
@@ -841,7 +977,8 @@ impl Watched {
             read_policy: None,
             active_caller_id: 0,
             file_read_streaks: BTreeMap::new(),
-            recent_read_history: std::collections::VecDeque::with_capacity(128),
+            recent_read_history: std::collections::VecDeque::with_capacity(256),
+            freshness_notified_callers: BTreeSet::new(),
         };
         let overflowed = watched.overflow.load(Ordering::Acquire);
         watched.synchronize(overflowed)?;
@@ -850,6 +987,28 @@ impl Watched {
 
     pub(crate) fn idle_for(&self, max_age: Duration) -> bool {
         self.last_used.elapsed() > max_age.saturating_mul(lease_multiplier(self.source_lookups))
+    }
+
+    /// Headroom-aware idle eviction check: when daemon RAM usage is well below budget
+    /// (`abundant_headroom`) and the configured lease is production-length (`>= 60s`),
+    /// extends residency via `cache_governance::scaled_idle_lease_secs` up to 4h..8h so
+    /// active workspaces are never prematurely evicted every 15m while memory sits idle.
+    pub(crate) fn idle_for_with_headroom(&self, max_age: Duration, abundant_headroom: bool) -> bool {
+        if !abundant_headroom || max_age < Duration::from_secs(60) {
+            return self.idle_for(max_age);
+        }
+        let base_secs = max_age
+            .as_secs()
+            .saturating_mul(u64::from(lease_multiplier(self.source_lookups)))
+            .max(3_600);
+        let max_secs = if self.source_lookups >= 50 {
+            28_800 // 8h for busy roots under abundant RAM headroom
+        } else {
+            14_400 // 4h for warm roots under abundant RAM headroom
+        };
+        let effective_secs =
+            crate::cache_governance::scaled_idle_lease_secs(base_secs, self.source_lookups, max_secs);
+        self.last_used.elapsed() > Duration::from_secs(effective_secs)
     }
 
     pub fn idle_age(&self) -> Duration {
@@ -1140,6 +1299,8 @@ impl Watched {
         }
         let drained: Vec<_> = iter.collect();
         let mut changed: BTreeSet<String> = BTreeSet::new();
+        let mut raw_file_events: Vec<(String, crate::watcher_coalesce::WatchEventKind)> =
+            Vec::new();
         let mut directories = BTreeMap::new();
         let mut removed_watch_prefixes = Vec::new();
         let mut reconcile = verify_all || self.blocked.is_some();
@@ -1213,6 +1374,16 @@ impl Watched {
                         {
                             continue;
                         }
+                        let wkind = match event.kind {
+                            notify::EventKind::Create(_) => {
+                                crate::watcher_coalesce::WatchEventKind::Create
+                            }
+                            notify::EventKind::Remove(_) => {
+                                crate::watcher_coalesce::WatchEventKind::Delete
+                            }
+                            _ => crate::watcher_coalesce::WatchEventKind::Modify,
+                        };
+                        raw_file_events.push((name.to_owned(), wkind));
                         Self::record_affected_directory(
                             &self.spec.root,
                             &mut directories,
@@ -1220,6 +1391,16 @@ impl Watched {
                         );
                         changed.insert(name.into());
                     } else {
+                        let wkind = match event.kind {
+                            notify::EventKind::Create(_) => {
+                                crate::watcher_coalesce::WatchEventKind::Create
+                            }
+                            notify::EventKind::Remove(_) => {
+                                crate::watcher_coalesce::WatchEventKind::Delete
+                            }
+                            _ => crate::watcher_coalesce::WatchEventKind::Modify,
+                        };
+                        raw_file_events.push((name.to_owned(), wkind));
                         if !matches!(
                             event.kind,
                             notify::EventKind::Modify(
@@ -1240,6 +1421,14 @@ impl Watched {
                     reconcile = true;
                 }
             }
+        }
+        if !raw_file_events.is_empty() && !reconcile {
+            let borrowed: Vec<(&str, crate::watcher_coalesce::WatchEventKind)> = raw_file_events
+                .iter()
+                .map(|(p, k)| (p.as_str(), *k))
+                .collect();
+            let coalesced = crate::watcher_coalesce::coalesce_path_events(&borrowed);
+            changed.retain(|p| self.stamps.contains_key(p) || coalesced.contains_key(p));
         }
         if changed.is_empty() && directories.is_empty() && !reconcile {
             return Ok(());
@@ -1320,8 +1509,10 @@ impl Watched {
                         self.stamps
                             .retain(|path, _| self.resident.paths.contains_key(path.as_str()));
                         self.record_update(update);
-                        self.query_cache
-                            .retain_generation(self.resident.stats.generation);
+                        self.query_cache.retain_generation_for_dirty_paths(
+                            self.resident.stats.generation,
+                            &actual_changed,
+                        );
                         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
                         self.blocked = None;
                         return Ok(());
@@ -1432,7 +1623,7 @@ impl Watched {
         current.retain(|path, _| self.resident.paths.contains_key(path.as_str()));
         self.record_update(update);
         self.query_cache
-            .retain_generation(self.resident.stats.generation);
+            .retain_generation_for_dirty_paths(self.resident.stats.generation, &changed);
         self.stamps = current;
         if !changed.is_empty() {
             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
@@ -1581,7 +1772,7 @@ impl Watched {
         current.retain(|path, _| self.resident.paths.contains_key(path.as_str()));
         self.record_update(update);
         self.query_cache
-            .retain_generation(self.resident.stats.generation);
+            .retain_generation_for_dirty_paths(self.resident.stats.generation, &changed);
         self.stamps = current;
         if !changed.is_empty() {
             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
@@ -1744,7 +1935,7 @@ impl Watched {
             current.retain(|path, _| self.resident.paths.contains_key(path.as_str()));
             self.record_update(update);
             self.query_cache
-                .retain_generation(self.resident.stats.generation);
+                .retain_generation_for_dirty_paths(self.resident.stats.generation, &changed);
             self.stamps = current;
             if !changed.is_empty() {
                 self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
@@ -1776,6 +1967,34 @@ impl Watched {
             },
             inventory_capped_files: self.capped_files_count,
         }
+    }
+
+    /// Emits the full `BASE_NOTICE` on a caller's first compact call per snapshot generation
+    /// (preserving all contract expectations) and shortens subsequent repeat calls in the
+    /// same session to `"ok"` (~30 tokens saved per call × history re-reads).
+    fn freshness_ref_compact<'a>(
+        &mut self,
+        returned_file_check: &'a str,
+        regex_hint: bool,
+        compact: bool,
+    ) -> FreshnessRef<'a> {
+        let mut f = self.freshness_ref(returned_file_check, regex_hint);
+        if compact
+            && self.active_caller_id != 0
+            && !regex_hint
+            && self.capped_files_count == 0
+        {
+            let key = (self.active_caller_id, self.resident.stats.generation);
+            if self.freshness_notified_callers.contains(&key) {
+                f.notice = "ok";
+            } else {
+                if self.freshness_notified_callers.len() >= 256 {
+                    self.freshness_notified_callers.clear();
+                }
+                self.freshness_notified_callers.insert(key);
+            }
+        }
+        f
     }
 
     pub(crate) fn set_caller_id(&mut self, caller_id: u64) {
@@ -1828,11 +2047,12 @@ impl Watched {
                     truncated: bool,
                     freshness: FreshnessRef<'a>,
                 }
+                let freshness = self.freshness_ref_compact("metadata", false, compact);
                 let payload = WireFiles {
                     paths: &result.paths,
                     total_matches: result.total_matches,
                     truncated: result.truncated,
-                    freshness: self.freshness_ref("metadata", false),
+                    freshness,
                 };
                 Ok(Some(serialize_wire_json(
                     &payload,
@@ -1866,7 +2086,7 @@ impl Watched {
                 self.check_search_paths(result.matches.iter().map(|hit| hit.path.as_str()))?;
                 let regex_hint = result.total_matches == 0
                     && looks_like_unintended_literal_regex(&query.pattern, query.regex);
-                let freshness = self.freshness_ref("metadata", regex_hint);
+                let freshness = self.freshness_ref_compact("metadata", regex_hint, compact);
                 if compact {
                     #[derive(serde::Serialize)]
                     struct WireCompactGrepHit<'a> {
@@ -1885,12 +2105,13 @@ impl Watched {
                         .matches
                         .iter()
                         .map(|hit| {
-                            let text = if hit.text.len() > 512 {
-                                let end = hit.text.floor_char_boundary(512);
-                                std::borrow::Cow::Owned(format!("{}...", &hit.text[..end]))
-                            } else {
-                                std::borrow::Cow::Borrowed(hit.text.as_str())
-                            };
+                            let text = truncate_grep_line_centered(
+                                hit.text.as_str(),
+                                &query.pattern,
+                                query.regex,
+                                query.ignore_case,
+                                240,
+                            );
                             WireCompactGrepHit {
                                 path: hit.path.as_str(),
                                 line: hit.line,
@@ -1938,7 +2159,10 @@ impl Watched {
                 #[derive(serde::Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct ContextWireArgs {
+                    #[serde(default)]
                     pattern: String,
+                    #[serde(default)]
+                    patterns: Vec<String>,
                     #[serde(default)]
                     regex: bool,
                     #[serde(default)]
@@ -1952,13 +2176,28 @@ impl Watched {
                     radius: Option<usize>,
                 }
                 let parsed: ContextWireArgs = serde::Deserialize::deserialize(&*arguments)?;
+                let mut batch_patterns: Vec<String> = Vec::new();
+                if !parsed.pattern.is_empty() {
+                    batch_patterns.push(parsed.pattern);
+                }
+                for p in parsed.patterns {
+                    if !p.is_empty() && !batch_patterns.contains(&p) {
+                        batch_patterns.push(p);
+                    }
+                    if batch_patterns.len() >= 8 {
+                        break;
+                    }
+                }
+                if batch_patterns.is_empty() {
+                    return Err(invalid("pattern or patterns must be non-empty").into());
+                }
                 let mut radius = parsed.radius.unwrap_or(3);
                 let (limit, max_matches_per_file) = match parsed.limit {
                     Some(explicit_limit) => (explicit_limit, parsed.max_matches_per_file),
                     None => (20, Some(parsed.max_matches_per_file.unwrap_or(5))),
                 };
                 let mut query = Query {
-                    pattern: parsed.pattern,
+                    pattern: batch_patterns[0].clone(),
                     regex: parsed.regex,
                     ignore_case: parsed.ignore_case,
                     paths: parsed.paths,
@@ -1977,43 +2216,98 @@ impl Watched {
                 }
                 self.filter_multi_search_paths(&mut query.paths);
                 self.check_explicit_search_targets(&query.paths, query.glob.as_deref())?;
-                let regex_hint_needed = !query.regex
+                let regex_hint_needed = batch_patterns.len() == 1
+                    && !query.regex
                     && looks_like_unintended_literal_regex(&query.pattern, query.regex);
-                let result = if let Some(cached) = self.query_cache.get_context(
-                    self.resident.stats.generation,
-                    &query,
-                    radius,
-                ) {
-                    cached
-                } else {
-                    let build_context = |this: &mut Self,
-                                         q: &Query,
-                                         r: usize|
+                let build_single_context = |this: &mut Self,
+                                            q: &Query,
+                                            r: usize|
+                 -> Result<Arc<crate::context::ContextResult>> {
+                    if let Some(cached) =
+                        this.query_cache
+                            .get_context(this.resident.stats.generation, q, r)
+                    {
+                        return Ok(cached);
+                    }
+                    let build = |inner: &mut Self,
+                                 iq: &Query,
+                                 ir: usize|
                      -> Result<Arc<crate::context::ContextResult>> {
-                        let search_arc = search_fast_arc(&this.resident, q, &mut this.query_cache)?;
+                        let search_arc =
+                            search_fast_arc(&inner.resident, iq, &mut inner.query_cache)?;
                         let search_owned =
                             Arc::try_unwrap(search_arc).unwrap_or_else(|shared| (*shared).clone());
-                        Ok(Arc::new(assemble_trusted(search_owned, r, |ranges| {
-                            this.resident.read_many(ranges)
+                        Ok(Arc::new(assemble_trusted(search_owned, ir, |ranges| {
+                            inner.resident.read_many(ranges)
                         })?))
                     };
-                    match build_context(self, &query, radius) {
+                    match build(this, q, r) {
                         Ok(res) => {
-                            self.query_cache.put_context(
-                                self.resident.stats.generation,
-                                query,
-                                radius,
+                            this.query_cache.put_context(
+                                this.resident.stats.generation,
+                                q.clone(),
+                                r,
                                 res.clone(),
                             );
-                            res
+                            Ok(res)
                         }
+                        Err(err) if compact && crate::context::is_response_budget(err.as_ref()) => {
+                            let mut narrowed = q.clone();
+                            narrowed.limit = narrowed.limit.min(10);
+                            narrowed.max_matches_per_file =
+                                Some(narrowed.max_matches_per_file.unwrap_or(2).min(2));
+                            let narrowed_radius = r.min(4);
+                            build(this, &narrowed, narrowed_radius)
+                        }
+                        Err(err) => Err(err),
+                    }
+                };
+                let result = if batch_patterns.len() == 1 {
+                    build_single_context(self, &query, radius)?
+                } else {
+                    let per_pat_limit = (query.limit / batch_patterns.len()).clamp(2, 16);
+                    let mut merged_matches = Vec::new();
+                    let mut seen_hits = BTreeSet::new();
+                    let mut total_matches = 0usize;
+                    let mut any_truncated = false;
+                    let mut consistency = String::new();
+                    for pat in &batch_patterns {
+                        let mut sub_q = query.clone();
+                        sub_q.pattern = pat.clone();
+                        sub_q.limit = per_pat_limit;
+                        let search_arc =
+                            search_fast_arc(&self.resident, &sub_q, &mut self.query_cache)?;
+                        if consistency.is_empty() {
+                            consistency = search_arc.consistency.clone();
+                        }
+                        total_matches = total_matches.saturating_add(search_arc.total_matches);
+                        any_truncated |= search_arc.truncated;
+                        for hit in &search_arc.matches {
+                            if seen_hits.insert((hit.path.clone(), hit.line))
+                                && merged_matches.len() < query.limit
+                            {
+                                merged_matches.push(hit.clone());
+                            }
+                        }
+                    }
+                    merged_matches
+                        .sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+                    let merged_search = crate::search::SearchResult {
+                        matches: merged_matches,
+                        total_matches,
+                        truncated: any_truncated,
+                        consistency,
+                    };
+                    match assemble_trusted(merged_search, radius, |ranges| {
+                        self.resident.read_many(ranges)
+                    }) {
+                        Ok(res) => Arc::new(res),
                         Err(err) if compact && crate::context::is_response_budget(err.as_ref()) => {
                             let mut narrowed = query.clone();
                             narrowed.limit = narrowed.limit.min(10);
                             narrowed.max_matches_per_file =
                                 Some(narrowed.max_matches_per_file.unwrap_or(2).min(2));
-                            let narrowed_radius = radius.min(4);
-                            build_context(self, &narrowed, narrowed_radius)?
+                            build_single_context(self, &narrowed, radius.min(4))?
                         }
                         Err(err) => return Err(err),
                     }
@@ -2026,18 +2320,47 @@ impl Watched {
                 }
                 drop(ws);
                 let regex_hint = result.search.total_matches == 0 && regex_hint_needed;
-                let freshness = self.freshness_ref("sha256", regex_hint);
+                let freshness = self.freshness_ref_compact("sha256", regex_hint, compact);
                 if compact {
-                    // Record non-trivial returned context snippets so an immediate duplicate `code_read`
-                    // on the same unchanged lines gets OVERLAP_READ dedup instead of re-sending them.
+                    // 1. Rank production `src/` definitions first BEFORE budget tracking so
+                    // `recent_read_history` records the exact delivered prefix, never trimmed tails.
+                    let mut ranked_indices: Vec<(usize, f64)> = result
+                        .snippets
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, s)| {
+                            let best_line_score = s
+                                .lines
+                                .iter()
+                                .map(|l| crate::ranking_kernels::score_definition_line(l))
+                                .fold(0.0_f64, f64::max);
+                            let path_w = crate::ranking_kernels::path_relevance_weight(&s.path);
+                            (idx, best_line_score * path_w)
+                        })
+                        .collect();
+                    if result.snippets.len() > 1 {
+                        ranked_indices.sort_by(|a, b| {
+                            b.1.partial_cmp(&a.1)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| a.0.cmp(&b.0))
+                        });
+                    }
+                    // 2. Check cross-call OVERLAP_READ and record delivered spans in ranked order.
+                    let mut ranked_notices: Vec<Option<String>> =
+                        Vec::with_capacity(ranked_indices.len());
                     let mut approx_bytes = 512usize;
-                    for s in &result.snippets {
+                    for &(idx, _) in &ranked_indices {
+                        let s = &result.snippets[idx];
+                        let notice = self.find_overlap_notice(&s.path, &s.sha256, s.start, s.end);
                         let line_bytes: usize = s.lines.iter().map(|l| l.len() + 4).sum();
                         approx_bytes = approx_bytes.saturating_add(80 + s.path.len() + line_bytes);
-                        if approx_bytes <= crate::inline_budget::INLINE_BUDGET && s.lines.len() >= 12
+                        if notice.is_none()
+                            && approx_bytes <= crate::inline_budget::INLINE_BUDGET
+                            && s.lines.len() >= 8
                         {
                             self.record_read_history(&s.path, &s.sha256, s.start, s.end);
                         }
+                        ranked_notices.push(notice);
                     }
                     #[derive(serde::Serialize)]
                     struct WireCompactHit<'a> {
@@ -2057,6 +2380,8 @@ impl Watched {
                         end: usize,
                         sha256: &'a str,
                         lines: &'a [String],
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        notice: Option<&'a str>,
                     }
                     #[derive(serde::Serialize)]
                     struct WireCompactContext<'a> {
@@ -2073,15 +2398,19 @@ impl Watched {
                             line: hit.line,
                         })
                         .collect();
-                    let snippets = result
-                        .snippets
+                    let snippets: Vec<WireCompactSnippet<'_>> = ranked_indices
                         .iter()
-                        .map(|s| WireCompactSnippet {
-                            path: s.path.as_str(),
-                            start: s.start,
-                            end: s.end,
-                            sha256: compact_sha(&s.sha256),
-                            lines: &s.lines,
+                        .zip(ranked_notices.iter())
+                        .map(|(&(idx, _), n)| {
+                            let s = &result.snippets[idx];
+                            WireCompactSnippet {
+                                path: s.path.as_str(),
+                                start: s.start,
+                                end: s.end,
+                                sha256: compact_sha(&s.sha256),
+                                lines: &s.lines,
+                                notice: n.as_deref(),
+                            }
                         })
                         .collect();
                     let payload = WireCompactContext {
@@ -2128,8 +2457,22 @@ impl Watched {
                     return Ok(Some(serialize_wire_json(&val, envelope_root, 1024)?));
                 }
                 let request: ReadRequest = serde::Deserialize::deserialize(&*arguments)?;
+                if request.outline {
+                    return Ok(Some(
+                        self.build_outline_read_json(&request, envelope_root)?,
+                    ));
+                }
                 if !compact {
-                    let snippets = self.read_verified_with_recovery(&request)?;
+                    let mut snippets = self.read_verified_with_recovery(&request)?;
+                    if request.compress {
+                        for s in &mut snippets {
+                            let joined = s.lines.join("\n");
+                            s.lines = crate::token_compressor::collapse_consecutive_duplicate_lines(&joined)
+                                .lines()
+                                .map(str::to_owned)
+                                .collect();
+                        }
+                    }
                     return Ok(Some(serialize_wire_json(
                         &snippets,
                         envelope_root,
@@ -2138,8 +2481,17 @@ impl Watched {
                 }
                 // Compact mode may attach EOF/OVERLAP/PARTIAL/SEQUENTIAL_SLICE notices or clamp OOB ranges.
                 match self.read_verified_with_recovery(&request) {
-                    Ok(snippets) => {
+                    Ok(mut snippets) => {
                         let notices = self.compute_read_snippet_notices(&snippets, None);
+                        if request.compress {
+                            for s in &mut snippets {
+                                let joined = s.lines.join("\n");
+                                s.lines = crate::token_compressor::collapse_consecutive_duplicate_lines(&joined)
+                                    .lines()
+                                    .map(str::to_owned)
+                                    .collect();
+                            }
+                        }
                         #[derive(serde::Serialize)]
                         struct AnnotatedSnippetRef<'a> {
                             path: &'a str,
@@ -2191,12 +2543,25 @@ impl Watched {
     ) -> Option<Result<Box<serde_json::value::RawValue>>> {
         let obj = arguments.as_object()?;
         for key in obj.keys() {
-            if !matches!(key.as_str(), "ranges" | "split_ranges" | "page") {
+            if !matches!(
+                key.as_str(),
+                "ranges" | "split_ranges" | "page" | "outline" | "compress"
+            ) {
                 return None;
             }
         }
         if let Some(page_val) = obj.get("page")
             && page_val.as_bool() != Some(false)
+        {
+            return None;
+        }
+        if let Some(outline_val) = obj.get("outline")
+            && outline_val.as_bool() != Some(false)
+        {
+            return None;
+        }
+        if let Some(compress_val) = obj.get("compress")
+            && compress_val.as_bool() != Some(false)
         {
             return None;
         }
@@ -2509,12 +2874,13 @@ impl Watched {
                         .matches
                         .iter()
                         .map(|hit| {
-                            let text = if hit.text.len() > 512 {
-                                let end = hit.text.floor_char_boundary(512);
-                                std::borrow::Cow::Owned(format!("{}...", &hit.text[..end]))
-                            } else {
-                                std::borrow::Cow::Borrowed(hit.text.as_str())
-                            };
+                            let text = truncate_grep_line_centered(
+                                hit.text.as_str(),
+                                &query.pattern,
+                                query.regex,
+                                query.ignore_case,
+                                240,
+                            );
                             CompactGrepHit {
                                 path: hit.path.as_str(),
                                 line: hit.line,
@@ -2553,6 +2919,11 @@ impl Watched {
             }
             "code_context" => {
                 let mut args = arguments;
+                let extra_patterns: Vec<String> = args
+                    .as_object_mut()
+                    .and_then(|o| o.remove("patterns"))
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+                    .unwrap_or_default();
                 let mut radius = args
                     .as_object_mut()
                     .ok_or_else(|| invalid("arguments must be an object"))?
@@ -2578,6 +2949,54 @@ impl Watched {
                 }
                 self.filter_multi_search_paths(&mut query.paths);
                 self.check_explicit_search_targets(&query.paths, query.glob.as_deref())?;
+                if !extra_patterns.is_empty() {
+                    let mut batch_patterns = vec![query.pattern.clone()];
+                    for p in extra_patterns {
+                        if !p.is_empty() && !batch_patterns.contains(&p) {
+                            batch_patterns.push(p);
+                        }
+                        if batch_patterns.len() >= 8 {
+                            break;
+                        }
+                    }
+                    let per_pat_limit = (query.limit / batch_patterns.len()).clamp(2, 16);
+                    let mut merged_matches = Vec::new();
+                    let mut seen_hits = BTreeSet::new();
+                    let mut total_matches = 0usize;
+                    let mut any_truncated = false;
+                    let mut consistency = String::new();
+                    for pat in &batch_patterns {
+                        let mut sub_q = query.clone();
+                        sub_q.pattern = pat.clone();
+                        sub_q.limit = per_pat_limit;
+                        let search_arc =
+                            search_fast_arc(&self.resident, &sub_q, &mut self.query_cache)?;
+                        if consistency.is_empty() {
+                            consistency = search_arc.consistency.clone();
+                        }
+                        total_matches = total_matches.saturating_add(search_arc.total_matches);
+                        any_truncated |= search_arc.truncated;
+                        for hit in &search_arc.matches {
+                            if seen_hits.insert((hit.path.clone(), hit.line))
+                                && merged_matches.len() < query.limit
+                            {
+                                merged_matches.push(hit.clone());
+                            }
+                        }
+                    }
+                    merged_matches
+                        .sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+                    let merged_search = crate::search::SearchResult {
+                        matches: merged_matches,
+                        total_matches,
+                        truncated: any_truncated,
+                        consistency,
+                    };
+                    let res = Arc::new(assemble_trusted(merged_search, radius, |ranges| {
+                        self.resident.read_many(ranges)
+                    })?);
+                    return self.verified_context(&res, compact);
+                }
                 let regex_hint_needed = !query.regex
                     && looks_like_unintended_literal_regex(&query.pattern, query.regex);
                 if let Some(result) =
@@ -2626,11 +3045,27 @@ impl Watched {
             }
             "code_read" => {
                 let request: ReadRequest = serde_json::from_value(arguments)?;
+                if request.outline {
+                    let raw = self.build_outline_read_json(&request, None)?;
+                    return Ok(serde_json::from_str(raw.get())?);
+                }
                 if request.page {
                     return self.read_page(&request, compact);
                 }
                 match self.read_verified_with_recovery(&request) {
-                    Ok(snippets) => {
+                    Ok(mut snippets) => {
+                        if request.compress {
+                            for s in &mut snippets {
+                                let joined = s.lines.join("\n");
+                                s.lines =
+                                    crate::token_compressor::collapse_consecutive_duplicate_lines(
+                                        &joined,
+                                    )
+                                    .lines()
+                                    .map(str::to_owned)
+                                    .collect();
+                            }
+                        }
                         let mut val = serde_json::to_value(snippets)?;
                         if compact {
                             self.annotate_read_snippets_value(&mut val, None);
@@ -2676,6 +3111,8 @@ impl Watched {
                                 }],
                                 split_ranges: false,
                                 page: false,
+                                outline: false,
+                                compress: false,
                             };
                             if let Ok(snippets) = self.read_verified_with_recovery(&clamped) {
                                 let mut val = serde_json::to_value(snippets)?;
@@ -2700,6 +3137,8 @@ impl Watched {
                                 ranges: vec![range.clone()],
                                 split_ranges: request.split_ranges,
                                 page: false,
+                                outline: false,
+                                compress: false,
                             };
                             match self.read_verified_with_recovery(&single) {
                                 Ok(mut snippets) => {
@@ -3899,6 +4338,8 @@ impl Watched {
                 }],
                 split_ranges: false,
                 page: false,
+                outline: false,
+                compress: false,
             }) {
                 Ok(_) => valid_ranges.push(range.clone()),
                 Err(err) if compact => {
@@ -3955,6 +4396,8 @@ impl Watched {
             ranges: valid_ranges,
             split_ranges: request.split_ranges,
             page: request.page,
+            outline: false,
+            compress: false,
         };
         let mut pending: std::collections::VecDeque<_> =
             self.plan_read_ranges(&filtered_request)?.into();
@@ -3965,6 +4408,8 @@ impl Watched {
                 ranges: vec![range.clone()],
                 split_ranges: false,
                 page: false,
+                outline: false,
+                compress: false,
             };
             let mut read = match self.read_verified_with_recovery(&single) {
                 Ok(read) => read,
@@ -4099,11 +4544,119 @@ impl Watched {
         }) {
             return;
         }
-        if self.recent_read_history.len() >= 128 {
+        if self.recent_read_history.len() >= 256 {
             self.recent_read_history.pop_front();
         }
         self.recent_read_history
             .push_back((caller, path.to_owned(), short_sha.to_owned(), start, end));
+    }
+
+    fn find_overlap_notice(
+        &self,
+        path: &str,
+        sha256: &str,
+        start: usize,
+        end: usize,
+    ) -> Option<String> {
+        if sha256 == "READ_UNAVAILABLE" {
+            return None;
+        }
+        let caller = self.active_caller_id;
+        let req_sha = compact_sha(sha256);
+        let req_len = end.saturating_sub(start).saturating_add(1);
+        let mut overlap_found: Option<(usize, usize, usize, usize, usize)> = None;
+        for (cid, p, h, pst, pen) in &self.recent_read_history {
+            if *cid == caller && p == path && compact_sha(h) == req_sha {
+                let ov_s = start.max(*pst);
+                let ov_e = end.min(*pen);
+                if ov_e >= ov_s {
+                    let ov_len = ov_e - ov_s + 1;
+                    let full_subset = ov_s == start && ov_e == end;
+                    let heavy_partial =
+                        ov_len >= 10 || (ov_len >= 8 && ov_len * 3 >= req_len * 2);
+                    if (full_subset && ov_len >= 8) || heavy_partial {
+                        let is_better = overlap_found
+                            .is_none_or(|(_, _, _, _, best_len)| ov_len > best_len);
+                        if is_better {
+                            overlap_found = Some((ov_s, ov_e, *pst, *pen, ov_len));
+                        }
+                    }
+                }
+            }
+        }
+        overlap_found.map(|(ov_s, ov_e, pst, pen, _)| {
+            format!(
+                "OVERLAP_READ: lines {ov_s}..{ov_e} already read in {pst}..{pen} (sha256 unchanged); reuse context"
+            )
+        })
+    }
+
+    fn build_outline_read_json(
+        &mut self,
+        request: &ReadRequest,
+        envelope_root: Option<&Path>,
+    ) -> Result<Box<serde_json::value::RawValue>> {
+        crate::context::validate_ranges(&request.ranges)?;
+        let ws = self.workspace()?.into_owned();
+        #[derive(serde::Serialize)]
+        struct OutlineSnippet {
+            path: String,
+            start: usize,
+            end: usize,
+            sha256: String,
+            lines: Vec<String>,
+            notice: String,
+        }
+        let mut seen_paths = BTreeSet::new();
+        let mut out = Vec::new();
+        for range in &request.ranges {
+            let norm = crate::workspace::normalize(Path::new(&range.path));
+            crate::workspace::safe_relative(&norm)?;
+            let key = norm.to_string_lossy().into_owned();
+            if !seen_paths.insert(key.clone()) {
+                continue;
+            }
+            let (content, sha256, total_lines) =
+                if let Some(&doc_id) = self.resident.paths.get(key.as_str()) {
+                    let doc = &self.resident.documents[doc_id];
+                    (doc.text.to_string(), doc.sha256_hex.to_string(), doc.starts.len())
+                } else {
+                    let snippets = crate::context::read_many(&ws, std::slice::from_ref(range))?;
+                    let s = snippets
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| invalid(format!("missing file: {key}")))?;
+                    let n = s.lines.len();
+                    (s.lines.join("\n"), s.sha256, n)
+                };
+            let is_md = key.ends_with(".md")
+                || key.ends_with(".markdown")
+                || key.ends_with(".mdx")
+                || key.ends_with(".adoc");
+            let entries = crate::doc_outline::extract_compact_outline(&content, is_md, 128);
+            let lines: Vec<String> = entries
+                .iter()
+                .map(|e| format!("L{}:{}", e.line, e.label))
+                .collect();
+            let raw_bytes = content.len().max(1);
+            let out_bytes: usize = lines.iter().map(|l| l.len() + 4).sum();
+            let saved_pct = (100.0 * (1.0 - (out_bytes as f64 / raw_bytes as f64))).clamp(0.0, 99.9);
+            let notice = format!(
+                "OUTLINE_MODE: {} symbols/headings extracted from {} lines (~{:.1}% bytes saved); read specific spans via ranges or code_context.",
+                entries.len(),
+                total_lines,
+                saved_pct
+            );
+            out.push(OutlineSnippet {
+                path: key,
+                start: 1,
+                end: total_lines.max(1),
+                sha256: compact_sha(&sha256).to_owned(),
+                lines,
+                notice,
+            });
+        }
+        serialize_wire_json(&out, envelope_root, 256 + out.len() * 256)
     }
 
     fn compute_single_snippet_notice(
@@ -4132,31 +4685,8 @@ impl Watched {
             ));
         }
         let caller = self.active_caller_id;
-        let req_sha = compact_sha(sha256);
-        let req_len = end.saturating_sub(start).saturating_add(1);
-        let mut overlap_found: Option<(usize, usize, usize, usize, usize)> = None;
-        for (cid, p, h, pst, pen) in &self.recent_read_history {
-            if *cid == caller && p == path && compact_sha(h) == req_sha {
-                let ov_s = start.max(*pst);
-                let ov_e = end.min(*pen);
-                if ov_e >= ov_s {
-                    let ov_len = ov_e - ov_s + 1;
-                    let full_subset = ov_s == start && ov_e == end;
-                    let heavy_partial = ov_len >= 20 || (ov_len >= 16 && ov_len * 3 >= req_len * 2);
-                    if (full_subset && ov_len >= 12) || heavy_partial {
-                        let is_better = overlap_found
-                            .is_none_or(|(_, _, _, _, best_len)| ov_len > best_len);
-                        if is_better {
-                            overlap_found = Some((ov_s, ov_e, *pst, *pen, ov_len));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some((ov_s, ov_e, pst, pen, _)) = overlap_found {
-            notes.push(format!(
-                "OVERLAP_READ: lines {ov_s}..{ov_e} already read in {pst}..{pen} (sha256 unchanged); reuse context"
-            ));
+        if let Some(ov_notice) = self.find_overlap_notice(path, sha256, start, end) {
+            notes.push(ov_notice);
         }
         if record_history {
             // Only record up to the lines likely delivered within the inline budget (<8KiB),
@@ -4231,7 +4761,7 @@ impl Watched {
             let outline = extract_unread_outline(doc, end, 10);
             if !outline.is_empty() {
                 notes.push(format!(
-                    "SEQUENTIAL_SLICE #{streak} ({start}..{end} of {total_lines}): unread_outline=[{}] — use code_context(paths=[\"{path}\"], pattern=\"...\") or jump to line",
+                    "SEQUENTIAL_SLICE #{streak} ({start}..{end} of {total_lines}): unread_outline=[{}] — use code_read(outline=true) (~98% tok save) or code_context(paths=[\"{path}\"], pattern=\"...\")",
                     outline.join(", ")
                 ));
             }
@@ -4345,6 +4875,50 @@ impl Watched {
 #[inline]
 fn compact_sha(sha: &str) -> &str {
     if sha.len() == 64 { &sha[..12] } else { sha }
+}
+
+/// Truncates oversized compact `code_grep` lines to `max_bytes` centered around the matched
+/// literal when located beyond the leading window, preserving match visibility while slashing
+/// long/minified-line token bloat by >50%.
+fn truncate_grep_line_centered<'a>(
+    line: &'a str,
+    pattern: &str,
+    regex: bool,
+    ignore_case: bool,
+    max_bytes: usize,
+) -> std::borrow::Cow<'a, str> {
+    let trimmed = line.trim();
+    if trimmed.len() <= max_bytes {
+        return std::borrow::Cow::Borrowed(trimmed);
+    }
+    let hit_pos = if !regex && !pattern.is_empty() {
+        if ignore_case {
+            trimmed
+                .to_ascii_lowercase()
+                .find(&pattern.to_ascii_lowercase())
+        } else {
+            trimmed.find(pattern)
+        }
+    } else {
+        None
+    };
+    if let Some(pos) = hit_pos
+        && pos > max_bytes / 2
+    {
+        let half = max_bytes / 2;
+        let raw_start = pos.saturating_sub(half);
+        let mut start = trimmed.floor_char_boundary(raw_start);
+        while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+            start += 1;
+        }
+        let raw_end = (start + max_bytes).min(trimmed.len());
+        let end = trimmed.floor_char_boundary(raw_end);
+        let prefix = if start > 0 { "..." } else { "" };
+        let suffix = if end < trimmed.len() { "..." } else { "" };
+        return std::borrow::Cow::Owned(format!("{prefix}{}{suffix}", &trimmed[start..end]));
+    }
+    let end = trimmed.floor_char_boundary(max_bytes);
+    std::borrow::Cow::Owned(format!("{}...", &trimmed[..end]))
 }
 
 fn is_zero_capped(value: &usize) -> bool {
@@ -4769,6 +5343,8 @@ impl<'a> ColdReadLoader<'a> {
                 ranges: ranges.to_vec(),
                 split_ranges,
                 page: false,
+                outline: false,
+                compress: false,
             },
         )?;
         temp_resident.read_many(&planned)
@@ -5092,6 +5668,8 @@ pub(crate) fn call_cold_direct_read(
                 ranges: valid_ranges,
                 split_ranges: request.split_ranges,
                 page: request.page,
+                outline: false,
+                compress: false,
             },
         )?
         .into();

@@ -926,6 +926,7 @@ export interface CopilotSearchInput extends CopilotRootInput {
 }
 
 export interface CopilotContextInput extends CopilotSearchInput {
+  patterns?: string[] | null;
   radius?: number | null;
   contextLines?: number | null;
   context_lines?: number | null;
@@ -980,6 +981,8 @@ export interface CopilotReadInput extends CopilotRootInput, CopilotReadRangeInpu
   split_ranges?: boolean | null;
   splitRanges?: boolean | null;
   page?: boolean | null;
+  outline?: boolean | null;
+  compress?: boolean | null;
   ranges?: CopilotReadRangeInput[] | null;
   paths?: string[] | string | null;
 }
@@ -1201,6 +1204,14 @@ export function buildContextArguments(
   root?: string | null,
 ): Record<string, string | number | boolean | string[]> {
   const args = buildSearchArguments(input, root, 64);
+  if (Array.isArray(input.patterns)) {
+    const cleaned = input.patterns
+      .filter((p): p is string => typeof p === 'string' && p.length > 0)
+      .slice(0, 8);
+    if (cleaned.length > 0) {
+      args.patterns = cleaned;
+    }
+  }
   const rawRadius = nonNegativeNumber(input.radius ?? input.contextLines ?? input.context_lines ?? input.context);
   if (rawRadius !== undefined) {
     args.radius = Math.min(100, Math.max(0, Math.trunc(rawRadius)));
@@ -1214,6 +1225,8 @@ export function buildReadArguments(
 ): {
   split_ranges: boolean;
   page: boolean;
+  outline?: boolean;
+  compress?: boolean;
   ranges: Array<{ path: string; start: number; end: number }>;
 } {
   let rawRanges: CopilotReadRangeInput[];
@@ -1351,9 +1364,13 @@ export function buildReadArguments(
       end: Math.max(clampedStart, clampedEnd),
     };
   });
+  const outline = coerceBoolean(input.outline);
+  const compress = coerceBoolean(input.compress);
   return {
     split_ranges: coerceBoolean(splitRanges) ?? true,
     page: coerceBoolean(input.page) ?? false,
+    ...(outline ? { outline: true } : {}),
+    ...(compress ? { compress: true } : {}),
     ranges: deduplicateAndMergeRanges(normalized, coerceBoolean(splitRanges) ?? true),
   };
 }

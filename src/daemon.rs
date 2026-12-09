@@ -2916,6 +2916,9 @@ impl Server {
 
     fn evict_idle_roots(&mut self) -> bool {
         let roots_before = self.roots.len();
+        let used_bytes: usize = self.roots.values().map(|e| e.estimated_bytes()).sum();
+        let abundant_headroom = used_bytes < self.memory.limits.target / 2
+            && self.roots.len() < self.memory.limits.root_limit();
         let expired: Vec<_> = self
             .roots
             .iter()
@@ -2928,7 +2931,7 @@ impl Server {
                     Some((root.clone(), "registration_changed"))
                 } else if !root.is_dir() {
                     Some((root.clone(), "root_missing"))
-                } else if entry.idle_for(self.idle_timeout) {
+                } else if entry.idle_for_with_headroom(self.idle_timeout, abundant_headroom) {
                     Some((root.clone(), "idle_lease_expired"))
                 } else {
                     None

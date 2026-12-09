@@ -2,7 +2,7 @@
   <img src="resources/banner.png" alt="Code Context — local context, less friction" width="100%">
 </p>
 
-# Code Context by dotnetpower (`v0.27.2`)
+# Code Context by dotnetpower (`v0.28.0`)
 
 **Native VS Code source context, zero-schema data/log probes (`pctx`), compaction continuity (`cctx journal`), session-adaptive BPE prompts (`cctx prompt`), and a built-in 189-rule security self-audit (`cctx audit`) on Linux, native Windows (`cctx.exe`), WSL, and SSH.**
 Find files, search source, and read block-clamped nearby code with seven native VS Code Language Model Tools (`#cctxNativeContext`, `#cctxNativeGrep`, `#cctxNativeRead`, `#cctxNativeFiles`) backed by one shared Rust daemon, **18 live-wired Pure-Rust runtime kernels**, `<8 KiB` inline guards, rich document anchors (`#toc`, `#slide-N-M`), and live LLM cost telemetry (including Cache TTL & long-session hygiene). Publisher: **dotnetpower** ([migration steps](docs/SETUP.md#extension-details-resources-and-vsix-updates)).

@@ -129,6 +129,10 @@ export interface BackendUsageSnapshot {
   daemonEstimatedBytes: number | undefined;
   daemonCacheHits: number | undefined;
   daemonCacheMisses: number | undefined;
+  daemonQueryCacheHitPercent: number | undefined;
+  daemonQueryCacheHits: number | undefined;
+  daemonQueryCacheMisses: number | undefined;
+  daemonQueryCachePartialRetains: number | undefined;
   daemonRecentSourceAvgMs: number | undefined;
   rawDaemon: Record<string, unknown> | undefined;
   models: BackendModelUsageEntry[];
@@ -452,6 +456,10 @@ export function parseBackendUsagePayload(raw: unknown, updatedAt = Date.now()): 
     daemonEstimatedBytes: asOptionalFiniteNumber(daemonAdm?.estimated_bytes),
     daemonCacheHits: asOptionalFiniteNumber(daemonCache?.hits),
     daemonCacheMisses: asOptionalFiniteNumber(daemonCache?.misses),
+    daemonQueryCacheHitPercent: asOptionalFiniteNumber((daemon?.query_cache as Record<string, unknown> | undefined)?.hit_rate_percent),
+    daemonQueryCacheHits: asOptionalFiniteNumber((daemon?.query_cache as Record<string, unknown> | undefined)?.hits),
+    daemonQueryCacheMisses: asOptionalFiniteNumber((daemon?.query_cache as Record<string, unknown> | undefined)?.misses),
+    daemonQueryCachePartialRetains: asOptionalFiniteNumber((daemon?.query_cache as Record<string, unknown> | undefined)?.partial_retains),
     daemonRecentSourceAvgMs: asOptionalFiniteNumber(daemon?.recent_source_avg_ms),
     rawDaemon: daemon,
     models,
@@ -1636,8 +1644,11 @@ export class UsageSummary {
         }
       }
 
+      const qcTag = bu.daemonQueryCacheHitPercent !== undefined
+        ? ` · QC \`${bu.daemonQueryCacheHitPercent.toFixed(1)}%\``
+        : '';
       const daemonMeta = bu.daemonLoadedRoots !== undefined && bu.daemonRegisteredRoots !== undefined
-        ? `🟢 Daemon \`${bu.daemonState ?? 'ready'}\` · \`${bu.daemonLoadedRoots}/${bu.daemonRegisteredRoots}\` roots (\`${Math.round((bu.daemonEstimatedBytes ?? 0) / (1024 * 1024))} MiB\`) · `
+        ? `🟢 Daemon \`${bu.daemonState ?? 'ready'}\` · \`${bu.daemonLoadedRoots}/${bu.daemonRegisteredRoots}\` roots (\`${Math.round((bu.daemonEstimatedBytes ?? 0) / (1024 * 1024))} MiB\`)${qcTag} · `
         : '🟢 ';
       const bridgeErrs = c.invalid_request + c.system_error;
       const bridgeNote = bridgeErrs > 0 ? ` · $(warning) Bridge err \`${bridgeErrs}\`` : '';

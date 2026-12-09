@@ -2,7 +2,7 @@
   "name": "code-context-native",
   "displayName": "Code Context by dotnetpower",
   "description": "Fast local code search, source reads, and context for AI agents. Native VS Code tools backed by one shared, adaptive cache.",
-  "version": "0.27.2",
+  "version": "0.28.0",
   "publisher": "dotnetpower",
   "license": "MIT",
   "icon": "resources/icon.png",
@@ -328,6 +328,14 @@
               "minLength": 1,
               "description": "Literal default, not semantic or keyword search. Set regex=true for a|b."
             },
+            "patterns": {
+              "type": "array",
+              "maxItems": 8,
+              "items": {
+                "type": "string"
+              },
+              "description": "Up to 8 extra patterns merged in 1 call."
+            },
             "regex": {
               "type": "boolean",
               "default": false
@@ -405,6 +413,16 @@
               "type": "boolean",
               "default": false,
               "description": "Paginate >150L via next_ranges."
+            },
+            "outline": {
+              "type": "boolean",
+              "default": false,
+              "description": "Symbol/heading outline + lines (~98% tok save)."
+            },
+            "compress": {
+              "type": "boolean",
+              "default": false,
+              "description": "Collapse duplicate/blank lines."
             },
             "split_ranges": {
               "type": "boolean",

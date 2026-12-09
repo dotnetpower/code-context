@@ -603,7 +603,11 @@ impl Resident {
                 }
             }
             let max_file_bytes = policy.max_file_bytes;
-            let workers = verified_paths.len().clamp(1, 4);
+            let hw_threads = std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(4)
+                .clamp(1, 8);
+            let workers = (verified_paths.len() / 8).clamp(1, hw_threads);
             let chunk_size = verified_paths.len().div_ceil(workers).max(1);
             let loaded_chunks = std::thread::scope(|scope| {
                 let handles: Vec<_> = verified_paths

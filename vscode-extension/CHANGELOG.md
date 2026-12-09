@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.28.0
+
+- **Zero-Opt-In Token Compression, Outline Mode & Multi-Pattern Context (`watched.rs`, `shared_mcp.rs`, `context.rs`):**
+  - Wire `doc_outline` into `code_read(outline: true)` (and `#cctxNativeRead`) to extract compact symbol/heading outlines with 1-based line numbers (~98.5% token savings on large files) plus optional `compress: true` consecutive duplicate-line collapse.
+  - Add multi-pattern 1-turn batching `code_context(patterns: [...])` (up to 8 patterns merged & deduplicated in one call, with MCP + Native tool parity).
+  - Rank `compact` `code_context` snippets with `ranking_kernels::score_definition_line * path_relevance_weight` so production `src/` definitions stay at the front of the `<8 KiB` inline budget ahead of `docs/` and `tests/`.
+  - Strip leading/trailing indentation and apply match-centered 240-byte truncation on compact `code_grep` matches (~20–53% automatic savings with zero opt-in).
+  - Extend `OVERLAP_READ` cross-call elision bidirectionally to `code_context` (256-entry history ring, 8-line subset & 10-line partial overlap thresholds), elide duplicate snippet bodies within a single response, shorten repeat per-session `freshness.notice` strings (`112 B → 2 B`), and trim MCP `tools/list` schema overhead (`5,003 B`).
+- **Daemon Residency, `QueryCache` Partial Invalidation & 8-Core Cold Loads (`daemon.rs`, `query.rs`, `resident.rs`):**
+  - Wire `cache_governance::scaled_idle_lease_secs` under abundant RAM headroom (`<50%` target) for 4h–8h residency, eliminating premature 15-minute idle evictions while preserving LRU pressure relief.
+  - Wire `watcher_coalesce::coalesce_path_events` into live event draining and upgrade `QueryCache` with `retain_generation_for_dirty_paths`, expanded context/eligible caches (`64`/`32`), and live hit/miss/partial-retain telemetry surfaced in `code_status`, `cctx usage`, and the VS Code extension hover tooltip.
+  - Scale parallel cold-load workers in `Resident::load` up to 8 cores (`available_parallelism`), accelerating cold loads by >5x.
+- **Formula Prompts, Subagents & Bilingual BPE Compression (`prompt_formula.rs`, `bpe_builder.rs`, `configure_subagents.py`):**
+  - Propagate `outline=true` and `patterns:[..]` across MCP instructions, VS Code extension instructions, and formula subagent definitions, and expand safe bilingual hedging/politeness filler mining in `bpe_builder.rs`.
+
 ## 0.27.2
 
 - **Critical Galloping Posting Intersection Fix (`resident.rs` & `planner.rs`):**

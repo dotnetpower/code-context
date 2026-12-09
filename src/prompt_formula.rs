@@ -329,9 +329,9 @@ pub fn render(style: PromptStyle, target: PromptTarget, root: Option<&Path>) -> 
         (PromptTarget::Instructions, PromptStyle::Formula) => format!(
             "# CCTX Formula Spec\n\
 AgentHost/CopilotSDK/bg/subagent/CLI (MCP callable) => MCP(code-context-code_* / code_*) FIRST (immune to Reload Window 'Running on another client... Skip?') > #cctxNative*{{Context,Read,Grep,Files}} > cctx --backend shared --root {root_binding} > Host(rg,view,glob); Editor Chat (!MCP) => #cctxNative* FIRST; pctx {{http|json|table|image|log|batch|journal}} > python3 -c/curl/jq\n\
-- symbol+context => code_context / #cctxNativeContext (root={root_binding}, radius:0..100, limit:1..64; !1..150 slicing)\n\
+- symbol+context => code_context / #cctxNativeContext (root={root_binding}, radius:0..100, limit:1..64, patterns:[..]<=8 in 1 call; !1..150 slicing)\n\
 - glob(!content) => code_files / #cctxNativeFiles ; a|b(regex=true) => code_grep / #cctxNativeGrep (max_matches_per_file:1..64)\n\
-- ranges(:line,#Lstart-Lend,.md#slug,@/) => 1 code_read / #cctxNativeRead (<=150L,<8KiB; >150=>page=true->next_ranges)\n\
+- ranges(:line,#Lstart-Lend,.md#slug,@/) => 1 code_read / #cctxNativeRead (<=150L,<8KiB; large file map => outline=true (~98% tok save); >150=>page=true->next_ranges)\n\
 - pre-edit => Context(radius>=8)|Read(around_line) ; hidden => tool_search_tool <=2 names/call, 2 parallel calls (\"code-context-code_context code-context-code_grep\" + \"code-context-code_read code-context-code_files\" | Editor \"cctxNativeContext cctxNativeGrep\" + \"cctxNativeRead cctxNativeFiles\") FIRST, all 4 loaded before lookup ; bash grep|rg|sed -n|cat|head|find on source => same swap ; subagents => pass root={root_binding} & require CCTX\n\
 - CACHE_MISS != (0|missing) -> 1 Host read -> resume CCTX & !(poll|repeat|code_sync) ; CACHE_LOAD_FAILED => Host ; STALE_INDEX => Read/Host ; OUT_OF_BOUNDS(N) => clamp(1..N) ; code_sync <=> absence claims\n\
 - .github,.vscode,ignored,secrets,/tmp => Host only. Never use another transport to bypass exclusions/trust/denials.\n\
@@ -346,9 +346,9 @@ applyTo: \"**\"\n\
 CCTX is an optional accelerator (nonblocking root cache), not a prerequisite.\n\
 Priority: AgentHost / Copilot SDK (`Copilot SDK in VS Code`, `ahp-session`, `get_current_session`/`list_sessions`, autopilot/bg, subagents, CLI) with MCP callable => prefer backend MCP (`code-context-code_*` | `code_*`) FIRST (avoids Reload Window `'Running on another client... Skip?'` stalls & client-disconnect failures) > `#cctxNative*` > CLI(`cctx --backend shared --root {root_binding}`) > Host(rg,view,read_file,glob). Foreground Editor Chat without backend MCP => `#cctxNativeContext` / `#cctxNative*{{Read,Grep,Files}}` (`code-context-native_*`) FIRST; never start with Host search/read for saved source.\n\
 Dispatch:\n\
-- symbol|literal+context => code_context / #cctxNativeContext (root={root_binding}, radius:0..100, limit:1..64; 1 call > grep+read & !(1..150->151..300 slicing))\n\
+- symbol|literal+context => code_context / #cctxNativeContext (root={root_binding}, radius:0..100, limit:1..64, patterns:[..]<=8 in 1 call; 1 call > grep+read & !(1..150->151..300 slicing))\n\
 - filename|glob(!content) => code_files / #cctxNativeFiles (glob=G) ; content(a|b=>regex=true) => code_grep / #cctxNativeGrep (max_matches_per_file:1..64)\n\
-- range|anchor(path:line,path#Lstart-Lend,doc.md#slug,@/) => code_read / #cctxNativeRead (<=150L,<8KiB; >150=>page=true->next_ranges->complete=true)\n\
+- range|anchor(path:line,path#Lstart-Lend,doc.md#slug,@/) => code_read / #cctxNativeRead (<=150L,<8KiB; large file structure => outline=true (~98% tok save); >150=>page=true->next_ranges->complete=true)\n\
 - Swap: view|read_file=>code_read/#cctxNativeRead ; rg|grep=>code_grep/#cctxNativeGrep ; glob|find=>code_files/#cctxNativeFiles ; 한글 요청 => 동일 디스패치 & 한글 답변\n\
 - Shell: bash|run_in_terminal `cd ... && sed -n|grep|rg|cat|head|tail|find|ls` on saved source => same Swap (bash is NOT exempt; 1 code_context > grep+sed -n chain) ; bash only for build|test|git|non-source\n\
 - Probe & Continuity: API/STAC/tiles | JSON/JSONL/GeoJSON//tmp offload | SQLite/Parquet/CSV | PNG/WebP/SVG | large logs/CLI batch | compaction journal => pctx {{http|json|table|image|log|batch|journal}} (cctx probe / cctx journal) & !(python3 -c | raw curl/jq)\n\
@@ -402,7 +402,7 @@ At a safe boundary run `cctx --root /project doctor` to detect stale MCP process
         ),
         (PromptTarget::Mcp, PromptStyle::Formula | PromptStyle::Hybrid) => format!(
             "CCTX Formula (root={root_binding}): AgentHost/CopilotSDK/CLI/subagent/bg => prefer these backend MCP tools (code_context/code_read/code_grep/code_files) FIRST (immune to Reload Window 'Running on another client... Skip?') > #cctxNative* > cctx --backend shared --root {root_binding} > Host(rg,view); Editor Chat (!MCP) => #cctxNative*{{Context,Read,Grep,Files}} FIRST; pctx {{http|json|table|image|log|batch|journal}} > python3 -c/curl/jq. \
-Dispatch: symbol+context=>code_context(radius:0..100,limit:1..64); glob(!content)=>code_files; regex(a|b=>regex:true)=>code_grep(max_matches_per_file:1..64); range=>code_read(<=150L,<8KiB; >150=>page=true->next_ranges). \
+Dispatch: symbol+context=>code_context(radius:0..100,limit:1..64,patterns:[..]<=8); glob(!content)=>code_files; regex(a|b=>regex:true)=>code_grep(max_matches_per_file:1..64); range=>code_read(<=150L,<8KiB; large file map=>outline=true; >150=>page=true->next_ranges). \
 CACHE_MISS != (0 matches|missing) -> 1 host read -> resume CCTX & !(poll|repeat|code_sync); CACHE_LOAD_FAILED=error; TTL>=15m|LRU; !speculative worktrees; code_sync <=> absence claims. \
 Do not duplicate pending lookups. Never switch transport to bypass exclusions/trust/denials; out-of-scope/hidden/ignored => policy-aware host tools."
         ),

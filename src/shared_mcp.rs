@@ -29,21 +29,23 @@ fn build_tools() -> Value {
                 "description":"Paginate >150L via next_ranges."});
             tool["inputSchema"]["properties"]["split_ranges"] =
                 json!({"type":"boolean","default":true});
+            tool["inputSchema"]["properties"]["outline"] = json!({"type":"boolean","default":false,
+                "description":"Symbol/heading outline + lines (~98% tok save)."});
+            tool["inputSchema"]["properties"]["compress"] = json!({"type":"boolean","default":false,
+                "description":"Collapse duplicate/blank lines."});
+        }
+        if tool["name"] == "code_context" {
+            tool["inputSchema"]["properties"]["patterns"] = json!({"type":"array","maxItems":8,"items":{"type":"string"},
+                "description":"Up to 8 extra patterns merged in 1 call."});
         }
         let prefix = match tool["name"].as_str() {
-            Some("code_files") => {
-                "Find workspace files by filename, path, or glob (!content)."
-            }
-            Some("code_grep") => {
-                "Search workspace source lines (literal default; Set regex=true for a|b)."
-            }
-            Some("code_context") => {
-                "Find symbol definition, callers & surrounding code in 1 call (!1..150 slicing; Set regex=true for a|b)."
-            }
-            _ => "Read file lines, batched 1-based ranges, or markdown headings (<=150L, <8KiB).",
+            Some("code_files") => "Find files by name/glob (!content).",
+            Some("code_grep") => "Search lines (literal; Set regex=true for a|b).",
+            Some("code_context") => "Symbol defs/callers/context in 1 call (patterns:[..]<=8; Set regex=true for a|b).",
+            _ => "Read ranges, md headings, or outline=true (~98% tok save; <=150L,<8KiB).",
         };
         tool["description"] = json!(format!(
-            "{prefix} Primary in AgentHost/Copilot SDK/bg/subagent/CLI (backend MCP tools avoid native extension-host dispatch & Reload Window stalls); Editor Chat (!MCP) => cctxNative*. CACHE_MISS -> 1 host read. Do not duplicate a pending native call."
+            "{prefix} MCP first (backend MCP tools avoid native extension-host dispatch); Editor Chat (!MCP)=>cctxNative*; CACHE_MISS=>1 host read. Do not duplicate a pending native call."
         ));
     }
     for (name, description) in [
@@ -129,22 +131,40 @@ fn compact_snippets_value(parsed: &mut Value) -> bool {
             let Some(obj) = item.as_object_mut() else {
                 continue;
             };
-            if let Some(lines) = obj.get("lines").and_then(Value::as_array)
-                && lines.len() >= 6
+            if let Some((fp, line_count)) = obj
+                .get("lines")
+                .and_then(Value::as_array)
+                .filter(|lines| lines.len() >= 6)
+                .map(|lines| {
+                    let joined: String = lines
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    (crate::snippet_dedup::snippet_exact_hash64(&joined), lines.len())
+                })
+                && !seen_hashes.insert(fp)
+                && !obj.contains_key("notice")
             {
-                let joined: String = lines
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let fp = crate::snippet_dedup::snippet_exact_hash64(&joined);
-                if !seen_hashes.insert(fp) && !obj.contains_key("notice") {
-                    obj.insert(
-                        "notice".into(),
-                        json!("DUPLICATE_SNIPPET: identical content already included in this response"),
-                    );
-                    modified = true;
+                obj.insert(
+                    "notice".into(),
+                    json!("DUPLICATE_SNIPPET: identical content already included in this response"),
+                );
+                if line_count >= 8
+                    && let Some(mlines) = obj.get_mut("lines").and_then(Value::as_array_mut)
+                {
+                    let keep = 2usize;
+                    let omitted = mlines.len().saturating_sub(keep * 2);
+                    if omitted > 0 {
+                        let tail: Vec<Value> = mlines.split_off(mlines.len() - keep);
+                        mlines.truncate(keep);
+                        mlines.push(json!(format!(
+                            "... [{omitted} identical lines omitted — duplicate snippet in this response] ..."
+                        )));
+                        mlines.extend(tail);
+                    }
                 }
+                modified = true;
             }
             let full_sha = obj
                 .get("sha256")
@@ -171,8 +191,14 @@ fn compact_snippets_value(parsed: &mut Value) -> bool {
                 {
                     let ov_len = ov_e.saturating_sub(ov_s).saturating_add(1) as usize;
                     let expected_span = end.saturating_sub(start).saturating_add(1) as usize;
-                    if ov_s == start && ov_e == end && lines.len() >= 12 {
-                        let keep = if lines.len() >= 30 { 4 } else { 3 };
+                    if ov_s == start && ov_e == end && lines.len() >= 8 {
+                        let keep = if lines.len() >= 30 {
+                            4
+                        } else if lines.len() >= 12 {
+                            3
+                        } else {
+                            2
+                        };
                         if lines.len() > keep * 2
                             && let (Some(om_s), Some(om_e)) = (
                                 start.checked_add(keep as u64),
@@ -188,7 +214,7 @@ fn compact_snippets_value(parsed: &mut Value) -> bool {
                             lines.extend(tail);
                             modified = true;
                         }
-                    } else if (ov_len >= 20 || (ov_len >= 16 && ov_len * 3 >= lines.len() * 2))
+                    } else if (ov_len >= 10 || (ov_len >= 8 && ov_len * 3 >= lines.len() * 2))
                         && ov_s >= start
                         && ov_e <= end
                         && lines.len() == expected_span
@@ -199,7 +225,7 @@ fn compact_snippets_value(parsed: &mut Value) -> bool {
                         let cut_end = rel_end.saturating_sub(2);
                         if cut_end < lines.len()
                             && cut_end >= cut_start
-                            && (cut_end - cut_start + 1) >= 12
+                            && (cut_end - cut_start + 1) >= 6
                         {
                             let omitted = cut_end - cut_start + 1;
                             let marker = json!(format!(
@@ -1154,8 +1180,23 @@ pub(crate) fn normalize_mcp_argument_aliases<'a>(
             let max_lim = if effective_name == "code_context" { 64 } else { 1000 };
             arguments.insert("limit".into(), json!(lim.clamp(1, max_lim)));
         }
-        let glob_alias = take_first_alias(
-            arguments,
+        let glob_alias_keys: &[&str] = if effective_name == "code_context" {
+            &[
+                "includePattern",
+                "include_pattern",
+                "filePattern",
+                "file_pattern",
+                "glob_pattern",
+                "globPattern",
+                "file_glob",
+                "fileGlob",
+                "include_glob",
+                "includeGlob",
+                "include",
+                "filter",
+                "globs",
+            ]
+        } else {
             &[
                 "includePattern",
                 "include_pattern",
@@ -1171,8 +1212,9 @@ pub(crate) fn normalize_mcp_argument_aliases<'a>(
                 "filter",
                 "globs",
                 "patterns",
-            ],
-        );
+            ]
+        };
+        let glob_alias = take_first_alias(arguments, glob_alias_keys);
         if !arguments.contains_key("glob")
             && let Some(val) = glob_alias
             && (val.as_str().is_some_and(|s| !s.trim().is_empty()) || val.is_array())
