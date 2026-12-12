@@ -121,7 +121,12 @@ fn looks_like_token_prefix(tok: &str) -> bool {
             || trimmed.starts_with("pypi-")
             || trimmed.starts_with("SG.")
             || trimmed.starts_with("AIza")
-            || trimmed.starts_with("eyJ"))
+            || trimmed.starts_with("eyJ")
+            || trimmed.starts_with("glpat-")
+            || trimmed.starts_with("dop_v1_")
+            || trimmed.starts_with("sbp_")
+            || trimmed.starts_with("gsk_")
+            || trimmed.starts_with("xai-"))
     {
         return true;
     }
@@ -166,6 +171,11 @@ fn line_may_contain_secret(line: &str) -> bool {
         || line.contains("npm_")
         || line.contains("pypi-")
         || line.contains("SG.")
+        || line.contains("glpat-")
+        || line.contains("dop_v1_")
+        || line.contains("sbp_")
+        || line.contains("gsk_")
+        || line.contains("xai-")
 }
 
 fn redact_token_preserving_punct(tok: &str) -> String {

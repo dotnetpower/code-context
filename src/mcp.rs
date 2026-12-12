@@ -114,6 +114,11 @@ pub fn handle(workspace: &Workspace, request: Value) -> Option<Value> {
 
 pub fn handle_engine(engine: &mut Engine, request: Value) -> Option<Value> {
     let id = request.get("id")?.clone();
+    if request.get("jsonrpc").is_some()
+        && !crate::ipc_framing::validate_jsonrpc_envelope(&request)
+    {
+        return Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"invalid JSON-RPC envelope"}}));
+    }
     let method = request["method"].as_str().unwrap_or("");
     if !crate::ipc_framing::is_safe_rpc_method(method) {
         return Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"invalid RPC method"}}));

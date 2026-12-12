@@ -9,11 +9,14 @@ ExecStart=%h/.local/bin/cctx daemon
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=CCTX_IO_GUARD=1
 Environment=CCTX_MEMORY_GUARD=1
+Environment=CCTX_STARTUP_PREWARM_ROOTS=3
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=10
 KillMode=mixed
 NoNewPrivileges=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_UNIX
 UMask=0077
 TasksMax=512

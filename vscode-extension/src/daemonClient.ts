@@ -642,14 +642,24 @@ export class DaemonClient {
     if (this.socket !== socket || chunk.byteLength === 0) {
       return;
     }
+    if (!this.pending) {
+      this.disconnect(new Error('Code Context daemon sent an unsolicited response.'));
+      return;
+    }
     if (
       this.receiveBuffer.byteLength === 0 &&
       this.receiveChunks.length === 0 &&
       chunk.byteLength >= 4
     ) {
       const length = chunk.readUInt32BE(0);
-      if (length > MAX_FRAME_BYTES) {
-        this.disconnect(new Error('Code Context daemon response exceeds 2 MiB.'));
+      if (length === 0 || length > MAX_FRAME_BYTES) {
+        this.disconnect(
+          new Error(
+            length === 0
+              ? 'Code Context daemon sent an empty response frame.'
+              : 'Code Context daemon response exceeds 2 MiB.',
+          ),
+        );
         return;
       }
       if (chunk.byteLength === length + 4) {
@@ -703,8 +713,14 @@ export class DaemonClient {
     }
     const headerBuf = this.receiveBuffer.byteLength > 0 ? this.receiveBuffer : this.receiveChunks[0]!;
     const length = headerBuf.readUInt32BE(0);
-    if (length > MAX_FRAME_BYTES) {
-      this.disconnect(new Error('Code Context daemon response exceeds 2 MiB.'));
+    if (length === 0 || length > MAX_FRAME_BYTES) {
+      this.disconnect(
+        new Error(
+          length === 0
+            ? 'Code Context daemon sent an empty response frame.'
+            : 'Code Context daemon response exceeds 2 MiB.',
+        ),
+      );
       return;
     }
     const totalAvailable = this.receiveBuffer.byteLength > 0 ? this.receiveBuffer.byteLength : this.receiveBytes;

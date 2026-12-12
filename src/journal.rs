@@ -318,11 +318,18 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+const MAX_JOURNAL_STORE_BYTES: u64 = 16 * 1024 * 1024;
+
 fn with_locked_store<T, F>(root: &Path, mutate: bool, f: F) -> Result<T>
 where
     F: FnOnce(&Path, &mut JournalStore, &Path) -> Result<T>,
 {
     let (norm_root, data_path, lock_path) = root_journal_paths(root)?;
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(invalid("refusing to open symlink or non-regular journal lock").into());
+    }
     let lock_file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -340,11 +347,26 @@ where
         lock_file.lock_shared()?;
     }
 
-    let mut store: JournalStore = if data_path.exists() {
-        let bytes = std::fs::read(&data_path)?;
-        serde_json::from_slice(&bytes).unwrap_or_default()
-    } else {
-        JournalStore::default()
+    let mut store: JournalStore = match std::fs::symlink_metadata(&data_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(invalid("refusing to read symlink or non-regular journal file").into());
+            }
+            if meta.len() > MAX_JOURNAL_STORE_BYTES {
+                return Err(invalid("journal store exceeds 16 MiB safety cap").into());
+            }
+            let bytes = std::fs::read(&data_path)?;
+            match serde_json::from_slice(&bytes) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    let backup = data_path.with_extension(format!("corrupt.{}", now_unix()));
+                    let _ = write_private_atomic(&backup, &bytes);
+                    JournalStore::default()
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => JournalStore::default(),
+        Err(err) => return Err(err.into()),
     };
     if store.root.is_empty() {
         store.root = norm_root.display().to_string();
@@ -534,6 +556,43 @@ fn entry_to_chunk(entry: &JournalEntry) -> TextChunk {
     }
 }
 
+fn compress_journal_summary_with_bpe(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() < 48 {
+        return trimmed.to_owned();
+    }
+    let compressed = crate::prompt_formula::compress_task_prompt(trimmed, None);
+    let cleaned = compressed
+        .strip_prefix("[ko] :: ")
+        .or_else(|| compressed.strip_prefix(":: "))
+        .unwrap_or(&compressed)
+        .trim();
+    if cleaned.is_empty() || cleaned.len() >= trimmed.len() {
+        return trimmed.to_owned();
+    }
+    // Preserve every code/path/numeric anchor token losslessly; fall back to raw if any anchor drops.
+    let anchors_kept = trimmed
+        .split_whitespace()
+        .filter(|tok| {
+            tok.contains('/')
+                || tok.contains('.')
+                || tok.contains('_')
+                || tok.chars().any(|c| c.is_ascii_digit())
+        })
+        .map(|tok| {
+            tok.trim_matches(|c: char| {
+                matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '`' | '"' | '\'')
+            })
+        })
+        .filter(|tok| tok.len() >= 3)
+        .all(|anchor| cleaned.contains(anchor));
+    if anchors_kept {
+        cleaned.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn format_compact_entry_line(e: &JournalEntry) -> String {
     let pin_mark = if e.pinned { "*" } else { "" };
     let files_part = if e.files.is_empty() {
@@ -552,13 +611,14 @@ fn format_compact_entry_line(e: &JournalEntry) -> String {
     } else {
         String::new()
     };
+    let compact_summary = compress_journal_summary_with_bpe(&e.summary);
     format!(
         "- #{}{} [{}]{}: {}{}",
         e.seq,
         pin_mark,
         e.kind.as_str(),
         files_part,
-        truncate_utf8_chars(&e.summary, 130),
+        truncate_utf8_chars(&compact_summary, 130),
         ptr_part
     )
 }
@@ -1441,6 +1501,14 @@ pub fn run_hook_fail_open(explicit_root: &Path, agent: HookAgent) -> String {
     handle_hook_payload(explicit_root, agent, &stdin_buf).unwrap_or_else(|_| "{}".to_string())
 }
 
+fn shell_single_quote(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .filter(|&c| c != '\0' && c != '\r' && c != '\n')
+        .collect();
+    format!("'{}'", sanitized.replace('\'', "'\\''"))
+}
+
 fn run_hook_config(root: &Path, agent: HookAgent, output: Option<&Path>) -> Result<String> {
     let exe = std::env::current_exe()
         .ok()
@@ -1449,7 +1517,10 @@ fn run_hook_config(root: &Path, agent: HookAgent, output: Option<&Path>) -> Resu
     let root_arg = if root == Path::new(".") {
         String::new()
     } else {
-        format!(" --root \"{}\"", normalize_root_key(root).display())
+        format!(
+            " --root {}",
+            shell_single_quote(&normalize_root_key(root).display().to_string())
+        )
     };
     let agent_flag = match agent {
         HookAgent::CopilotCli => "copilot-cli",
@@ -1458,7 +1529,10 @@ fn run_hook_config(root: &Path, agent: HookAgent, output: Option<&Path>) -> Resu
         HookAgent::Gemini => "gemini",
         HookAgent::Vscode | HookAgent::Auto => "vscode",
     };
-    let cmd = format!("\"{exe}\"{root_arg} journal hook --agent {agent_flag}");
+    let cmd = format!(
+        "{}{root_arg} journal hook --agent {agent_flag}",
+        shell_single_quote(&exe)
+    );
 
     let config = match agent {
         HookAgent::CopilotCli => json!({
@@ -1491,12 +1565,17 @@ fn run_hook_config(root: &Path, agent: HookAgent, output: Option<&Path>) -> Resu
 
     let serialized = serde_json::to_string_pretty(&config)?;
     if let Some(out_path) = output {
+        if let Ok(meta) = std::fs::symlink_metadata(out_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(invalid("refusing to overwrite symlinked hook config path").into());
+        }
         if let Some(parent) = out_path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(out_path, format!("{serialized}\n"))?;
+        write_private_atomic(out_path, format!("{serialized}\n").as_bytes())?;
     }
     Ok(serialized)
 }
@@ -1631,5 +1710,16 @@ mod tests {
             .unwrap();
         assert!(ctx.contains("src/planner.rs"));
         assert!(ctx.contains("src/codex.rs"));
+    }
+
+    #[test]
+    fn journal_summary_bpe_compression_preserves_anchors_and_never_expands() {
+        let verbose = "Please analyze and check src/journal.rs line 537 and verify that render_state_block keeps 2048 bytes cap cleanly.";
+        let out = compress_journal_summary_with_bpe(verbose);
+        assert!(out.len() <= verbose.len(), "compressed must never expand: {out}");
+        assert!(out.contains("src/journal.rs"), "path anchor must survive: {out}");
+        assert!(out.contains("render_state_block"), "symbol anchor must survive: {out}");
+        assert!(out.contains("2048"), "numeric anchor must survive: {out}");
+        assert_eq!(compress_journal_summary_with_bpe("short note"), "short note");
     }
 }

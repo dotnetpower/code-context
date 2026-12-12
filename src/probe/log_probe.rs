@@ -28,6 +28,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_READ_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SPOOL_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CMD_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BATCH_COMMANDS: usize = 16;
 const MAX_SPOOL_FILES: usize = 32;
@@ -103,16 +104,22 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
 pub fn save_spool(mut record: SpoolRecord) -> Result<String> {
     let dir = spool_dir()?;
+    let lock_path = dir.join("spool.lock");
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(invalid("refusing to open symlink or non-regular spool.lock").into());
+    }
     let lock_file = OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
-        .open(dir.join("spool.lock"))?;
+        .open(&lock_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir.join("spool.lock"), std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600));
     }
     lock_file.lock_exclusive()?;
 
@@ -183,6 +190,20 @@ pub fn load_spool(reference: &str) -> Result<SpoolRecord> {
         }
         dir.join(format!("{trimmed}.json"))
     };
+    let meta = std::fs::symlink_metadata(&target_path).map_err(|_| {
+        invalid(format!(
+            "probe spool `@{trimmed}` not found or already evicted"
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(invalid("refusing to load symlink or non-regular probe spool file").into());
+    }
+    if meta.len() > MAX_SPOOL_FILE_BYTES {
+        return Err(invalid(format!(
+            "probe spool `@{trimmed}` exceeds maximum allowed size ({MAX_SPOOL_FILE_BYTES} bytes)"
+        ))
+        .into());
+    }
     let bytes = std::fs::read(&target_path).map_err(|_| {
         invalid(format!(
             "probe spool `@{trimmed}` not found or already evicted"
@@ -204,6 +225,14 @@ fn read_bounded_source(source: &str) -> Result<(String, String)> {
         return Ok(("stdin".to_string(), String::from_utf8_lossy(&buf).into_owned()));
     }
     let path = Path::new(source);
+    let meta = std::fs::metadata(path)
+        .map_err(|e| invalid(format!("cannot stat log source `{source}`: {e}")))?;
+    if !meta.is_file() {
+        return Err(invalid(format!(
+            "refusing to read non-regular log source `{source}` (FIFO/device/directory blocked)"
+        ))
+        .into());
+    }
     let file = File::open(path)
         .map_err(|e| invalid(format!("cannot open log source `{source}`: {e}")))?;
     let mut buf = Vec::new();
@@ -248,10 +277,15 @@ fn filter_chunks_by_regex_and_level<'a>(
     level: Option<&str>,
 ) -> Result<Vec<&'a TextChunk>> {
     let matcher = if let Some(pat) = regex_pat {
+        if crate::query_rewrite::estimate_regex_complexity(pat) > 80 {
+            return Err(invalid(format!("--regex `{pat}` exceeds safe complexity budget")).into());
+        }
         Some(
             RegexMatcherBuilder::new()
                 .case_smart(true)
                 .multi_line(true)
+                .size_limit(2 * 1024 * 1024)
+                .dfa_size_limit(2 * 1024 * 1024)
                 .build(pat)
                 .map_err(|e| invalid(format!("invalid --regex `{pat}`: {e}")))?,
         )

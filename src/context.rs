@@ -34,6 +34,8 @@ pub struct ReadRequest {
     pub outline: bool,
     #[serde(default)]
     pub compress: bool,
+    #[serde(default)]
+    pub symbol: Option<String>,
 }
 
 fn default_split_ranges() -> bool {

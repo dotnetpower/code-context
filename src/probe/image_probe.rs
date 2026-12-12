@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 /// Cap raw uncompressed PNG scanline buffer to 64 MiB so giant textures stay header-only safe.
 const MAX_PNG_RAW_SCANLINE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PNG_IDAT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMAGE_FILES: usize = 128;
 
 #[derive(Clone, Debug, Serialize)]
@@ -74,7 +75,7 @@ pub fn looks_like_image_magic(bytes: &[u8]) -> bool {
         return true;
     }
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
-    let trimmed = head.trim_start_matches('\u{feff}').trim_start();
+    let trimmed = head.trim_start_matches('\u{feff}').trim_start().to_ascii_lowercase();
     trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg"))
 }
 
@@ -156,14 +157,19 @@ fn inspect_png(label: &str, data: &[u8], header_only: bool) -> Result<ImageInfo>
         match chunk_type {
             b"PLTE" => {
                 for &rgb in payload.as_chunks::<3>().0 {
-                    palette.push(rgb);
+                    if palette.len() < 256 {
+                        palette.push(rgb);
+                    }
                 }
             }
             b"tRNS" => {
-                trns.extend_from_slice(payload);
+                let rem = 256usize.saturating_sub(trns.len());
+                trns.extend_from_slice(&payload[..payload.len().min(rem)]);
             }
             b"IDAT" if !header_only => {
-                idat_compressed.extend_from_slice(payload);
+                if idat_compressed.len().saturating_add(payload.len()) <= MAX_PNG_IDAT_BYTES {
+                    idat_compressed.extend_from_slice(payload);
+                }
             }
             b"IEND" => {
                 saw_iend = true;
@@ -753,6 +759,13 @@ pub fn run(args: &ImageProbeArgs) -> Result<String> {
                         let meta = std::fs::metadata(file).map_err(|e| {
                             invalid(format!("cannot stat {}: {e}", file.display()))
                         })?;
+                        if !meta.is_file() {
+                            return Err(invalid(format!(
+                                "refusing to read non-regular image path {}",
+                                file.display()
+                            ))
+                            .into());
+                        }
                         if meta.len() > MAX_IMAGE_FILE_BYTES {
                             return Err(invalid(format!(
                                 "image {} is {} MiB (exceeds 128 MiB probe limit)",

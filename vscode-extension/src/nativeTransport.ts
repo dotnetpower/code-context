@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import type { CancellationLike, ClientSettings, DisposableLike } from './types.js';
 
 const CONNECT_TIMEOUT_MS = 5_000;
+const MAX_BRIDGE_STDERR_CHARS = 8_192;
 const BRIDGE_READY = Buffer.from('CCTXN1\n', 'ascii');
 const execFileAsync = promisify(execFile);
 
@@ -181,7 +182,7 @@ export async function connectNativeTransport(
         }
       };
       child.stderr.on('data', (chunk: Buffer) => {
-        stderr = (stderr + chunk.toString('utf8')).slice(-8192);
+        stderr = (stderr + chunk.toString('utf8')).slice(-MAX_BRIDGE_STDERR_CHARS);
       });
       child.once('error', fail);
       child.once('close', (code, signal) => {

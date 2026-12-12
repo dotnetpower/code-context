@@ -254,6 +254,16 @@ impl BBox {
             return Err(invalid("bbox coordinates must be finite numbers").into());
         }
         let (min_lon, min_lat, max_lon, max_lat) = (nums[0], nums[1], nums[2], nums[3]);
+        if !(-180.0..=180.0).contains(&min_lon)
+            || !(-180.0..=180.0).contains(&max_lon)
+            || !(-90.0..=90.0).contains(&min_lat)
+            || !(-90.0..=90.0).contains(&max_lat)
+        {
+            return Err(invalid(format!(
+                "bbox coordinates out of WGS84 bounds [-180..180, -90..90] (got [{min_lon}, {min_lat}, {max_lon}, {max_lat}])"
+            ))
+            .into());
+        }
         if min_lon > max_lon || min_lat > max_lat {
             return Err(invalid(format!(
                 "bbox min must not exceed max (got [{min_lon}, {min_lat}, {max_lon}, {max_lat}])"
@@ -496,6 +506,9 @@ const SENSITIVE_PARAM_NAMES: &[&str] = &[
 ];
 
 pub fn is_sensitive_key_name(name: &str) -> bool {
+    if crate::security_guards::is_sensitive_env_key(name) {
+        return true;
+    }
     let lower = name.trim().to_ascii_lowercase().replace('-', "_");
     SENSITIVE_PARAM_NAMES
         .iter()

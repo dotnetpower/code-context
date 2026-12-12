@@ -68,6 +68,29 @@ pub fn is_blocked_ssrf_ipv6(v6: Ipv6Addr) -> bool {
         return is_blocked_ssrf_ipv4(mapped);
     }
     let segs = v6.segments();
+    // IPv4-compatible IPv6 (::a.b.c.d)
+    if segs[0] == 0
+        && segs[1] == 0
+        && segs[2] == 0
+        && segs[3] == 0
+        && segs[4] == 0
+        && segs[5] == 0
+        && !(segs[6] == 0 && (segs[7] == 0 || segs[7] == 1))
+    {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        if is_blocked_ssrf_ipv4(v4) {
+            return true;
+        }
+    }
+    // 6to4 (2002::/16) embeds IPv4 in segs[1..=2]
+    if segs[0] == 0x2002 {
+        return true;
+    }
     let first = segs[0];
     v6.is_loopback()
         || v6.is_unspecified()
@@ -75,7 +98,10 @@ pub fn is_blocked_ssrf_ipv6(v6: Ipv6Addr) -> bool {
         || (first & 0xfe00) == 0xfc00 // fc00::/7 Unique Local Address (ULA)
         || (first & 0xffc0) == 0xfe80 // fe80::/10 Link-Local
         || (first & 0xffc0) == 0xfec0 // fec0::/10 deprecated Site-Local
-        || (segs[0] == 0x0064 && segs[1] == 0xff9b) // NAT64 well-known prefix 64:ff9b::/96
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0) // Discard-Only 100::/64
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b) // NAT64 64:ff9b::/96 & 64:ff9b:1::/48
+        || (segs[0] == 0x2001 && segs[1] == 0) // Teredo 2001:0000::/32
+        || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0) // Benchmarking 2001:2::/48
         || (segs[0] == 0x2001 && segs[1] == 0x0db8) // Documentation 2001:db8::/32
 }
 
@@ -98,7 +124,10 @@ pub fn is_blocked_ssrf_ip_str(raw: &str) -> bool {
 /// contains no whitespace/control/NUL characters, and embeds no `user:pass@` authority.
 #[must_use]
 pub fn validate_http_url_safe(url: &str) -> bool {
-    if url.is_empty() || url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    if url.is_empty()
+        || url.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || url.chars().any(|c| matches!(c as u32, 0x80..=0x9f))
+    {
         return false;
     }
     let lower = normalize_identifier_lower(url);
@@ -110,7 +139,10 @@ pub fn validate_http_url_safe(url: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !authority.is_empty() && !authority.contains('@')
+    !(authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.starts_with(':'))
 }
 
 /// Returns `true` when `Authorization` / `Cookie` headers must be stripped on HTTP redirect.
@@ -138,15 +170,26 @@ pub fn should_strip_auth_on_redirect(
 #[must_use]
 pub fn detect_svg_security_threat(svg_text: &str) -> bool {
     let lower = svg_text.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     lower.contains("<!entity")
         || lower.contains("<!doctype")
         || lower.contains("<script")
-        || lower.contains("javascript:")
-        || lower.contains("onload=")
-        || lower.contains("onerror=")
-        || lower.contains("onclick=")
-        || lower.contains("onmouseover=")
-        || lower.contains("file://")
+        || lower.contains("<foreignobject")
+        || lower.contains("<iframe")
+        || lower.contains("<embed")
+        || lower.contains("<object")
+        || compact.contains("javascript:")
+        || compact.contains("data:text/html")
+        || compact.contains("data:image/svg")
+        || compact.contains("onload=")
+        || compact.contains("onerror=")
+        || compact.contains("onclick=")
+        || compact.contains("onmouseover=")
+        || compact.contains("onfocus=")
+        || compact.contains("onbegin=")
+        || compact.contains("onanimationstart=")
+        || compact.contains("ontoggle=")
+        || compact.contains("file://")
 }
 
 /// Overflow-safe image decompression/pixel bomb detector.
@@ -211,7 +254,8 @@ pub fn is_zip_bomb_ratio(
 /// Returns `true` if a path component stem matches a Windows reserved device name.
 #[must_use]
 pub fn is_windows_reserved_device_name(segment: &str) -> bool {
-    let stem = segment.split('.').next().unwrap_or(segment);
+    let cleaned = segment.trim_end_matches([' ', '.']);
+    let stem = cleaned.split('.').next().unwrap_or(cleaned).trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -403,5 +447,15 @@ mod tests {
         assert!(is_sensitive_env_key("ANTHROPIC_API_KEY"));
         assert!(!is_sensitive_env_key("CARGO_TARGET_DIR"));
         assert_eq!(clamp_shell_limits(0, 60, 10, 1_048_576), (1, 1024));
+        assert!(is_blocked_ssrf_ip_str("2002:7f00:0001::1"));
+        assert!(is_blocked_ssrf_ip_str("2001:0000:4136:e378:8000:63bf:3fff:fdd2"));
+        assert!(is_blocked_ssrf_ip_str("100::1"));
+        assert!(is_blocked_ssrf_ip_str("::127.0.0.1"));
+        assert!(detect_svg_security_threat("<svg><foreignObject><iframe src='x'/></foreignObject></svg>"));
+        assert!(detect_svg_security_threat("<svg onload = 'alert(1)'/>"));
+        assert!(!validate_http_url_safe("https://evil.com\\127.0.0.1/"));
+        assert!(!validate_http_url_safe("https://:443/"));
+        assert!(is_windows_reserved_device_name("CON .txt"));
+        assert!(is_windows_reserved_device_name("AUX."));
     }
 }

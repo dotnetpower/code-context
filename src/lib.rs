@@ -34,6 +34,7 @@ pub mod memory;
 pub mod inline_budget;
 pub mod outcome;
 pub mod probe;
+pub mod instruction_optimizer;
 pub mod prompt_formula;
 pub mod usage_insights;
 pub mod planner;

@@ -246,6 +246,51 @@ pub(crate) fn new_trace_id() -> String {
     )
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn generate_rpc_secret() -> String {
+    use sha2::{Digest, Sha256};
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = Sha256::new();
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut os_buf = [0u8; 32];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+            && f.read_exact(&mut os_buf).is_ok()
+        {
+            hasher.update(os_buf);
+        }
+    }
+    for _ in 0..4 {
+        let r = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        hasher.update(r.to_le_bytes());
+    }
+    hasher.update(std::process::id().to_le_bytes());
+    if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.update(dur.as_nanos().to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub(crate) fn trace_unix_ms() -> Option<u64> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1041,6 +1086,7 @@ pub struct Server {
     protocol_failures: BTreeMap<String, u64>,
     runtime: Option<RuntimeIdentity>,
     wake_tx: Option<std::sync::mpsc::SyncSender<LoopEvent>>,
+    startup_prewarm_limit: usize,
 }
 
 impl Default for Server {
@@ -1079,8 +1125,33 @@ impl Default for Server {
             protocol_failures: BTreeMap::new(),
             runtime: None,
             wake_tx: None,
+            startup_prewarm_limit: 0,
         }
     }
+}
+
+fn startup_prewarm_limit_from_env() -> usize {
+    std::env::var("CCTX_STARTUP_PREWARM_ROOTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(MAX_PENDING_ROOTS)
+}
+
+fn root_activity_mtime(root: &std::path::Path) -> std::time::SystemTime {
+    let mut best = std::fs::symlink_metadata(root)
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::UNIX_EPOCH);
+    for rel in [".git/index", ".git/logs/HEAD", ".git/HEAD"] {
+        if let Ok(meta) = std::fs::symlink_metadata(root.join(rel))
+            && !meta.file_type().is_symlink()
+            && let Ok(mtime) = meta.modified()
+            && mtime > best
+        {
+            best = mtime;
+        }
+    }
+    best
 }
 
 impl Server {
@@ -1142,6 +1213,11 @@ impl Server {
                 };
                 let estimated_bytes: usize =
                     self.roots.values().map(Watched::estimated_bytes).sum();
+                let (qc_hits, qc_misses, qc_retained) =
+                    self.roots.values().fold((0u64, 0u64, 0u64), |(h, m, r), w| {
+                        let (wh, wm, wr) = w.query_cache_totals();
+                        (h.saturating_add(wh), m.saturating_add(wm), r.saturating_add(wr))
+                    });
                 let pressure_level = crate::perf_scheduler::backpressure_level(
                     estimated_bytes,
                     self.memory.limits.target,
@@ -1165,6 +1241,11 @@ impl Server {
                         "pressure_level": pressure_level,
                         "resident_root_limit": self.memory.limits.root_limit(),
                         "root_loads": self.root_loads,
+                        "query_cache_totals": {
+                            "hits": qc_hits,
+                            "misses": qc_misses,
+                            "partial_retains": qc_retained,
+                        },
                     },
                     "registry_admission": {
                         "registered_roots": self.registry.len(),
@@ -1498,7 +1579,10 @@ impl Server {
                     }
                 }
             }
-            raw_outcome.map(|opt| WirePayload::RawJson(opt.expect("fast lookup returns raw json")))
+            raw_outcome.and_then(|opt| {
+                opt.map(WirePayload::RawJson)
+                    .ok_or_else(|| invalid("fast lookup did not return raw json payload").into())
+            })
         } else {
             entry
                 .call_with_mode(&request.name, arguments, compact)
@@ -1597,7 +1681,7 @@ impl Server {
             "pending_roots":self.pending_roots.iter().map(|job|&job.requested).collect::<Vec<_>>(),
             "preparing_root":self.preparation.as_ref().map(|job|&job.requested),
             "loading_root":self.background.as_ref().map(|job|&job.spec.root),
-            "automatic_prewarm":false,"prewarm_pins_residency":false,
+            "automatic_prewarm":self.startup_prewarm_limit > 0,"prewarm_pins_residency":false,
             "last_load_error":self.cache_failures.get(&spec.root).map(|(_,error)|error),
             "failure_cooldown_seconds":CACHE_FAILURE_COOLDOWN.as_secs(),
             "cold_lookup":"CACHE_MISS immediately; use a permitted host read, not another CCTX transport",
@@ -1613,6 +1697,11 @@ impl Server {
             })),
             "timing_contract":"queue_ms includes initialization/barrier wait; execute_ms is main-thread processing; serialize_ms and socket_write_ms split response_ms. Background duration is separate; numeric request IDs are daemon-local; recent history is bounded.",
         }));
+        let (qc_hits, qc_misses, qc_retained) =
+            self.roots.values().fold((0u64, 0u64, 0u64), |(h, m, r), w| {
+                let (wh, wm, wr) = w.query_cache_totals();
+                (h.saturating_add(wh), m.saturating_add(wm), r.saturating_add(wr))
+            });
         object.insert(
             "daemon_admission".into(),
             json!({
@@ -1620,6 +1709,11 @@ impl Server {
                 "estimated_bytes":self.roots.values().map(Watched::estimated_bytes).sum::<usize>(),
                 "target_bytes":self.memory.limits.target,
                 "resident_root_limit":self.memory.limits.root_limit(), "root_loads":self.root_loads,
+                "query_cache_totals": {
+                    "hits": qc_hits,
+                    "misses": qc_misses,
+                    "partial_retains": qc_retained,
+                },
             }),
         );
         Ok(())
@@ -1897,6 +1991,46 @@ impl Server {
                 tier_trimmed: job.tier_trimmed,
             });
         }
+    }
+
+    fn enqueue_startup_prewarm(&mut self, max_roots: usize) -> usize {
+        self.startup_prewarm_limit = max_roots.min(MAX_PENDING_ROOTS);
+        if self.startup_prewarm_limit == 0 {
+            return 0;
+        }
+        if self.registry.is_empty() && self.refresh_registry().is_err() {
+            return 0;
+        }
+        let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = self
+            .registry
+            .iter()
+            .filter(|spec| spec.managed_parent.is_none() && spec.root.is_dir())
+            .filter(|spec| {
+                !self.roots.contains_key(&spec.root)
+                    && !self
+                        .pending_roots
+                        .iter()
+                        .any(|pending| pending.requested == spec.root)
+            })
+            .map(|spec| (root_activity_mtime(&spec.root), spec.root.clone()))
+            .collect();
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut queued = 0usize;
+        for (_, root) in candidates.into_iter().take(self.startup_prewarm_limit) {
+            if self.pending_roots.len() >= MAX_PENDING_ROOTS {
+                break;
+            }
+            self.pending_roots.push_back(PendingRoot {
+                requested: root,
+                retry: 0,
+                tier_trimmed: false,
+            });
+            queued += 1;
+        }
+        if queued > 0 {
+            self.drive_lazy_loads();
+        }
+        queued
     }
 
     fn drive_lazy_loads(&mut self) {
@@ -2888,8 +3022,8 @@ impl Server {
     }
 
     fn maybe_schedule_bpe_auto_build(&mut self) {
-        const BPE_WARMUP: Duration = Duration::from_secs(60);
-        const BPE_CHECK_INTERVAL: Duration = Duration::from_secs(900);
+        const BPE_WARMUP: Duration = Duration::from_secs(15);
+        const BPE_CHECK_INTERVAL: Duration = Duration::from_secs(600);
         #[cfg(test)]
         if std::env::var_os("CCTX_BPE_AUTO_BUILD").is_none() {
             return;
@@ -3290,7 +3424,7 @@ fn next_daemon_request_id() -> u64 {
 struct UsageCacheState {
     in_flight: bool,
     generation: u64,
-    cached: Option<(u64, u64, Instant, String)>,
+    cached: std::collections::VecDeque<(u64, u64, Instant, String)>,
 }
 
 fn parse_opt_bool(args: &Value, key: &str) -> Result<Option<bool>> {
@@ -3406,13 +3540,13 @@ fn compute_cached_usage_raw(
             std::sync::Mutex::new(UsageCacheState {
                 in_flight: false,
                 generation: 0,
-                cached: None,
+                cached: std::collections::VecDeque::with_capacity(4),
             }),
             std::sync::Condvar::new(),
         )
     });
     let hours_key = hours.to_bits();
-    let ttl = Duration::from_secs(15);
+    let ttl = Duration::from_secs(30);
     let isolate_env = std::env::var_os("CCTX_HOME").is_some();
 
     let my_gen = {
@@ -3424,13 +3558,12 @@ fn compute_cached_usage_raw(
         };
         loop {
             if !isolate_env
-                && let Some((gen_id, k, at, ref payload)) = guard.cached
-                && gen_id >= min_gen
-                && k == hours_key
-                && at.elapsed() < ttl
+                && let Some(payload) = guard.cached.iter().find_map(|(gen_id, k, at, payload)| {
+                    (*gen_id >= min_gen && *k == hours_key && at.elapsed() < ttl)
+                        .then(|| payload.clone())
+                })
             {
-                return serde_json::value::RawValue::from_string(payload.clone())
-                    .map_err(Into::into);
+                return serde_json::value::RawValue::from_string(payload).map_err(Into::into);
             }
             if !guard.in_flight {
                 guard.in_flight = true;
@@ -3466,7 +3599,13 @@ fn compute_cached_usage_raw(
     }
     if !isolate_env {
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.cached = Some((my_gen, hours_key, Instant::now(), json_str.clone()));
+        guard.cached.retain(|(_, k, _, _)| *k != hours_key);
+        if guard.cached.len() >= 4 {
+            guard.cached.pop_front();
+        }
+        guard
+            .cached
+            .push_back((my_gen, hours_key, Instant::now(), json_str.clone()));
     }
     serde_json::value::RawValue::from_string(json_str).map_err(Into::into)
 }
@@ -3500,7 +3639,7 @@ fn handle_connection(
         if std::io::Read::take(&mut reader, 256)
             .read_until(b'\n', &mut auth)
             .is_err()
-            || auth.trim_ascii() != expected_secret.as_bytes()
+            || !constant_time_eq(auth.trim_ascii(), expected_secret.as_bytes())
         {
             let _ = respond(&mut stream, Err("unauthorized daemon connection".into()));
             return;
@@ -3551,6 +3690,11 @@ fn handle_connection(
     let mut read_buf = Vec::with_capacity(512);
     let mut write_buf = Vec::with_capacity(4096);
     let (reply_tx, response) = std::sync::mpsc::sync_channel(1);
+    let conn_epoch = Instant::now();
+    let max_idle_ms = idle_read_timeout.as_millis() as u64;
+    let mut last_activity_ms = 0u64;
+    let mut consecutive_protocol_errors = 0u32;
+    let mut rate_limiter = crate::ipc_framing::TokenBucket::new(4096, 2048, 0);
     loop {
         let received = if let Some(request) = pending.take() {
             Ok(Some(request))
@@ -3561,8 +3705,32 @@ fn handle_connection(
                 Protocol::JsonLines => receive(&mut reader),
             }
         };
+        let now_ms = conn_epoch.elapsed().as_millis() as u64;
         let mut request = match received {
-            Ok(Some(request)) => request,
+            Ok(Some(request)) => {
+                if crate::ipc_framing::is_idle_expired(last_activity_ms, now_ms, max_idle_ms)
+                    && last_activity_ms > 0
+                {
+                    break;
+                }
+                last_activity_ms = now_ms.max(1);
+                if !rate_limiter.try_acquire(1, now_ms) {
+                    consecutive_protocol_errors = consecutive_protocol_errors.saturating_add(1);
+                    let _ = respond_protocol(
+                        &mut stream,
+                        protocol,
+                        &Err("RPC rate limit exceeded".into()),
+                    );
+                    if crate::ipc_framing::should_close_on_protocol_errors(
+                        consecutive_protocol_errors,
+                        8,
+                    ) {
+                        break;
+                    }
+                    continue;
+                }
+                request
+            }
             Ok(None) => break,
             Err(error) => {
                 if !error.downcast_ref::<std::io::Error>().is_some_and(|error| {
@@ -3602,11 +3770,19 @@ fn handle_connection(
                 }) {
                 Ok(id) => Some(id),
                 Err(error) => {
+                    consecutive_protocol_errors = consecutive_protocol_errors.saturating_add(1);
                     let _ = respond_protocol(&mut stream, protocol, &Err(error.to_string()));
+                    if crate::ipc_framing::should_close_on_protocol_errors(
+                        consecutive_protocol_errors,
+                        8,
+                    ) {
+                        break;
+                    }
                     continue;
                 }
             },
         };
+        consecutive_protocol_errors = 0;
         if request.name == "code_usage" {
             let started_exec = Instant::now();
             let hours = match request.arguments.get("hours") {
@@ -3855,7 +4031,7 @@ pub fn serve() -> Result<()> {
             }
         }
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-        let secret = std::sync::Arc::new(format!("{}-{}", new_trace_id(), new_trace_id()));
+        let secret = std::sync::Arc::new(generate_rpc_secret());
         std::fs::write(&staged_socket, format!("{}\n{}\n", listener.local_addr()?, secret))?;
         catalog::restrict_windows_file_acl(&staged_socket);
         (listener, secret)
@@ -3872,7 +4048,14 @@ pub fn serve() -> Result<()> {
             move || -> Result<()> {
                 use std::sync::atomic::Ordering;
                 for stream in listener.incoming() {
-                    let stream = stream?;
+                    let stream = match stream {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            eprintln!("transient daemon accept error: {error}");
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                    };
                     if active.fetch_add(1, Ordering::AcqRel) >= 128 {
                         active.fetch_sub(1, Ordering::AcqRel);
                         let mut stream = stream;
@@ -3919,6 +4102,13 @@ pub fn serve() -> Result<()> {
         wake_tx: Some(tx),
         ..Server::default()
     };
+    let prewarm_limit = startup_prewarm_limit_from_env();
+    if prewarm_limit > 0 {
+        let queued = server.enqueue_startup_prewarm(prewarm_limit);
+        if queued > 0 {
+            eprintln!("code-context daemon prewarming {queued} registered root(s)");
+        }
+    }
     let mut deferred = VecDeque::new();
     loop {
         server.poll_background();
@@ -3927,7 +4117,9 @@ pub fn serve() -> Result<()> {
         }
         let pending = deferred.len();
         for _ in 0..pending {
-            let envelope = deferred.pop_front().expect("pending envelope");
+            let Some(envelope) = deferred.pop_front() else {
+                break;
+            };
             dispatch_envelope(&mut server, &mut deferred, envelope);
         }
         server
@@ -4806,5 +4998,39 @@ mod tests {
         // Because tier_trim_budget (~1.58 GiB) + warm_sibling (~160 MiB) <= 3 GiB, the warm sibling stays resident!
         assert!(server.roots.contains_key(&warm_sibling));
         assert!(server.evictions.is_empty());
+    }
+
+    #[test]
+    fn enqueue_startup_prewarm_respects_limit_and_skips_loaded_or_managed_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let r1 = dir.path().join("alpha");
+        let r2 = dir.path().join("beta");
+        let r3 = dir.path().join("gamma");
+        for p in [&r1, &r2, &r3] {
+            std::fs::create_dir_all(p).unwrap();
+            std::fs::write(p.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        }
+        let mut server = Server::default();
+        let mut managed = test_spec(r3.clone());
+        managed.managed_parent = Some(r1.clone());
+        server.registry = vec![test_spec(r1.clone()), test_spec(r2.clone()), managed];
+        assert_eq!(server.enqueue_startup_prewarm(0), 0);
+        assert_eq!(server.startup_prewarm_limit, 0);
+        // Verify `.git/index` activity ranks a recently-active repo above a directory-only root.
+        let git_dir = r2.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::write(git_dir.join("index"), b"dirty").unwrap();
+        assert!(root_activity_mtime(&r2) >= root_activity_mtime(&r1));
+
+        let queued = server.enqueue_startup_prewarm(1);
+        assert_eq!(queued, 1);
+        assert_eq!(server.startup_prewarm_limit, 1);
+        let chosen = server
+            .background
+            .as_ref()
+            .map(|job| job.spec.root.clone())
+            .or_else(|| server.pending_roots.front().map(|p| p.requested.clone()));
+        assert_eq!(chosen, Some(r2));
     }
 }

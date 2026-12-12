@@ -456,10 +456,27 @@ export function parseBackendUsagePayload(raw: unknown, updatedAt = Date.now()): 
     daemonEstimatedBytes: asOptionalFiniteNumber(daemonAdm?.estimated_bytes),
     daemonCacheHits: asOptionalFiniteNumber(daemonCache?.hits),
     daemonCacheMisses: asOptionalFiniteNumber(daemonCache?.misses),
-    daemonQueryCacheHitPercent: asOptionalFiniteNumber((daemon?.query_cache as Record<string, unknown> | undefined)?.hit_rate_percent),
-    daemonQueryCacheHits: asOptionalFiniteNumber((daemon?.query_cache as Record<string, unknown> | undefined)?.hits),
-    daemonQueryCacheMisses: asOptionalFiniteNumber((daemon?.query_cache as Record<string, unknown> | undefined)?.misses),
-    daemonQueryCachePartialRetains: asOptionalFiniteNumber((daemon?.query_cache as Record<string, unknown> | undefined)?.partial_retains),
+    ...((
+      qcTotals: Record<string, unknown> | undefined,
+    ): {
+      daemonQueryCacheHitPercent: number | undefined;
+      daemonQueryCacheHits: number | undefined;
+      daemonQueryCacheMisses: number | undefined;
+      daemonQueryCachePartialRetains: number | undefined;
+    } => {
+      const hits = asOptionalFiniteNumber(qcTotals?.hits);
+      const misses = asOptionalFiniteNumber(qcTotals?.misses);
+      const total = (hits ?? 0) + (misses ?? 0);
+      const explicitPct = asOptionalFiniteNumber(qcTotals?.hit_rate_percent);
+      const hitPct =
+        explicitPct ?? (total > 0 && hits !== undefined ? Math.round((hits * 1000) / total) / 10 : undefined);
+      return {
+        daemonQueryCacheHitPercent: hitPct,
+        daemonQueryCacheHits: hits,
+        daemonQueryCacheMisses: misses,
+        daemonQueryCachePartialRetains: asOptionalFiniteNumber(qcTotals?.partial_retains),
+      };
+    })((daemonAdm?.query_cache_totals ?? daemon?.query_cache) as Record<string, unknown> | undefined),
     daemonRecentSourceAvgMs: asOptionalFiniteNumber(daemon?.recent_source_avg_ms),
     rawDaemon: daemon,
     models,

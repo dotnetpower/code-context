@@ -2,7 +2,7 @@
   "name": "code-context-native",
   "displayName": "Code Context by dotnetpower",
   "description": "Fast local code search, source reads, and context for AI agents. Native VS Code tools backed by one shared, adaptive cache.",
-  "version": "0.28.0",
+  "version": "0.29.0",
   "publisher": "dotnetpower",
   "license": "MIT",
   "icon": "resources/icon.png",
@@ -423,6 +423,10 @@
               "type": "boolean",
               "default": false,
               "description": "Collapse duplicate/blank lines."
+            },
+            "symbol": {
+              "type": "string",
+              "description": "Jump directly to one symbol/heading block in path or ranges[0].path."
             },
             "split_ranges": {
               "type": "boolean",

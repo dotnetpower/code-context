@@ -3,16 +3,16 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/dotnetpower/code-context/releases/latest"><img src="https://img.shields.io/badge/release-v0.28.0-0ea5e9?style=flat-square" alt="Release v0.28.0"></a>
+  <a href="https://github.com/dotnetpower/code-context/releases/latest"><img src="https://img.shields.io/badge/release-v0.29.0-0ea5e9?style=flat-square" alt="Release v0.29.0"></a>
   <a href="https://marketplace.visualstudio.com/items?itemName=dotnetpower.code-context-native"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-3b5bdb?style=flat-square" alt="VS Code Marketplace"></a>
   <a href="https://dotnetpower.github.io/code-context/"><img src="https://img.shields.io/badge/docs-GitHub%20Pages-14b8a6?style=flat-square" alt="Docs & Benchmarks"></a>
-  <a href="docs/REFERENCE.md"><img src="https://img.shields.io/badge/self--audit-189%20rules%20PASS-10b981?style=flat-square" alt="189-Rule Self-Audit"></a>
+  <a href="docs/REFERENCE.md"><img src="https://img.shields.io/badge/self--audit-191%20rules%20PASS-10b981?style=flat-square" alt="191-Rule Self-Audit"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License"></a>
 </p>
 
 # Code Context (`cctx`)
 
-Fast local file discovery, trigram-indexed source search, smart block-clamped context, zero-schema data/log probes (`pctx`), compaction continuity (`cctx journal`), session-adaptive BPE formula prompts (`cctx prompt`), and a built-in **189-rule security & integrity self-audit (`cctx audit`)** for coding agents on **Linux, native Windows (`cctx.exe`), WSL, and SSH**.
+Fast local file discovery, trigram-indexed source search, smart block-clamped context, zero-schema data/log probes (`pctx`), compaction continuity (`cctx journal`), session-adaptive BPE formula prompts (`cctx prompt`), and a built-in **191-rule security & integrity self-audit (`cctx audit`)** for coding agents on **Linux, native Windows (`cctx.exe`), WSL, and SSH**.
 Runs as **7 native VS Code Language Model Tools** (`#cctxNativeContext`, `#cctxNativeGrep`, `#cctxNativeRead`, `#cctxNativeFiles`) and an MCP server (`cctx shared-mcp`) backed by one shared Rust daemon, **18 live-wired Pure-Rust runtime kernels**, `<8 KiB` inline guards, and rich document anchors (`#toc`, `#slide-N-M`, `#heading`). A cold cache returns `CACHE_MISS` immediately so host tools never stall.
 
 > 💰 **Real-bill LLM cost reduction — not raw byte vanity:** Controlled Copilot A/B trials cut **net session billing by 25.4%** (`4.76B → 3.55B nanoAIU`) and **wall time by 24.7%** (`100%` accuracy). Across **159 live sessions / 7,578 turns (`24h`)**, `cctx` modeled **`$48.88` (`-26.6%`) lower spend** (`~$183.78 → $134.90` @ `$0.001/AIC`; `~$488.82` @ `$0.01` API list ref.) by avoiding **`~1.58B` tokens** — **54.0%** from **avoided LLM turns (`851.8M`)** and **44.5%** from **avoided prompt-cache re-reads (`701.8M`, `98.7×`)**, **not** single-output byte trimming (`7.1M`, `0.5%`).

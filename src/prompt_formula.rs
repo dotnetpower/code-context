@@ -331,7 +331,7 @@ pub fn render(style: PromptStyle, target: PromptTarget, root: Option<&Path>) -> 
 AgentHost/CopilotSDK/bg/subagent/CLI (MCP callable) => MCP(code-context-code_* / code_*) FIRST (immune to Reload Window 'Running on another client... Skip?') > #cctxNative*{{Context,Read,Grep,Files}} > cctx --backend shared --root {root_binding} > Host(rg,view,glob); Editor Chat (!MCP) => #cctxNative* FIRST; pctx {{http|json|table|image|log|batch|journal}} > python3 -c/curl/jq\n\
 - symbol+context => code_context / #cctxNativeContext (root={root_binding}, radius:0..100, limit:1..64, patterns:[..]<=8 in 1 call; !1..150 slicing)\n\
 - glob(!content) => code_files / #cctxNativeFiles ; a|b(regex=true) => code_grep / #cctxNativeGrep (max_matches_per_file:1..64)\n\
-- ranges(:line,#Lstart-Lend,.md#slug,@/) => 1 code_read / #cctxNativeRead (<=150L,<8KiB; large file map => outline=true (~98% tok save); >150=>page=true->next_ranges)\n\
+- ranges(:line,#Lstart-Lend,.md#slug,@/) => 1 batched code_read / #cctxNativeRead (<=150L,<8KiB; large file map => outline=true (~98% tok save) or symbol=\"...\"; >150=>page=true->next_ranges)\n\
 - pre-edit => Context(radius>=8)|Read(around_line) ; hidden => tool_search_tool <=2 names/call, 2 parallel calls (\"code-context-code_context code-context-code_grep\" + \"code-context-code_read code-context-code_files\" | Editor \"cctxNativeContext cctxNativeGrep\" + \"cctxNativeRead cctxNativeFiles\") FIRST, all 4 loaded before lookup ; bash grep|rg|sed -n|cat|head|find on source => same swap ; subagents => pass root={root_binding} & require CCTX\n\
 - CACHE_MISS != (0|missing) -> 1 Host read -> resume CCTX & !(poll|repeat|code_sync) ; CACHE_LOAD_FAILED => Host ; STALE_INDEX => Read/Host ; OUT_OF_BOUNDS(N) => clamp(1..N) ; code_sync <=> absence claims\n\
 - .github,.vscode,ignored,secrets,/tmp => Host only. Never use another transport to bypass exclusions/trust/denials.\n\
@@ -348,7 +348,7 @@ Priority: AgentHost / Copilot SDK (`Copilot SDK in VS Code`, `ahp-session`, `get
 Dispatch:\n\
 - symbol|literal+context => code_context / #cctxNativeContext (root={root_binding}, radius:0..100, limit:1..64, patterns:[..]<=8 in 1 call; 1 call > grep+read & !(1..150->151..300 slicing))\n\
 - filename|glob(!content) => code_files / #cctxNativeFiles (glob=G) ; content(a|b=>regex=true) => code_grep / #cctxNativeGrep (max_matches_per_file:1..64)\n\
-- range|anchor(path:line,path#Lstart-Lend,doc.md#slug,@/) => code_read / #cctxNativeRead (<=150L,<8KiB; large file structure => outline=true (~98% tok save); >150=>page=true->next_ranges->complete=true)\n\
+- range|anchor(path:line,path#Lstart-Lend,doc.md#slug,@/) => code_read / #cctxNativeRead (<=150L,<8KiB; batch multi-ranges in 1 call; large file structure => outline=true (~98% tok save) or symbol=\"...\"; >150=>page=true->next_ranges->complete=true)\n\
 - Swap: view|read_file=>code_read/#cctxNativeRead ; rg|grep=>code_grep/#cctxNativeGrep ; glob|find=>code_files/#cctxNativeFiles ; 한글 요청 => 동일 디스패치 & 한글 답변\n\
 - Shell: bash|run_in_terminal `cd ... && sed -n|grep|rg|cat|head|tail|find|ls` on saved source => same Swap (bash is NOT exempt; 1 code_context > grep+sed -n chain) ; bash only for build|test|git|non-source\n\
 - Probe & Continuity: API/STAC/tiles | JSON/JSONL/GeoJSON//tmp offload | SQLite/Parquet/CSV | PNG/WebP/SVG | large logs/CLI batch | compaction journal => pctx {{http|json|table|image|log|batch|journal}} (cctx probe / cctx journal) & !(python3 -c | raw curl/jq)\n\
@@ -356,7 +356,7 @@ Guards:\n\
 - known(R) => root={root_binding} ; before(edit) => Context(radius>=8)|Read(around_line) ; multi-edit => 1 Read(ranges=[...]) (!parallel view)\n\
 - deferred (ONLY when CCTX tools are absent/hidden from active declarations, even if rg/view/glob visible on turn 0; skip if already declared, and invoke whichever of tool_search_tool / tool_search is declared) => <=2 names/call in 2 parallel calls (4 names drop code_read/code_files: result cap 5 incl. GitHub-* noise): AgentHost/SDK/subagent \"code-context-code_context code-context-code_grep\" + \"code-context-code_read code-context-code_files\" | Editor Chat \"cctxNativeContext cctxNativeGrep\" + \"cctxNativeRead cctxNativeFiles\" ; all 4 loaded before 1st lookup, else re-search the missing name\n\
 - subagent(explore,general-purpose,code-review,rubber-duck,research,security-review,task) => pass root={root_binding} & require code-context-code_* | #cctxNative* (via tool_search_tool if hidden) first\n\
-- Cache TTL & Session Hygiene: near >=120..150 turns or ~250K tok => `cctx --root {root_binding} journal record` then compact or hand off to a fresh session (`journal resume`); on short implicit-cache TTL models (e.g. Gemini 4 ~2m TTL), use `test-context-test_run`/`#tctxNativeRun` or `bash(mode=\"async\")` instead of >60..90s blocking shell waits.\n\
+- Cache TTL & Session Hygiene: near >=120..150 turns or ~250K tok (Gemini 4 stateless HTTP `/chat/completions`: **55..60 turns or ~160K..180K tok**) => `cctx --root {root_binding} journal record` then compact or hand off to a fresh session (`journal resume`); on Gemini 4 (~2m TTL implicit-cache), prefer `test-context-test_run`/`#tctxNativeRun` and `bash(mode=\"sync\", initial_wait:60..90)` for <60s commands (avoid `mode=\"async\"` on short commands since `system.notification` wakes break cache ~18%; reserve `async` for >=90s builds only, without `read_bash` polling), keep intermediate tool turns 0-prose, and prefer `MAI Code 2` (`ws:/responses`) for long build/refactor loops.\n\
 Transitions:\n\
 - CACHE_MISS != (0 matches|missing) -> 1 Host read -> resume CCTX next turn & !(poll|repeat|switch transport|code_sync) ; CACHE_LOAD_FAILED => Host ; STALE_INDEX => Read|Host ; TARGET_NOT_INDEXED != absent\n\
 - READ_RANGE_OUT_OF_BOUNDS(N) => clamp(1..N) ; code_sync <=> exhaustive absence claims only ; TTL>=15m|LRU => evict. Do not enumerate or prepare sibling worktrees speculatively (authorize-worktrees is operator-only).\n\
@@ -2352,7 +2352,6 @@ pub struct BpeSurfaceStatus {
 }
 
 pub fn inspect_bpe_surfaces(home: &Path) -> BpeSurfaceStatus {
-    let subagents_auto_patched = 0usize;
     let active_style = PromptStyle::from_env().unwrap_or_default();
     let default_formula = !matches!(active_style, PromptStyle::Prose);
 
@@ -2495,6 +2494,20 @@ pub fn inspect_bpe_surfaces(home: &Path) -> BpeSurfaceStatus {
     } else {
         default_formula
     };
+    let mut subagents_auto_patched = subagent_formula_ok;
+    let agents_md_dir = home.join(".copilot/agents");
+    if let Ok(entries) = std::fs::read_dir(&agents_md_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("md")
+                && let Ok(text) = std::fs::read_to_string(&path)
+                && (text.contains("[cctx-subagent-instructions]")
+                    || text.contains("CCTX & TCTX Formula Rules"))
+            {
+                subagents_auto_patched += 1;
+            }
+        }
+    }
     let subagent_tokens_saved = if subagents_bpe {
         let prose_sub =
             estimate_bpe_tokens(&render(PromptStyle::Prose, PromptTarget::SubagentYaml, None));

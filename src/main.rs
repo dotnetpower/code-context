@@ -844,6 +844,17 @@ enum PromptSubcommand {
         #[arg(long)]
         json: bool,
     },
+    /// Optimize a Markdown instruction file (deduplicate bullets, collapse blanks, apply active BPE replacements)
+    OptimizeInstructions {
+        /// Path to the Markdown instruction file
+        path: PathBuf,
+        /// Write the optimized Markdown back in-place
+        #[arg(long)]
+        write: bool,
+        /// Emit structured JSON report
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn run_prompt_subcommand(sub: &PromptSubcommand) -> Result<()> {
@@ -965,6 +976,53 @@ fn run_prompt_subcommand(sub: &PromptSubcommand) -> Result<()> {
             let text = code_context::bpe_builder::format_audit_report_text(&report);
             stdout.write_all(text.as_bytes())?;
             stdout.write_all(b"\n")?;
+            Ok(())
+        }
+        PromptSubcommand::OptimizeInstructions { path, write, json } => {
+            const MAX_INSTR_BYTES: u64 = 4 * 1024 * 1024;
+            let meta = std::fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(code_context::invalid(
+                    "refusing to optimize symlink or non-regular instruction file",
+                )
+                .into());
+            }
+            if meta.len() > MAX_INSTR_BYTES {
+                return Err(code_context::invalid(
+                    "instruction file exceeds 4 MiB optimization safety cap",
+                )
+                .into());
+            }
+            let content = std::fs::read_to_string(path)?;
+            let active = code_context::bpe_builder::load_active_profile();
+            let report = code_context::instruction_optimizer::optimize_instructions_markdown(
+                &content,
+                active.as_ref(),
+            );
+            if *write && report.optimized_bytes < report.original_bytes {
+                let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+                let mut tmp = tempfile::Builder::new()
+                    .prefix(".cctx-opt-")
+                    .tempfile_in(parent)?;
+                std::io::Write::write_all(&mut tmp, report.optimized.as_bytes())?;
+                std::io::Write::flush(&mut tmp)?;
+                tmp.persist(path).map_err(|e| e.error)?;
+            }
+            if *json {
+                return print(&serde_json::json!({
+                    "path": path,
+                    "written": *write && report.optimized_bytes < report.original_bytes,
+                    "original_bytes": report.original_bytes,
+                    "optimized_bytes": report.optimized_bytes,
+                    "original_tokens": report.original_tokens,
+                    "optimized_tokens": report.optimized_tokens,
+                    "duplicate_lines_removed": report.duplicate_lines_removed,
+                    "bpe_replacements_applied": report.bpe_replacements_applied,
+                    "saved_pct": report.saved_pct,
+                }));
+            }
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(report.optimized.as_bytes())?;
             Ok(())
         }
     }

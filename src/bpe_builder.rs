@@ -38,7 +38,7 @@ const MAX_MERGES_LIMIT: usize = 512;
 const MAX_LEARNED_FILLERS: usize = 32;
 const MAX_LEARNED_REPLACEMENTS: usize = 64;
 const MAX_DIR_ENTRIES: usize = 2_048;
-const MAX_CONCURRENT_WAITERS: usize = 4;
+const MAX_CONCURRENT_WAITERS: usize = 16;
 const ERROR_BACKOFF_SECS: u64 = 3_600;
 #[cfg(not(windows))]
 const MAX_WINDOWS_HOME_ENTRIES: usize = 12;
@@ -1315,9 +1315,9 @@ fn check_rebuild_needed(
         };
     }
 
-    // Burst activity override: 3x session threshold triggers early rebuild even inside cooldown.
+    // Burst activity override: 3x session threshold triggers early rebuild after a 30m floor so freshly built profiles do not flap stale immediately.
     let burst_sessions = policy.min_new_sessions.saturating_mul(3).max(6);
-    if changed_sessions >= burst_sessions {
+    if changed_sessions >= burst_sessions && hours_since >= 0.5 {
         return RebuildCheck {
             needed: true,
             reason: format!(

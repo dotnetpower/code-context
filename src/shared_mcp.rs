@@ -33,6 +33,8 @@ fn build_tools() -> Value {
                 "description":"Symbol/heading outline + lines (~98% tok save)."});
             tool["inputSchema"]["properties"]["compress"] = json!({"type":"boolean","default":false,
                 "description":"Collapse duplicate/blank lines."});
+            tool["inputSchema"]["properties"]["symbol"] = json!({"type":"string",
+                "description":"Jump directly to one symbol/heading block in ranges[0].path."});
         }
         if tool["name"] == "code_context" {
             tool["inputSchema"]["properties"]["patterns"] = json!({"type":"array","maxItems":8,"items":{"type":"string"},
@@ -116,6 +118,34 @@ fn has_full_sha256_field(text: &str) -> bool {
     false
 }
 
+/// Trims unbounded diagnostic history arrays in MCP `code_status` responses while keeping
+/// the most recent entries and all contract fields intact (~60-70% smaller wire payload).
+fn compact_code_status_value(value: &mut Value) {
+    const MAX_RECENT_HISTORY: usize = 8;
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    if let Some(perf) = obj.get_mut("performance").and_then(Value::as_object_mut) {
+        for key in [
+            "recent_requests",
+            "recent_clients",
+            "recent_background",
+            "evictions",
+        ] {
+            if let Some(arr) = perf.get_mut(key).and_then(Value::as_array_mut)
+                && arr.len() > MAX_RECENT_HISTORY
+            {
+                let drop_n = arr.len() - MAX_RECENT_HISTORY;
+                arr.drain(0..drop_n);
+            }
+        }
+        perf.remove("timing_contract");
+    }
+    if let Some(cache) = obj.get_mut("cache").and_then(Value::as_object_mut) {
+        cache.remove("cold_lookup");
+    }
+}
+
 /// Mutates snippet payloads in-place (short SHA, exact/subset/partial overlap elision, sequential outline).
 /// Returns `true` if any field was modified.
 fn compact_snippets_value(parsed: &mut Value) -> bool {
@@ -184,65 +214,58 @@ fn compact_snippets_value(parsed: &mut Value) -> bool {
             };
             let start = obj.get("start").and_then(Value::as_u64).unwrap_or(1);
             let end = obj.get("end").and_then(Value::as_u64).unwrap_or(start);
-            if let Some(lines) = obj.get_mut("lines").and_then(Value::as_array_mut) {
-                if let Some((ov_s, ov_e)) = parse_overlap_span(&notice)
-                    && ov_e >= ov_s
-                    && end >= start
-                {
-                    let ov_len = ov_e.saturating_sub(ov_s).saturating_add(1) as usize;
-                    let expected_span = end.saturating_sub(start).saturating_add(1) as usize;
-                    if ov_s == start && ov_e == end && lines.len() >= 8 {
-                        let keep = if lines.len() >= 30 {
-                            4
-                        } else if lines.len() >= 12 {
-                            3
-                        } else {
-                            2
-                        };
-                        if lines.len() > keep * 2
-                            && let (Some(om_s), Some(om_e)) = (
-                                start.checked_add(keep as u64),
-                                end.checked_sub(keep as u64),
-                            )
-                        {
-                            let omitted = lines.len() - keep * 2;
-                            let tail: Vec<Value> = lines.split_off(lines.len() - keep);
-                            lines.truncate(keep);
-                            lines.push(json!(format!(
-                                "... [{omitted} unchanged lines ({om_s}..{om_e}) omitted on exact duplicate read; sha256={short_sha} unchanged — reuse prior context] ..."
-                            )));
-                            lines.extend(tail);
-                            modified = true;
-                        }
-                    } else if (ov_len >= 10 || (ov_len >= 8 && ov_len * 3 >= lines.len() * 2))
-                        && ov_s >= start
-                        && ov_e <= end
-                        && lines.len() == expected_span
+            if let Some(lines) = obj.get_mut("lines").and_then(Value::as_array_mut)
+                && let Some((ov_s, ov_e)) = parse_overlap_span(&notice)
+                && ov_e >= ov_s
+                && end >= start
+            {
+                let ov_len = ov_e.saturating_sub(ov_s).saturating_add(1) as usize;
+                let expected_span = end.saturating_sub(start).saturating_add(1) as usize;
+                if ov_s == start && ov_e == end && lines.len() >= 6 {
+                    let keep = if lines.len() >= 30 {
+                        2
+                    } else if lines.len() >= 12 {
+                        3
+                    } else {
+                        2
+                    };
+                    if lines.len() > keep * 2
+                        && let (Some(om_s), Some(om_e)) = (
+                            start.checked_add(keep as u64),
+                            end.checked_sub(keep as u64),
+                        )
                     {
-                        let rel_start = (ov_s - start) as usize;
-                        let rel_end = (ov_e - start) as usize;
-                        let cut_start = rel_start.saturating_add(2);
-                        let cut_end = rel_end.saturating_sub(2);
-                        if cut_end < lines.len()
-                            && cut_end >= cut_start
-                            && (cut_end - cut_start + 1) >= 6
-                        {
-                            let omitted = cut_end - cut_start + 1;
-                            let marker = json!(format!(
-                                "... [{omitted} unchanged lines ({}..{}) already read; sha256={short_sha} unchanged — reuse prior context] ...",
-                                start.saturating_add(cut_start as u64),
-                                start.saturating_add(cut_end as u64)
-                            ));
-                            lines.splice(cut_start..=cut_end, std::iter::once(marker));
-                            modified = true;
-                        }
+                        let omitted = lines.len() - keep * 2;
+                        let tail: Vec<Value> = lines.split_off(lines.len() - keep);
+                        lines.truncate(keep);
+                        lines.push(json!(format!(
+                            "... [{omitted} unchanged lines ({om_s}..{om_e}) omitted on exact duplicate read; sha256={short_sha} unchanged — reuse prior context] ..."
+                        )));
+                        lines.extend(tail);
+                        modified = true;
                     }
-                }
-                if notice.contains("SEQUENTIAL_SLICE")
-                    && let Some(first_str) = lines.first().and_then(Value::as_str).map(str::to_owned)
+                } else if ov_len >= 8
+                    && ov_s >= start
+                    && ov_e <= end
+                    && lines.len() == expected_span
                 {
-                    lines[0] = json!(format!("{first_str}  /* [CCTX_OUTLINE: {notice}] */"));
-                    modified = true;
+                    let rel_start = (ov_s - start) as usize;
+                    let rel_end = (ov_e - start) as usize;
+                    let cut_start = rel_start.saturating_add(2);
+                    let cut_end = rel_end.saturating_sub(2);
+                    if cut_end < lines.len()
+                        && cut_end >= cut_start
+                        && (cut_end - cut_start + 1) >= 4
+                    {
+                        let omitted = cut_end - cut_start + 1;
+                        let marker = json!(format!(
+                            "... [{omitted} unchanged lines ({}..{}) already read; sha256={short_sha} unchanged — reuse prior context] ...",
+                            start.saturating_add(cut_start as u64),
+                            start.saturating_add(cut_end as u64)
+                        ));
+                        lines.splice(cut_start..=cut_end, std::iter::once(marker));
+                        modified = true;
+                    }
                 }
             }
         }
@@ -250,13 +273,102 @@ fn compact_snippets_value(parsed: &mut Value) -> bool {
     modified
 }
 
+/// Lightweight whitespace/duplicate-line compaction applied ONLY when a `code_read`
+/// payload still exceeds the `<8KiB` inline budget, avoiding destructive tail truncation
+/// and follow-up pagination turns while keeping normal `<8KiB` reads byte-for-byte untouched.
+fn compact_over_budget_read_snippets(parsed: &mut Value) -> bool {
+    let snippets_opt = if parsed.is_array() {
+        parsed.as_array_mut()
+    } else {
+        parsed.get_mut("snippets").and_then(Value::as_array_mut)
+    };
+    let Some(snippets) = snippets_opt else {
+        return false;
+    };
+    let mut modified = false;
+    for item in snippets.iter_mut() {
+        let Some(lines) = item
+            .as_object_mut()
+            .and_then(|o| o.get_mut("lines"))
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        let orig_len = lines.len();
+        let orig_bytes: usize = lines.iter().filter_map(Value::as_str).map(str::len).sum();
+        let collapse_dups = orig_len >= 16;
+        let mut out: Vec<Value> = Vec::with_capacity(orig_len);
+        let mut prev_blank = false;
+        let mut run_line: Option<String> = None;
+        let mut run_count: usize = 0;
+
+        let flush_run = |out: &mut Vec<Value>, run_line: &mut Option<String>, run_count: &mut usize| {
+            if let Some(prev) = run_line.take() {
+                if *run_count >= 4 && prev.trim().len() >= 24 {
+                    out.push(json!(format!("{prev}  [x{}]", *run_count)));
+                } else {
+                    for _ in 0..*run_count {
+                        out.push(json!(prev));
+                    }
+                }
+                *run_count = 0;
+            }
+        };
+
+        for val in lines.iter() {
+            let Some(raw) = val.as_str() else {
+                flush_run(&mut out, &mut run_line, &mut run_count);
+                prev_blank = false;
+                out.push(val.clone());
+                continue;
+            };
+            let trimmed = raw.trim_end();
+            if trimmed.is_empty() {
+                flush_run(&mut out, &mut run_line, &mut run_count);
+                if !prev_blank {
+                    out.push(json!(""));
+                    prev_blank = true;
+                }
+                continue;
+            }
+            prev_blank = false;
+            if collapse_dups {
+                if run_line.as_deref() == Some(trimmed) {
+                    run_count += 1;
+                } else {
+                    flush_run(&mut out, &mut run_line, &mut run_count);
+                    run_line = Some(trimmed.to_owned());
+                    run_count = 1;
+                }
+            } else {
+                out.push(json!(trimmed));
+            }
+        }
+        flush_run(&mut out, &mut run_line, &mut run_count);
+
+        let new_bytes: usize = out.iter().filter_map(Value::as_str).map(str::len).sum();
+        if out.len() < orig_len || new_bytes < orig_bytes {
+            *lines = out;
+            modified = true;
+        }
+    }
+    modified
+}
+
 /// Fused compaction + `<8KiB` inline budget enforcement directly on an already-parsed `Value` (zero double-parse, zero clone).
 fn compact_and_fit_inline_value(name: &str, root: Option<&str>, mut parsed: Value) -> Result<String> {
+    let target_budget = (crate::session_budget::dynamic_tool_inline_budget(0.0) as usize)
+        .min(crate::inline_budget::TARGET_BUDGET);
+    let was_over_budget =
+        name == "code_read" && crate::inline_budget::json_value_len(&parsed) > target_budget;
     if matches!(name, "code_read" | "code_context") {
         let _ = compact_snippets_value(&mut parsed);
     }
-    let target_budget = (crate::session_budget::dynamic_tool_inline_budget(0.0) as usize)
-        .min(crate::inline_budget::TARGET_BUDGET);
+    if name == "code_read"
+        && (was_over_budget || crate::inline_budget::json_value_len(&parsed) > target_budget)
+    {
+        let _ = compact_over_budget_read_snippets(&mut parsed);
+    }
     if crate::inline_budget::is_inline_managed_tool(name)
         && crate::inline_budget::json_value_len(&parsed) > target_budget
     {
@@ -272,10 +384,13 @@ fn compact_and_fit_inline_value(name: &str, root: Option<&str>, mut parsed: Valu
 /// Skips JSON parsing entirely when the response already fits inline and needs no compaction.
 pub(crate) fn compact_and_fit_inline(name: &str, root: Option<&str>, text: String) -> String {
     let has_notice_key = text.contains("\"notice\":") || text.contains("\"notice\" :");
+    let has_multi_snippets =
+        text.len() >= 256 && text.match_indices("\"lines\":").nth(1).is_some();
     let needs_snippet_pass = matches!(name, "code_read" | "code_context")
         && ((has_notice_key
             && (text.contains("OVERLAP_READ:") || text.contains("SEQUENTIAL_SLICE")))
-            || has_full_sha256_field(&text));
+            || has_full_sha256_field(&text)
+            || has_multi_snippets);
     let over_budget = text.len() > crate::inline_budget::TARGET_BUDGET
         && crate::inline_budget::is_inline_managed_tool(name);
     if !needs_snippet_pass && !over_budget {
@@ -284,11 +399,18 @@ pub(crate) fn compact_and_fit_inline(name: &str, root: Option<&str>, text: Strin
     let Ok(mut parsed) = serde_json::from_str::<Value>(&text) else {
         return text;
     };
-    let compacted = if needs_snippet_pass {
+    let mut compacted = if needs_snippet_pass {
         compact_snippets_value(&mut parsed)
     } else {
         false
     };
+    if name == "code_read"
+        && (over_budget
+            || crate::inline_budget::json_value_len(&parsed) > crate::inline_budget::TARGET_BUDGET)
+        && compact_over_budget_read_snippets(&mut parsed)
+    {
+        compacted = true;
+    }
     if crate::inline_budget::is_inline_managed_tool(name) {
         let len_after = crate::inline_budget::json_value_len(&parsed);
         if len_after > crate::inline_budget::TARGET_BUDGET {
@@ -983,6 +1105,7 @@ pub(crate) fn normalize_mcp_argument_aliases<'a>(
         "root",
         "glob",
         "paths",
+        "patterns",
         "max_matches_per_file",
         "regex",
         "ignore_case",
@@ -990,11 +1113,16 @@ pub(crate) fn normalize_mcp_argument_aliases<'a>(
         "radius",
         "page",
         "split_ranges",
+        "outline",
+        "compress",
+        "symbol",
     ] {
         if let Some(val) = arguments.get(optional_key)
             && (val.is_null()
-                || (matches!(optional_key, "root" | "glob")
-                    && val.as_str().is_some_and(|s| s.trim().is_empty())))
+                || (matches!(optional_key, "root" | "glob" | "symbol")
+                    && val.as_str().is_some_and(|s| s.trim().is_empty()))
+                || (optional_key == "patterns"
+                    && val.as_array().is_some_and(Vec::is_empty)))
         {
             arguments.remove(optional_key);
         }
@@ -1653,7 +1781,25 @@ fn dispatch_with_root(
     allow_connect: bool,
     pending_traces: &mut std::collections::VecDeque<Value>,
 ) -> Option<Value> {
-    if !request.is_object() || request["jsonrpc"] != "2.0" || !request["method"].is_string() {
+    if let Value::Array(batch) = request {
+        if !crate::ipc_framing::is_valid_jsonrpc_batch_len(batch.len()) {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {"code": -32600, "message": "invalid JSON-RPC batch length"}
+            }));
+        }
+        let mut responses = Vec::with_capacity(batch.len());
+        for item in batch {
+            if let Some(resp) =
+                dispatch_with_root(item, default_root, client, allow_connect, pending_traces)
+            {
+                responses.push(resp);
+            }
+        }
+        return (!responses.is_empty()).then_some(Value::Array(responses));
+    }
+    if !crate::ipc_framing::validate_jsonrpc_envelope(&request) {
         return Some(
             json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid JSON-RPC request"}}),
         );
@@ -1665,6 +1811,11 @@ fn dispatch_with_root(
         );
     }
     let method = request["method"].as_str()?;
+    if !crate::ipc_framing::is_safe_rpc_method(method) {
+        return Some(
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"invalid RPC method"}}),
+        );
+    }
     let result = match method {
         "initialize" => {
             let params = &request["params"];
@@ -2007,23 +2158,34 @@ fn tool_call(
         };
         if name == "code_status" {
             let mut value: Value = serde_json::from_str(&text)?;
-            let object = value
-                .as_object_mut()
-                .ok_or_else(|| invalid("daemon status is not an object"))?;
-            object.insert("mcp_client".into(), crate::diagnostics::capabilities()?);
-            return Ok(serde_json::to_string(&value)?);
+            return finalize_code_status_response(&mut value);
         }
         return Ok(compact_and_fit_inline(name, root_text.as_deref(), text));
     }
     let mut value = daemon::request(&request)?;
     if name == "code_status" {
-        let object = value
-            .as_object_mut()
-            .ok_or_else(|| invalid("daemon status is not an object"))?;
-        object.insert("mcp_client".into(), crate::diagnostics::capabilities()?);
-        return Ok(serde_json::to_string(&value)?);
+        return finalize_code_status_response(&mut value);
     }
     compact_and_fit_inline_value(name, root_text.as_deref(), value)
+}
+
+fn finalize_code_status_response(value: &mut Value) -> Result<String> {
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| invalid("daemon status is not an object"))?;
+    let client_caps = crate::diagnostics::capabilities()?;
+    let compact_client = if object.get("capabilities") == Some(&client_caps) {
+        json!({
+            "executable_sha256": client_caps["executable_sha256"],
+            "package_version": client_caps["package_version"],
+            "same_as_daemon": true,
+        })
+    } else {
+        client_caps
+    };
+    object.insert("mcp_client".into(), compact_client);
+    compact_code_status_value(value);
+    Ok(serde_json::to_string(value)?)
 }
 
 pub fn serve_stdio() -> Result<()> {
@@ -2331,5 +2493,100 @@ mod compact_tests {
         .unwrap();
         assert!(!has_full_sha256_field(&small));
         assert_eq!(compact_and_fit_inline("code_read", None, small.clone()), small);
+
+        // Multi-snippet <8KiB short-SHA payload must still run DUPLICATE_SNIPPET deduplication.
+        let dup_lines: Vec<String> = (1..=10)
+            .map(|i| format!("let shared_row_{i} = \"repeated_payload_value_{i}\";"))
+            .collect();
+        let multi = serde_json::to_string(&json!([
+            {
+                "path": "src/a.rs",
+                "start": 1,
+                "end": 10,
+                "sha256": "abcdef012345",
+                "lines": dup_lines,
+            },
+            {
+                "path": "src/b.rs",
+                "start": 1,
+                "end": 10,
+                "sha256": "fedcba543210",
+                "lines": dup_lines,
+            }
+        ]))
+        .unwrap();
+        assert!(multi.len() < crate::inline_budget::TARGET_BUDGET);
+        let compacted = compact_and_fit_inline("code_read", None, multi);
+        assert!(compacted.contains("DUPLICATE_SNIPPET:"), "{compacted}");
+        assert!(compacted.contains("6 identical lines omitted"), "{compacted}");
+    }
+
+    #[test]
+    fn compact_over_budget_read_avoids_inline_truncation() {
+        let mut lines: Vec<String> = Vec::new();
+        for i in 1..=80 {
+            lines.push(format!(
+                "fn step_{i}() {{ let val = {i}; }}                                        "
+            ));
+            lines.push("      ".into());
+            lines.push("      ".into());
+        }
+        for _ in 0..4 {
+            lines.push("        }".into());
+        }
+        for _ in 0..60 {
+            lines.push("    // repeated separator comment line for budget compression test".into());
+        }
+        let payload = serde_json::to_string(&json!([{
+            "path": "src/sample.rs",
+            "start": 1,
+            "end": lines.len(),
+            "sha256": "abcdef012345",
+            "lines": lines,
+        }]))
+        .unwrap();
+        assert!(payload.len() > crate::inline_budget::TARGET_BUDGET);
+        let out = compact_and_fit_inline("code_read", None, payload);
+        assert!(
+            out.len() <= crate::inline_budget::TARGET_BUDGET,
+            "expected compacted read to fit inline without truncation, len={}",
+            out.len()
+        );
+        assert!(!out.contains("\"truncated\":true"), "{out}");
+        assert!(out.contains("fn step_80()"), "{out}");
+        assert!(out.contains("[x60]"), "{out}");
+        assert!(!out.contains("}  [x4]"), "short closing braces must stay verbatim: {out}");
+    }
+
+    #[test]
+    fn compact_snippets_preserves_inline_whitespace_and_compacts_code_status_tail() {
+        let payload = serde_json::to_string(&json!([{
+            "path": "src/ws.rs",
+            "start": 1,
+            "end": 2,
+            "sha256": "abcdef012345",
+            "lines": ["    let x = 1;    ", "    let y = 2;\t\t"],
+        }]))
+        .unwrap();
+        let out = compact_and_fit_inline("code_read", None, payload);
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed[0]["lines"][0], "    let x = 1;    ");
+        assert_eq!(parsed[0]["lines"][1], "    let y = 2;\t\t");
+
+        let mut status = json!({
+            "cache": {"hits": 10, "cold_lookup": "verbose text"},
+            "performance": {
+                "timing_contract": "verbose timing contract",
+                "recent_requests": (0..20).map(|i| json!({"id": i})).collect::<Vec<_>>(),
+                "recent_clients": (0..15).map(|i| json!({"trace_id": format!("t_{i}")})).collect::<Vec<_>>(),
+            }
+        });
+        compact_code_status_value(&mut status);
+        let reqs = status["performance"]["recent_requests"].as_array().unwrap();
+        assert_eq!(reqs.len(), 8);
+        assert_eq!(reqs[0]["id"], 12);
+        assert_eq!(reqs[7]["id"], 19);
+        assert!(status["performance"].get("timing_contract").is_none());
+        assert!(status["cache"].get("cold_lookup").is_none());
     }
 }

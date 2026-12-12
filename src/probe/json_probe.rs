@@ -13,6 +13,8 @@ use std::path::Path;
 
 const MAX_JSON_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_JSONL_LINES: usize = 500_000;
+const MAX_SELECTOR_STEPS: usize = 32;
+const MAX_EVAL_NODES: usize = 100_000;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct JsonSummary {
@@ -114,6 +116,12 @@ fn parse_selector_path(raw: &str) -> Result<Vec<PathStep>> {
             i = end;
         }
     }
+    if steps.len() > MAX_SELECTOR_STEPS {
+        return Err(invalid(format!(
+            "selector path exceeds maximum depth of {MAX_SELECTOR_STEPS} steps"
+        ))
+        .into());
+    }
     Ok(steps)
 }
 
@@ -122,6 +130,10 @@ fn evaluate_steps<'a>(roots: Vec<&'a Value>, steps: &[PathStep]) -> Vec<&'a Valu
     for step in steps {
         let mut next = Vec::new();
         for val in current {
+            if next.len() >= MAX_EVAL_NODES {
+                break;
+            }
+            let rem = MAX_EVAL_NODES - next.len();
             match step {
                 PathStep::Key(k) => {
                     if let Value::Object(map) = val
@@ -142,13 +154,13 @@ fn evaluate_steps<'a>(roots: Vec<&'a Value>, steps: &[PathStep]) -> Vec<&'a Valu
                         let s = (*start).min(arr.len());
                         let e = end.unwrap_or(arr.len()).min(arr.len());
                         if s < e {
-                            next.extend(arr[s..e].iter());
+                            next.extend(arr[s..e].iter().take(rem));
                         }
                     }
                 }
                 PathStep::IterAll => match val {
-                    Value::Array(arr) => next.extend(arr.iter()),
-                    Value::Object(map) => next.extend(map.values()),
+                    Value::Array(arr) => next.extend(arr.iter().take(rem)),
+                    Value::Object(map) => next.extend(map.values().take(rem)),
                     _ => {}
                 },
             }

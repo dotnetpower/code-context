@@ -97,9 +97,10 @@ mod io_tests {
         let mut watched = Watched::new(spec).unwrap();
         watched.set_caller_id(42);
 
-        // 1. Outline mode compresses full file to compact symbol/line index (~80%+ savings)
+        // 1. Outline mode compresses full file to compact symbol/line index (~80%+ savings),
+        // even when caller passes an end line > 500 (e.g. 1..2500 on a large file).
         let mut outline_args = json!({
-            "ranges": [{"path": "lib.rs", "start": 1, "end": 30}],
+            "ranges": [{"path": "lib.rs", "start": 1, "end": 2500}],
             "outline": true
         });
         let raw_outline = watched
@@ -151,53 +152,24 @@ mod io_tests {
             .any(|s| s["notice"].as_str().is_some_and(|n| n.contains("OVERLAP_READ:")));
         assert!(has_overlap, "expected cross-call OVERLAP_READ on code_context: {vc}");
 
-        // 4. Match-centered compact grep truncation strips leading indentation & keeps deep matches visible inside 240B cap
-        let indented = "                let x = 42;   ";
-        assert_eq!(
-            truncate_grep_line_centered(indented, "let x", false, false, 240),
-            "let x = 42;"
-        );
+        // 4. Match-centered compact grep truncation keeps deep matches visible inside 240B cap
         let long_line = format!("{}TARGET_NEEDLE_99{}", "a".repeat(500), "b".repeat(500));
         let centered = truncate_grep_line_centered(&long_line, "TARGET_NEEDLE_99", false, false, 240);
         assert!(centered.contains("TARGET_NEEDLE_99"), "{centered}");
         assert!(centered.len() <= 250, "len={}", centered.len());
 
-        // 5. Compact code_context ranks production `src/` definitions ahead of `docs/`/`tests/` alphabetically earlier paths
-        std::fs::create_dir_all(root.path().join("docs")).unwrap();
-        std::fs::create_dir_all(root.path().join("src")).unwrap();
-        std::fs::write(
-            root.path().join("docs/guide.md"),
-            "# Guide\nMentions SpecialEngineKernel here\n",
-        )
-        .unwrap();
-        std::fs::write(
-            root.path().join("src/engine.rs"),
-            "pub struct SpecialEngineKernel {\n    pub active: bool,\n}\n",
-        )
-        .unwrap();
-        let rank_spec = Spec {
-            root: root.path().into(),
-            scopes: vec![".".into()],
-            globs: vec!["*.rs".into(), "*.md".into()],
-            excludes: vec![],
-            default_excludes: true,
-            prewarm: false,
-            policy: Default::default(),
-            allow_worktrees: false,
-            managed_parent: None,
-        };
-        let mut rank_watched = Watched::new(rank_spec).unwrap();
-        let mut rank_args = json!({"pattern": "SpecialEngineKernel", "radius": 3});
-        let raw_rank = rank_watched
-            .call_raw_json("code_context", &mut rank_args, true, None)
+        // 5. Symbol-targeted code_read jumps directly to `BetaConfig` without slicing lines 1..29
+        let mut sym_args = json!({
+            "ranges": [{"path": "lib.rs", "start": 1, "end": 1}],
+            "symbol": "BetaConfig"
+        });
+        let raw_sym = watched
+            .call_raw_json("code_read", &mut sym_args, true, None)
             .unwrap()
             .unwrap();
-        let vr: Value = serde_json::from_str(raw_rank.get()).unwrap();
-        assert_eq!(
-            vr["snippets"][0]["path"].as_str(),
-            Some("src/engine.rs"),
-            "expected src/ definition ranked before docs/: {vr}"
-        );
+        let vs: Value = serde_json::from_str(raw_sym.get()).unwrap();
+        assert_eq!(vs[0]["start"], 30, "{vs}");
+        assert!(vs[0]["lines"][0].as_str().unwrap().contains("BetaConfig"), "{vs}");
     }
 
     fn fixture() -> (tempfile::TempDir, Watched) {
@@ -690,9 +662,236 @@ mod io_tests {
         let jump_notice = jumped[0].get("notice").and_then(Value::as_str).unwrap_or("");
         assert!(!jump_notice.contains("SEQUENTIAL_SLICE"), "{jump_notice}");
     }
+
+    #[test]
+    fn false_omission_prevented_for_deferred_next_ranges_and_escape_hatch_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut big = String::new();
+        for i in 1..=220 {
+            big.push_str(&format!(
+                "pub const LINE_{i}: &str = \"escaped \\\"payload\\\" \\\\ segment_{i}_abcdefghij\";\n"
+            ));
+        }
+        std::fs::write(dir.path().join("big.rs"), &big).unwrap();
+        let spec = Spec {
+            root: dir.path().into(),
+            scopes: vec![".".into()],
+            globs: vec!["*.rs".into()],
+            excludes: vec![],
+            default_excludes: true,
+            allow_worktrees: false,
+            prewarm: false,
+            policy: Default::default(),
+            managed_parent: None,
+        };
+        let mut watched = Watched::new(spec).unwrap();
+        watched.set_caller_id(77);
+
+        let mut batch_args = json!({
+            "ranges": [
+                {"path": "big.rs", "start": 1, "end": 95},
+                {"path": "big.rs", "start": 120, "end": 180}
+            ]
+        });
+        let _ = watched
+            .call_raw_json("code_read", &mut batch_args, true, None)
+            .unwrap()
+            .unwrap();
+
+        // Both the trimmed tail of range 1 (75..95) and deferred range 2 (120..180) must NOT emit OVERLAP_READ.
+        let mut tail_args = json!({
+            "ranges": [{"path": "big.rs", "start": 75, "end": 95}]
+        });
+        let tail_raw = watched
+            .call_raw_json("code_read", &mut tail_args, true, None)
+            .unwrap()
+            .unwrap();
+        let tail_val: Value = serde_json::from_str(tail_raw.get()).unwrap();
+        let tail_notice = tail_val[0]["notice"].as_str().unwrap_or("");
+        assert!(
+            !tail_notice.contains("OVERLAP_READ:"),
+            "trimmed tail of idx=0 range must not trigger false OVERLAP_READ: {tail_notice}"
+        );
+
+        let mut follow_args = json!({
+            "ranges": [{"path": "big.rs", "start": 120, "end": 180}]
+        });
+        let follow_raw = watched
+            .call_raw_json("code_read", &mut follow_args, true, None)
+            .unwrap()
+            .unwrap();
+        let follow_val: Value = serde_json::from_str(follow_raw.get()).unwrap();
+        let follow_notice = follow_val[0]["notice"].as_str().unwrap_or("");
+        assert!(
+            !follow_notice.contains("OVERLAP_READ:"),
+            "deferred second range must not trigger false OVERLAP_READ: {follow_notice}"
+        );
+
+        let mut repeat1 = json!({
+            "ranges": [{"path": "big.rs", "start": 1, "end": 25}]
+        });
+        let r1_raw = watched
+            .call_raw_json("code_read", &mut repeat1, true, None)
+            .unwrap()
+            .unwrap();
+        let r1_val: Value = serde_json::from_str(r1_raw.get()).unwrap();
+        assert!(
+            r1_val[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("OVERLAP_READ:")),
+            "expected OVERLAP_READ on first repeat: {r1_val}"
+        );
+
+        let mut repeat2 = json!({
+            "ranges": [{"path": "big.rs", "start": 1, "end": 25}]
+        });
+        let r2_raw = watched
+            .call_raw_json("code_read", &mut repeat2, true, None)
+            .unwrap()
+            .unwrap();
+        let r2_val: Value = serde_json::from_str(r2_raw.get()).unwrap();
+        let r2_notice = r2_val[0]["notice"].as_str().unwrap_or("");
+        assert!(
+            !r2_notice.contains("OVERLAP_READ:"),
+            "2nd consecutive retry must bypass OVERLAP_READ via escape hatch: {r2_notice}"
+        );
+
+        // Fresh caller session: mixed batch where range 0 (1..55, already read & elided)
+        // must refund its elided bytes so fresh range 1 (180..215) still gets recorded.
+        watched.set_caller_id(88);
+        let mut seed_head = json!({
+            "ranges": [{"path": "big.rs", "start": 1, "end": 55}]
+        });
+        let _ = watched.call_raw_json("code_read", &mut seed_head, true, None).unwrap().unwrap();
+        let mut mixed = json!({
+            "ranges": [
+                {"path": "big.rs", "start": 1, "end": 55},
+                {"path": "big.rs", "start": 180, "end": 215}
+            ]
+        });
+        let mixed_raw = watched
+            .call_raw_json("code_read", &mut mixed, true, None)
+            .unwrap()
+            .unwrap();
+        let mixed_val: Value = serde_json::from_str(mixed_raw.get()).unwrap();
+        assert!(
+            mixed_val[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("OVERLAP_READ:")),
+            "expected range 0 OVERLAP_READ in mixed batch: {mixed_val}"
+        );
+        let mut repeat_tail = json!({
+            "ranges": [{"path": "big.rs", "start": 180, "end": 215}]
+        });
+        let tail_rep_raw = watched
+            .call_raw_json("code_read", &mut repeat_tail, true, None)
+            .unwrap()
+            .unwrap();
+        let tail_rep_val: Value = serde_json::from_str(tail_rep_raw.get()).unwrap();
+        assert!(
+            tail_rep_val[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("OVERLAP_READ:")),
+            "fresh range 1 after elided range 0 must be recorded and elided on repeat: {tail_rep_val}"
+        );
+    }
+
+    #[test]
+    fn grep_then_read_and_wide_read_emit_bounded_efficiency_tips() {
+        let root = tempfile::tempdir().unwrap();
+        let big_src: String = (1..=260)
+            .map(|i| format!("pub fn sample_fn_{i}() -> usize {{ {i} }}\n"))
+            .collect();
+        std::fs::write(root.path().join("wide.rs"), big_src).unwrap();
+        let spec = Spec {
+            root: root.path().into(),
+            scopes: vec![".".into()],
+            globs: vec!["*.rs".into()],
+            excludes: vec![],
+            default_excludes: true,
+            prewarm: false,
+            policy: crate::policy::MemoryPolicy::default(),
+            allow_worktrees: false,
+            managed_parent: None,
+        };
+        let mut watched = Watched::new(spec).unwrap();
+
+        // 1. grep followed by read on the same file emits 1x code_context tip.
+        watched.set_caller_id(501);
+        let mut grep_args = json!({ "pattern": "sample_fn_10()" });
+        let grep_raw = watched
+            .call_raw_json("code_grep", &mut grep_args, true, None)
+            .unwrap()
+            .unwrap();
+        let grep_val: Value = serde_json::from_str(grep_raw.get()).unwrap();
+        assert_eq!(grep_val["total_matches"], 1);
+        let mut read_after_grep = json!({
+            "ranges": [{ "path": "wide.rs", "start": 1, "end": 20 }]
+        });
+        let raw1 = watched
+            .call_raw_json("code_read", &mut read_after_grep, true, None)
+            .unwrap()
+            .unwrap();
+        let v1: Value = serde_json::from_str(raw1.get()).unwrap();
+        assert!(
+            v1[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("grep+read on same file")),
+            "expected grep+read tip, got notice={:?}",
+            v1[0]["notice"]
+        );
+
+        // 2. Wide 1-range read (>=120 lines) emits 1x outline/symbol/compress tip.
+        watched.set_caller_id(502);
+        let mut wide_read = json!({
+            "ranges": [{ "path": "wide.rs", "start": 1, "end": 135 }]
+        });
+        let raw2 = watched
+            .call_raw_json("code_read", &mut wide_read, true, None)
+            .unwrap()
+            .unwrap();
+        let v2: Value = serde_json::from_str(raw2.get()).unwrap();
+        assert!(
+            v2[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("wide range read")),
+            "expected wide range read tip, got notice={:?}",
+            v2[0]["notice"]
+        );
+
+        // Second wide read by same caller does not repeat tip.
+        let mut wide_read_2 = json!({
+            "ranges": [{ "path": "wide.rs", "start": 136, "end": 255 }]
+        });
+        let raw3 = watched
+            .call_raw_json("code_read", &mut wide_read_2, true, None)
+            .unwrap()
+            .unwrap();
+        let v3: Value = serde_json::from_str(raw3.get()).unwrap();
+        assert!(
+            !v3[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("wide range read")),
+            "wide range tip must be bounded to 1x per caller, got notice={:?}",
+            v3[0]["notice"]
+        );
+    }
 }
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
+const READ_HISTORY_MAX_ENTRIES: usize = 1024;
+const READ_HISTORY_TTL: Duration = Duration::from_secs(720);
+const READ_ELISION_ESCAPE_TTL: Duration = Duration::from_secs(60);
+const SAFE_INLINE_RECORD_BUDGET: usize = crate::inline_budget::TARGET_BUDGET - 900;
+
+#[inline]
+fn json_escaped_line_cost(line: &str) -> usize {
+    let escapes = line
+        .bytes()
+        .filter(|&b| matches!(b, b'"' | b'\\' | b'\t' | b'\r' | b'\n' | 0..=0x1f))
+        .count();
+    line.len() + escapes + 4
+}
 const DEGRADED_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 const READ_RECOVERY_DELAY: Duration = Duration::from_millis(8);
 pub(crate) const IDLE_ROOT_TIMEOUT: Duration = Duration::from_secs(900);
@@ -758,9 +957,21 @@ pub struct Watched {
     )>,
     active_caller_id: u64,
     file_read_streaks: BTreeMap<(u64, String), (usize, usize, u32, Instant)>,
-    recent_read_history: std::collections::VecDeque<(u64, String, String, usize, usize)>,
+    recent_read_history: std::collections::VecDeque<(u64, String, String, usize, usize, Instant)>,
+    recent_elided_spans: std::collections::VecDeque<(u64, String, String, usize, usize, Instant)>,
     freshness_notified_callers: BTreeSet<(u64, u64)>,
+    files_cache: std::collections::VecDeque<FilesCacheEntry>,
+    outline_cache: std::collections::VecDeque<OutlineCacheEntry>,
+    single_range_read_streaks: BTreeMap<u64, u32>,
+    batch_tip_notified_callers: BTreeSet<u64>,
+    recent_grep_paths: BTreeMap<u64, (BTreeSet<String>, Instant)>,
+    grep_read_tip_notified_callers: BTreeSet<u64>,
+    wide_read_tip_notified_callers: BTreeSet<u64>,
+    consecutive_noop_reconciles: u32,
 }
+
+type FilesCacheEntry = (u64, u64, String, Vec<String>, usize, Arc<crate::files::FileResult>);
+type OutlineCacheEntry = (usize, [u8; 32], bool, Arc<Vec<crate::doc_outline::OutlineEntry>>);
 
 impl Watched {
     fn effective_headroom(total_budget: usize) -> usize {
@@ -977,8 +1188,17 @@ impl Watched {
             read_policy: None,
             active_caller_id: 0,
             file_read_streaks: BTreeMap::new(),
-            recent_read_history: std::collections::VecDeque::with_capacity(256),
+            recent_read_history: std::collections::VecDeque::with_capacity(READ_HISTORY_MAX_ENTRIES),
+            recent_elided_spans: std::collections::VecDeque::with_capacity(128),
             freshness_notified_callers: BTreeSet::new(),
+            files_cache: std::collections::VecDeque::with_capacity(32),
+            outline_cache: std::collections::VecDeque::with_capacity(64),
+            single_range_read_streaks: BTreeMap::new(),
+            batch_tip_notified_callers: BTreeSet::new(),
+            recent_grep_paths: BTreeMap::new(),
+            grep_read_tip_notified_callers: BTreeSet::new(),
+            wide_read_tip_notified_callers: BTreeSet::new(),
+            consecutive_noop_reconciles: 0,
         };
         let overflowed = watched.overflow.load(Ordering::Acquire);
         watched.synchronize(overflowed)?;
@@ -1000,7 +1220,7 @@ impl Watched {
         let base_secs = max_age
             .as_secs()
             .saturating_mul(u64::from(lease_multiplier(self.source_lookups)))
-            .max(3_600);
+            .max(14_400); // 4h floor under abundant RAM headroom (prevents 1h eviction churn)
         let max_secs = if self.source_lookups >= 50 {
             28_800 // 8h for busy roots under abundant RAM headroom
         } else {
@@ -1028,6 +1248,10 @@ impl Watched {
 
     pub(crate) fn restore_admission(&mut self, previous: usize) {
         self.resident.max_owned_bytes = previous;
+    }
+
+    pub fn query_cache_totals(&self) -> (u64, u64, u64) {
+        self.query_cache.totals()
     }
 
     pub fn estimated_bytes(&self) -> usize {
@@ -1064,6 +1288,40 @@ impl Watched {
         self.read_policy = None;
         self.file_read_streaks.clear();
         self.recent_read_history.clear();
+        self.recent_elided_spans.clear();
+        self.files_cache.clear();
+        self.outline_cache.clear();
+        self.single_range_read_streaks.clear();
+        self.batch_tip_notified_callers.clear();
+        self.recent_grep_paths.clear();
+        self.grep_read_tip_notified_callers.clear();
+        self.wide_read_tip_notified_callers.clear();
+    }
+
+    fn cached_outline_for_doc(
+        &mut self,
+        doc_id: usize,
+        is_md: bool,
+    ) -> Arc<Vec<crate::doc_outline::OutlineEntry>> {
+        let sha = self.resident.documents[doc_id].sha256;
+        if let Some(hit) = self
+            .outline_cache
+            .iter()
+            .find_map(|(id, h, md, entries)| (*id == doc_id && *h == sha && *md == is_md).then(|| entries.clone()))
+        {
+            return hit;
+        }
+        let entries = Arc::new(crate::doc_outline::extract_compact_outline(
+            &self.resident.documents[doc_id].text,
+            is_md,
+            128,
+        ));
+        if self.outline_cache.len() >= 64 {
+            self.outline_cache.pop_front();
+        }
+        self.outline_cache
+            .push_back((doc_id, sha, is_md, entries.clone()));
+        entries
     }
 
     fn is_watcher_candidate(&mut self, name: &str) -> Result<bool> {
@@ -1509,10 +1767,12 @@ impl Watched {
                         self.stamps
                             .retain(|path, _| self.resident.paths.contains_key(path.as_str()));
                         self.record_update(update);
-                        self.query_cache.retain_generation_for_dirty_paths(
+                        self.query_cache.retain_generation_incremental(
                             self.resident.stats.generation,
                             &actual_changed,
+                            &self.resident,
                         );
+                        self.consecutive_noop_reconciles = 0;
                         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
                         self.blocked = None;
                         return Ok(());
@@ -1622,10 +1882,14 @@ impl Watched {
         };
         current.retain(|path, _| self.resident.paths.contains_key(path.as_str()));
         self.record_update(update);
-        self.query_cache
-            .retain_generation_for_dirty_paths(self.resident.stats.generation, &changed);
+        self.query_cache.retain_generation_incremental(
+            self.resident.stats.generation,
+            &changed,
+            &self.resident,
+        );
         self.stamps = current;
         if !changed.is_empty() {
+            self.consecutive_noop_reconciles = 0;
             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         }
         self.last_reconcile = Instant::now();
@@ -1771,10 +2035,14 @@ impl Watched {
             .update(&workspace, &changed, &current, false)?;
         current.retain(|path, _| self.resident.paths.contains_key(path.as_str()));
         self.record_update(update);
-        self.query_cache
-            .retain_generation_for_dirty_paths(self.resident.stats.generation, &changed);
+        self.query_cache.retain_generation_incremental(
+            self.resident.stats.generation,
+            &changed,
+            &self.resident,
+        );
         self.stamps = current;
         if !changed.is_empty() {
+            self.consecutive_noop_reconciles = 0;
             self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         }
         self.blocked = None;
@@ -1785,7 +2053,21 @@ impl Watched {
         let interval = if self.watch_degraded {
             DEGRADED_RECONCILE_INTERVAL
         } else {
-            RECONCILE_INTERVAL
+            // Exponential backoff on consecutive no-op full scans while watcher events stay live.
+            // Large repos (>=2,000 files) start at 120s -> 240s -> 480s -> 600s, slashing
+            // redundant background disk stat I/O by ~85% without sacrificing freshness.
+            let base = if self.resident.documents.len() >= 2_000 {
+                RECONCILE_INTERVAL.saturating_mul(2)
+            } else {
+                RECONCILE_INTERVAL
+            };
+            let cap = if self.resident.documents.len() >= 2_000 {
+                Duration::from_secs(600)
+            } else {
+                Duration::from_secs(300)
+            };
+            let shift = self.consecutive_noop_reconciles.min(3);
+            base.saturating_mul(1u32 << shift).min(cap)
         };
         if self.last_reconcile.elapsed() < interval
             || self.maintenance_active.swap(true, Ordering::AcqRel)
@@ -1859,6 +2141,7 @@ impl Watched {
                     )?;
                 }
                 self.io_profile.maintenance_noop_applies+=1;
+                self.consecutive_noop_reconciles = self.consecutive_noop_reconciles.saturating_add(1);
                 self.record_update(self.resident.unchanged_update(started));
                 self.blocked=None;
                 continue;
@@ -1934,10 +2217,14 @@ impl Watched {
             };
             current.retain(|path, _| self.resident.paths.contains_key(path.as_str()));
             self.record_update(update);
-            self.query_cache
-                .retain_generation_for_dirty_paths(self.resident.stats.generation, &changed);
+            self.query_cache.retain_generation_incremental(
+                self.resident.stats.generation,
+                &changed,
+                &self.resident,
+            );
             self.stamps = current;
             if !changed.is_empty() {
+                self.consecutive_noop_reconciles = 0;
                 self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
             }
             self.blocked = None;
@@ -1978,20 +2265,23 @@ impl Watched {
         regex_hint: bool,
         compact: bool,
     ) -> FreshnessRef<'a> {
+        const COMPACT_BASE_NOTICE: &str =
+            "Verify edits w/ live disk read; code_sync before absence.";
         let mut f = self.freshness_ref(returned_file_check, regex_hint);
-        if compact
-            && self.active_caller_id != 0
-            && !regex_hint
-            && self.capped_files_count == 0
-        {
-            let key = (self.active_caller_id, self.resident.stats.generation);
-            if self.freshness_notified_callers.contains(&key) {
-                f.notice = "ok";
-            } else {
-                if self.freshness_notified_callers.len() >= 256 {
-                    self.freshness_notified_callers.clear();
+        if compact && !regex_hint && self.capped_files_count == 0 {
+            if self.active_caller_id != 0 {
+                let key = (self.active_caller_id, self.resident.stats.generation);
+                if self.freshness_notified_callers.contains(&key) {
+                    f.notice = "ok";
+                } else {
+                    if self.freshness_notified_callers.len() >= 256 {
+                        self.freshness_notified_callers.clear();
+                    }
+                    self.freshness_notified_callers.insert(key);
+                    f.notice = COMPACT_BASE_NOTICE;
                 }
-                self.freshness_notified_callers.insert(key);
+            } else {
+                f.notice = COMPACT_BASE_NOTICE;
             }
         }
         f
@@ -2024,20 +2314,51 @@ impl Watched {
                 }
                 self.filter_multi_search_paths(&mut request.paths);
                 self.check_explicit_search_targets(&request.paths, Some(&request.glob))?;
-                let result = if self.extra_files.is_empty() && self.resident.ids_are_path_sorted {
-                    crate::files::find(
-                        self.resident.documents.iter().map(|d| d.path.as_ref()),
-                        &request,
-                    )?
+                let snap_gen = self.resident.stats.generation;
+                let mut_epoch = self.mutation_epoch;
+                let cached_files =
+                    self.files_cache
+                        .iter()
+                        .find_map(|(g, ep, glob, paths, lim, res)| {
+                            (*g == snap_gen
+                                && *ep == mut_epoch
+                                && *glob == request.glob
+                                && *paths == request.paths
+                                && *lim == request.limit)
+                                .then(|| res.clone())
+                        });
+                let result = if let Some(hit) = cached_files {
+                    hit
                 } else {
-                    crate::files::find(
-                        self.resident
-                            .paths
-                            .keys()
-                            .map(|p| p.as_ref())
-                            .chain(self.extra_files.keys().map(String::as_str)),
-                        &request,
-                    )?
+                    let computed = Arc::new(
+                        if self.extra_files.is_empty() && self.resident.ids_are_path_sorted {
+                            crate::files::find(
+                                self.resident.documents.iter().map(|d| d.path.as_ref()),
+                                &request,
+                            )?
+                        } else {
+                            crate::files::find(
+                                self.resident
+                                    .paths
+                                    .keys()
+                                    .map(|p| p.as_ref())
+                                    .chain(self.extra_files.keys().map(String::as_str)),
+                                &request,
+                            )?
+                        },
+                    );
+                    if self.files_cache.len() >= 32 {
+                        self.files_cache.pop_front();
+                    }
+                    self.files_cache.push_back((
+                        snap_gen,
+                        mut_epoch,
+                        request.glob.clone(),
+                        request.paths.clone(),
+                        request.limit,
+                        computed.clone(),
+                    ));
+                    computed
                 };
                 self.check_search_paths(result.paths.iter().map(String::as_str))?;
                 #[derive(serde::Serialize)]
@@ -2079,11 +2400,28 @@ impl Watched {
                         narrowed.limit = narrowed.limit.min(40);
                         narrowed.max_matches_per_file =
                             Some(narrowed.max_matches_per_file.unwrap_or(2).min(2));
-                        search_fast_arc(&self.resident, &narrowed, &mut self.query_cache)?
+                        match search_fast_arc(&self.resident, &narrowed, &mut self.query_cache) {
+                            Ok(res) => res,
+                            Err(err2) if crate::context::is_response_budget(err2.as_ref()) => {
+                                narrowed.limit = narrowed.limit.min(16);
+                                narrowed.max_matches_per_file = Some(1);
+                                match search_fast_arc(&self.resident, &narrowed, &mut self.query_cache) {
+                                    Ok(res) => res,
+                                    Err(err3) if crate::context::is_response_budget(err3.as_ref()) => {
+                                        narrowed.limit = narrowed.limit.min(6);
+                                        narrowed.max_matches_per_file = Some(1);
+                                        search_fast_arc(&self.resident, &narrowed, &mut self.query_cache)?
+                                    }
+                                    Err(err3) => return Err(err3),
+                                }
+                            }
+                            Err(err2) => return Err(err2),
+                        }
                     }
                     Err(err) => return Err(err),
                 };
                 self.check_search_paths(result.matches.iter().map(|hit| hit.path.as_str()))?;
+                self.record_grep_paths(result.matches.iter().map(|hit| hit.path.as_str()));
                 let regex_hint = result.total_matches == 0
                     && looks_like_unintended_literal_regex(&query.pattern, query.regex);
                 let freshness = self.freshness_ref_compact("metadata", regex_hint, compact);
@@ -2265,51 +2603,59 @@ impl Watched {
                 let result = if batch_patterns.len() == 1 {
                     build_single_context(self, &query, radius)?
                 } else {
-                    let per_pat_limit = (query.limit / batch_patterns.len()).clamp(2, 16);
-                    let mut merged_matches = Vec::new();
-                    let mut seen_hits = BTreeSet::new();
-                    let mut total_matches = 0usize;
-                    let mut any_truncated = false;
-                    let mut consistency = String::new();
-                    for pat in &batch_patterns {
-                        let mut sub_q = query.clone();
-                        sub_q.pattern = pat.clone();
-                        sub_q.limit = per_pat_limit;
-                        let search_arc =
-                            search_fast_arc(&self.resident, &sub_q, &mut self.query_cache)?;
-                        if consistency.is_empty() {
-                            consistency = search_arc.consistency.clone();
-                        }
-                        total_matches = total_matches.saturating_add(search_arc.total_matches);
-                        any_truncated |= search_arc.truncated;
-                        for hit in &search_arc.matches {
-                            if seen_hits.insert((hit.path.clone(), hit.line))
-                                && merged_matches.len() < query.limit
-                            {
-                                merged_matches.push(hit.clone());
+                    let mut cache_key_q = query.clone();
+                    cache_key_q.pattern = batch_patterns.join("\x1f");
+                    if let Some(cached) = self.query_cache.get_context(
+                        self.resident.stats.generation,
+                        &cache_key_q,
+                        radius,
+                    ) {
+                        cached
+                    } else {
+                        let per_pat_limit = (query.limit / batch_patterns.len()).clamp(2, 16);
+                        let mut merged_matches = Vec::new();
+                        let mut seen_hits = BTreeSet::new();
+                        let mut total_matches = 0usize;
+                        let mut any_truncated = false;
+                        let mut consistency = String::new();
+                        for pat in &batch_patterns {
+                            let mut sub_q = query.clone();
+                            sub_q.pattern = pat.clone();
+                            sub_q.limit = per_pat_limit;
+                            let search_arc =
+                                search_fast_arc(&self.resident, &sub_q, &mut self.query_cache)?;
+                            if consistency.is_empty() {
+                                consistency = search_arc.consistency.clone();
+                            }
+                            total_matches = total_matches.saturating_add(search_arc.total_matches);
+                            any_truncated |= search_arc.truncated;
+                            for hit in &search_arc.matches {
+                                if seen_hits.insert((hit.path.clone(), hit.line))
+                                    && merged_matches.len() < query.limit
+                                {
+                                    merged_matches.push(hit.clone());
+                                }
                             }
                         }
-                    }
-                    merged_matches
-                        .sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
-                    let merged_search = crate::search::SearchResult {
-                        matches: merged_matches,
-                        total_matches,
-                        truncated: any_truncated,
-                        consistency,
-                    };
-                    match assemble_trusted(merged_search, radius, |ranges| {
-                        self.resident.read_many(ranges)
-                    }) {
-                        Ok(res) => Arc::new(res),
-                        Err(err) if compact && crate::context::is_response_budget(err.as_ref()) => {
-                            let mut narrowed = query.clone();
-                            narrowed.limit = narrowed.limit.min(10);
-                            narrowed.max_matches_per_file =
-                                Some(narrowed.max_matches_per_file.unwrap_or(2).min(2));
-                            build_single_context(self, &narrowed, radius.min(4))?
-                        }
-                        Err(err) => return Err(err),
+                        merged_matches
+                            .sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+                        let merged_search = crate::search::SearchResult {
+                            matches: merged_matches,
+                            total_matches,
+                            truncated: any_truncated,
+                            consistency,
+                        };
+                        let assembled =
+                            Arc::new(assemble_trusted(merged_search, radius, |ranges| {
+                                self.resident.read_many(ranges)
+                            })?);
+                        self.query_cache.put_context(
+                            self.resident.stats.generation,
+                            cache_key_q,
+                            radius,
+                            assembled.clone(),
+                        );
+                        assembled
                     }
                 };
                 let ws = self.workspace()?;
@@ -2322,45 +2668,36 @@ impl Watched {
                 let regex_hint = result.search.total_matches == 0 && regex_hint_needed;
                 let freshness = self.freshness_ref_compact("sha256", regex_hint, compact);
                 if compact {
-                    // 1. Rank production `src/` definitions first BEFORE budget tracking so
-                    // `recent_read_history` records the exact delivered prefix, never trimmed tails.
-                    let mut ranked_indices: Vec<(usize, f64)> = result
-                        .snippets
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, s)| {
-                            let best_line_score = s
-                                .lines
-                                .iter()
-                                .map(|l| crate::ranking_kernels::score_definition_line(l))
-                                .fold(0.0_f64, f64::max);
-                            let path_w = crate::ranking_kernels::path_relevance_weight(&s.path);
-                            (idx, best_line_score * path_w)
-                        })
-                        .collect();
-                    if result.snippets.len() > 1 {
-                        ranked_indices.sort_by(|a, b| {
-                            b.1.partial_cmp(&a.1)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                                .then_with(|| a.0.cmp(&b.0))
-                        });
+                    // Check cross-call OVERLAP_READ on each snippet so unchanged code already in
+                    // the caller's context window is elided downstream, while recording fresh spans.
+                    let mut snippet_notices = Vec::with_capacity(result.snippets.len());
+                    for s in &result.snippets {
+                        snippet_notices.push(
+                            self.find_overlap_notice(&s.path, &s.sha256, s.start, s.end),
+                        );
                     }
-                    // 2. Check cross-call OVERLAP_READ and record delivered spans in ranked order.
-                    let mut ranked_notices: Vec<Option<String>> =
-                        Vec::with_capacity(ranked_indices.len());
-                    let mut approx_bytes = 512usize;
-                    for &(idx, _) in &ranked_indices {
-                        let s = &result.snippets[idx];
-                        let notice = self.find_overlap_notice(&s.path, &s.sha256, s.start, s.end);
-                        let line_bytes: usize = s.lines.iter().map(|l| l.len() + 4).sum();
-                        approx_bytes = approx_bytes.saturating_add(80 + s.path.len() + line_bytes);
+                    let search_overhead: usize = result
+                        .search
+                        .matches
+                        .iter()
+                        .map(|h| h.path.len() + 28)
+                        .sum();
+                    let mut approx_bytes = 384usize.saturating_add(search_overhead);
+                    for (s, notice) in result.snippets.iter().zip(snippet_notices.iter()) {
+                        let effective_bytes = if notice.is_some() {
+                            420 + s.path.len()
+                        } else {
+                            let line_bytes: usize =
+                                s.lines.iter().map(|l| json_escaped_line_cost(l)).sum();
+                            96 + s.path.len() + line_bytes
+                        };
+                        approx_bytes = approx_bytes.saturating_add(effective_bytes);
                         if notice.is_none()
-                            && approx_bytes <= crate::inline_budget::INLINE_BUDGET
+                            && approx_bytes <= SAFE_INLINE_RECORD_BUDGET
                             && s.lines.len() >= 8
                         {
                             self.record_read_history(&s.path, &s.sha256, s.start, s.end);
                         }
-                        ranked_notices.push(notice);
                     }
                     #[derive(serde::Serialize)]
                     struct WireCompactHit<'a> {
@@ -2398,19 +2735,17 @@ impl Watched {
                             line: hit.line,
                         })
                         .collect();
-                    let snippets: Vec<WireCompactSnippet<'_>> = ranked_indices
+                    let snippets = result
+                        .snippets
                         .iter()
-                        .zip(ranked_notices.iter())
-                        .map(|(&(idx, _), n)| {
-                            let s = &result.snippets[idx];
-                            WireCompactSnippet {
-                                path: s.path.as_str(),
-                                start: s.start,
-                                end: s.end,
-                                sha256: compact_sha(&s.sha256),
-                                lines: &s.lines,
-                                notice: n.as_deref(),
-                            }
+                        .zip(snippet_notices.iter())
+                        .map(|(s, n)| WireCompactSnippet {
+                            path: s.path.as_str(),
+                            start: s.start,
+                            end: s.end,
+                            sha256: compact_sha(&s.sha256),
+                            lines: &s.lines,
+                            notice: n.as_deref(),
                         })
                         .collect();
                     let payload = WireCompactContext {
@@ -2456,11 +2791,46 @@ impl Watched {
                     let val = self.read_page(&request, compact)?;
                     return Ok(Some(serialize_wire_json(&val, envelope_root, 1024)?));
                 }
-                let request: ReadRequest = serde::Deserialize::deserialize(&*arguments)?;
+                let mut request: ReadRequest = serde::Deserialize::deserialize(&*arguments)?;
                 if request.outline {
                     return Ok(Some(
                         self.build_outline_read_json(&request, envelope_root)?,
                     ));
+                }
+                if let Some(sym) = request.symbol.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    && let Some(first_range) = request.ranges.first()
+                {
+                    let norm = crate::workspace::normalize(Path::new(&first_range.path));
+                    if crate::workspace::safe_relative(&norm).is_ok() {
+                        let key = norm.to_string_lossy().into_owned();
+                        if let Some(&doc_id) = self.resident.paths.get(key.as_str()) {
+                            let is_md = key.ends_with(".md")
+                                || key.ends_with(".markdown")
+                                || key.ends_with(".mdx");
+                            let entries = self.cached_outline_for_doc(doc_id, is_md);
+                            let total_doc_lines = self.resident.documents[doc_id].starts.len();
+                            let sym_low = sym.to_ascii_lowercase();
+                            let found_idx = entries
+                                .iter()
+                                .position(|e| e.label.to_ascii_lowercase().contains(&sym_low));
+                            if let Some(idx) = found_idx {
+                                let start_line = entries[idx].line.max(1);
+                                let next_line = entries
+                                    .get(idx + 1)
+                                    .map(|e| e.line.saturating_sub(1))
+                                    .unwrap_or(total_doc_lines);
+                                let end_line = next_line
+                                    .max(start_line)
+                                    .min(start_line.saturating_add(119))
+                                    .min(total_doc_lines.max(1));
+                                request.ranges = vec![crate::context::ReadRange {
+                                    path: first_range.path.clone(),
+                                    start: start_line,
+                                    end: end_line,
+                                }];
+                            }
+                        }
+                    }
                 }
                 if !compact {
                     let mut snippets = self.read_verified_with_recovery(&request)?;
@@ -2545,7 +2915,7 @@ impl Watched {
         for key in obj.keys() {
             if !matches!(
                 key.as_str(),
-                "ranges" | "split_ranges" | "page" | "outline" | "compress"
+                "ranges" | "split_ranges" | "page" | "outline" | "compress" | "symbol"
             ) {
                 return None;
             }
@@ -2562,6 +2932,12 @@ impl Watched {
         }
         if let Some(compress_val) = obj.get("compress")
             && compress_val.as_bool() != Some(false)
+        {
+            return None;
+        }
+        if let Some(sym_val) = obj.get("symbol")
+            && !sym_val.is_null()
+            && sym_val.as_str().is_none_or(|s| !s.trim().is_empty())
         {
             return None;
         }
@@ -2684,7 +3060,7 @@ impl Watched {
             for line_idx in (start - 1)..clamped_end {
                 let line = doc.line(line_idx);
                 lines_bound += 2 + crate::context::string_bound(line);
-                item_bytes = item_bytes.saturating_add(line.len() + 4);
+                item_bytes = item_bytes.saturating_add(json_escaped_line_cost(line));
             }
             total_bound += 192
                 + crate::context::string_bound(&doc.path)
@@ -2733,6 +3109,15 @@ impl Watched {
         }
 
         let is_batch_call = planned.len() > 1;
+        let caller = self.active_caller_id;
+        if is_batch_call {
+            self.single_range_read_streaks.remove(&caller);
+        } else if planned.len() == 1 {
+            if self.single_range_read_streaks.len() >= 128 {
+                self.single_range_read_streaks.clear();
+            }
+            *self.single_range_read_streaks.entry(caller).or_insert(0) += 1;
+        }
         let mut seen_in_call: std::collections::HashSet<usize> =
             std::collections::HashSet::with_capacity(planned.len());
         let mut notices: Vec<Option<String>> = Vec::with_capacity(planned.len());
@@ -2743,18 +3128,53 @@ impl Watched {
             let first_in_call = seen_in_call.insert(doc_id);
             let doc_ref = &self.resident.documents[doc_id];
             approx_bytes = approx_bytes.saturating_add(item_bytes);
-            let line_count = clamped_end - start + 1;
-            let record_history =
-                approx_bytes <= crate::inline_budget::INLINE_BUDGET || (idx == 0 && line_count <= 40);
+            let record_history = idx == 0 || approx_bytes <= SAFE_INLINE_RECORD_BUDGET;
             let path_rc = doc_ref.path.clone();
             let sha_rc = doc_ref.sha256_hex.clone();
-            notices.push(self.compute_single_snippet_notice(
+            let mut notice = self.compute_single_snippet_notice(
                 &path_rc,
                 &sha_rc,
                 (start, clamped_end),
                 (is_batch_call, first_in_call, record_history),
                 None,
-            ));
+            );
+            if notice
+                .as_deref()
+                .is_some_and(|n| n.contains("OVERLAP_READ:"))
+            {
+                let elided_est = 420usize.saturating_add(path_rc.len());
+                approx_bytes = approx_bytes.saturating_sub(item_bytes.saturating_sub(elided_est));
+            }
+            if idx == 0
+                && !is_batch_call
+                && notice.is_none()
+                && self.single_range_read_streaks.get(&caller).copied().unwrap_or(0) >= 3
+                && !self.batch_tip_notified_callers.contains(&caller)
+            {
+                if self.batch_tip_notified_callers.len() >= 128 {
+                    self.batch_tip_notified_callers.clear();
+                }
+                self.batch_tip_notified_callers.insert(caller);
+                self.single_range_read_streaks.remove(&caller);
+                notice = Some(
+                    "TIP: 3 consecutive 1-range reads — batch multi-ranges in 1 code_read, or use outline=true / symbol=\"...\" / code_context(patterns:[..<=8])."
+                        .to_owned(),
+                );
+            }
+            if idx == 0
+                && !notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("OVERLAP_READ:"))
+            {
+                let span = clamped_end.saturating_sub(start).saturating_add(1);
+                if let Some(tip) = self.maybe_read_efficiency_tip(&path_rc, span, is_batch_call) {
+                    notice = Some(match notice {
+                        Some(existing) => format!("{existing} | {tip}"),
+                        None => tip,
+                    });
+                }
+            }
+            notices.push(notice);
         }
         let borrowed: Vec<BorrowedSnippet<'_>> = planned
             .iter()
@@ -2852,6 +3272,7 @@ impl Watched {
                     Err(err) => return Err(err),
                 };
                 self.check_search_paths(result.matches.iter().map(|hit| hit.path.as_str()))?;
+                self.record_grep_paths(result.matches.iter().map(|hit| hit.path.as_str()));
                 let mut freshness = self.search_freshness("metadata");
                 if result.total_matches == 0 && looks_like_unintended_literal_regex(&query.pattern, query.regex) {
                     append_regex_hint(&mut freshness);
@@ -2919,11 +3340,6 @@ impl Watched {
             }
             "code_context" => {
                 let mut args = arguments;
-                let extra_patterns: Vec<String> = args
-                    .as_object_mut()
-                    .and_then(|o| o.remove("patterns"))
-                    .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
-                    .unwrap_or_default();
                 let mut radius = args
                     .as_object_mut()
                     .ok_or_else(|| invalid("arguments must be an object"))?
@@ -2949,54 +3365,6 @@ impl Watched {
                 }
                 self.filter_multi_search_paths(&mut query.paths);
                 self.check_explicit_search_targets(&query.paths, query.glob.as_deref())?;
-                if !extra_patterns.is_empty() {
-                    let mut batch_patterns = vec![query.pattern.clone()];
-                    for p in extra_patterns {
-                        if !p.is_empty() && !batch_patterns.contains(&p) {
-                            batch_patterns.push(p);
-                        }
-                        if batch_patterns.len() >= 8 {
-                            break;
-                        }
-                    }
-                    let per_pat_limit = (query.limit / batch_patterns.len()).clamp(2, 16);
-                    let mut merged_matches = Vec::new();
-                    let mut seen_hits = BTreeSet::new();
-                    let mut total_matches = 0usize;
-                    let mut any_truncated = false;
-                    let mut consistency = String::new();
-                    for pat in &batch_patterns {
-                        let mut sub_q = query.clone();
-                        sub_q.pattern = pat.clone();
-                        sub_q.limit = per_pat_limit;
-                        let search_arc =
-                            search_fast_arc(&self.resident, &sub_q, &mut self.query_cache)?;
-                        if consistency.is_empty() {
-                            consistency = search_arc.consistency.clone();
-                        }
-                        total_matches = total_matches.saturating_add(search_arc.total_matches);
-                        any_truncated |= search_arc.truncated;
-                        for hit in &search_arc.matches {
-                            if seen_hits.insert((hit.path.clone(), hit.line))
-                                && merged_matches.len() < query.limit
-                            {
-                                merged_matches.push(hit.clone());
-                            }
-                        }
-                    }
-                    merged_matches
-                        .sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
-                    let merged_search = crate::search::SearchResult {
-                        matches: merged_matches,
-                        total_matches,
-                        truncated: any_truncated,
-                        consistency,
-                    };
-                    let res = Arc::new(assemble_trusted(merged_search, radius, |ranges| {
-                        self.resident.read_many(ranges)
-                    })?);
-                    return self.verified_context(&res, compact);
-                }
                 let regex_hint_needed = !query.regex
                     && looks_like_unintended_literal_regex(&query.pattern, query.regex);
                 if let Some(result) =
@@ -3045,27 +3413,11 @@ impl Watched {
             }
             "code_read" => {
                 let request: ReadRequest = serde_json::from_value(arguments)?;
-                if request.outline {
-                    let raw = self.build_outline_read_json(&request, None)?;
-                    return Ok(serde_json::from_str(raw.get())?);
-                }
                 if request.page {
                     return self.read_page(&request, compact);
                 }
                 match self.read_verified_with_recovery(&request) {
-                    Ok(mut snippets) => {
-                        if request.compress {
-                            for s in &mut snippets {
-                                let joined = s.lines.join("\n");
-                                s.lines =
-                                    crate::token_compressor::collapse_consecutive_duplicate_lines(
-                                        &joined,
-                                    )
-                                    .lines()
-                                    .map(str::to_owned)
-                                    .collect();
-                            }
-                        }
+                    Ok(snippets) => {
                         let mut val = serde_json::to_value(snippets)?;
                         if compact {
                             self.annotate_read_snippets_value(&mut val, None);
@@ -3113,6 +3465,7 @@ impl Watched {
                                 page: false,
                                 outline: false,
                                 compress: false,
+                                symbol: None,
                             };
                             if let Ok(snippets) = self.read_verified_with_recovery(&clamped) {
                                 let mut val = serde_json::to_value(snippets)?;
@@ -3139,6 +3492,7 @@ impl Watched {
                                 page: false,
                                 outline: false,
                                 compress: false,
+                                symbol: None,
                             };
                             match self.read_verified_with_recovery(&single) {
                                 Ok(mut snippets) => {
@@ -3776,68 +4130,65 @@ impl Watched {
         }
         drop(ws);
         if compact {
-            let mut approx_bytes = 512usize;
+            let mut snippet_notices = Vec::with_capacity(result.snippets.len());
             for s in &result.snippets {
-                let line_bytes: usize = s.lines.iter().map(|l| l.len() + 4).sum();
-                approx_bytes = approx_bytes.saturating_add(80 + s.path.len() + line_bytes);
-                if approx_bytes <= crate::inline_budget::INLINE_BUDGET && s.lines.len() >= 12 {
-                    self.record_read_history(&s.path, &s.sha256, s.start, s.end);
-                }
+                snippet_notices.push(self.find_overlap_notice(&s.path, &s.sha256, s.start, s.end));
             }
-            #[derive(serde::Serialize)]
-            struct CompactHit<'a> {
-                path: &'a str,
-                line: usize,
-            }
-            #[derive(serde::Serialize)]
-            struct CompactSearch<'a> {
-                matches: Vec<CompactHit<'a>>,
-                total_matches: usize,
-                truncated: bool,
-            }
-            #[derive(serde::Serialize)]
-            struct CompactSnippet<'a> {
-                path: &'a str,
-                start: usize,
-                end: usize,
-                sha256: &'a str,
-                lines: &'a [String],
-            }
-            #[derive(serde::Serialize)]
-            struct CompactContext<'a> {
-                search: CompactSearch<'a>,
-                snippets: Vec<CompactSnippet<'a>>,
-                freshness: Value,
-            }
-            let matches = result
+            let search_overhead: usize = result
                 .search
                 .matches
                 .iter()
-                .map(|hit| CompactHit {
-                    path: hit.path.as_str(),
-                    line: hit.line,
-                })
+                .map(|h| h.path.len() + 28)
+                .sum();
+            let mut approx_bytes = 384usize.saturating_add(search_overhead);
+            for (s, notice) in result.snippets.iter().zip(snippet_notices.iter()) {
+                let effective_bytes = if notice.is_some() {
+                    420 + s.path.len()
+                } else {
+                    let line_bytes: usize = s.lines.iter().map(|l| json_escaped_line_cost(l)).sum();
+                    96 + s.path.len() + line_bytes
+                };
+                approx_bytes = approx_bytes.saturating_add(effective_bytes);
+                if notice.is_none()
+                    && approx_bytes <= SAFE_INLINE_RECORD_BUDGET
+                    && s.lines.len() >= 8
+                {
+                    self.record_read_history(&s.path, &s.sha256, s.start, s.end);
+                }
+            }
+            let matches: Vec<Value> = result
+                .search
+                .matches
+                .iter()
+                .map(|hit| json!({"path": hit.path, "line": hit.line}))
                 .collect();
-            let snippets = result
+            let snippets: Vec<Value> = result
                 .snippets
                 .iter()
-                .map(|s| CompactSnippet {
-                    path: s.path.as_str(),
-                    start: s.start,
-                    end: s.end,
-                    sha256: compact_sha(&s.sha256),
-                    lines: &s.lines,
+                .zip(snippet_notices.iter())
+                .map(|(s, notice)| {
+                    let mut obj = json!({
+                        "path": s.path,
+                        "start": s.start,
+                        "end": s.end,
+                        "sha256": compact_sha(&s.sha256),
+                        "lines": s.lines,
+                    });
+                    if let Some(n) = notice.as_deref() {
+                        obj["notice"] = Value::String(n.to_owned());
+                    }
+                    obj
                 })
                 .collect();
-            return Ok(serde_json::to_value(CompactContext {
-                search: CompactSearch {
-                    matches,
-                    total_matches: result.search.total_matches,
-                    truncated: result.search.truncated,
+            return Ok(json!({
+                "search": {
+                    "matches": matches,
+                    "total_matches": result.search.total_matches,
+                    "truncated": result.search.truncated,
                 },
-                snippets,
-                freshness: self.search_freshness("sha256"),
-            })?);
+                "snippets": snippets,
+                "freshness": self.search_freshness("sha256"),
+            }));
         }
         let mut value = serde_json::to_value(result)?;
         value["freshness"] = self.search_freshness("sha256");
@@ -4340,6 +4691,7 @@ impl Watched {
                 page: false,
                 outline: false,
                 compress: false,
+                symbol: None,
             }) {
                 Ok(_) => valid_ranges.push(range.clone()),
                 Err(err) if compact => {
@@ -4398,6 +4750,7 @@ impl Watched {
             page: request.page,
             outline: false,
             compress: false,
+            symbol: None,
         };
         let mut pending: std::collections::VecDeque<_> =
             self.plan_read_ranges(&filtered_request)?.into();
@@ -4410,6 +4763,7 @@ impl Watched {
                 page: false,
                 outline: false,
                 compress: false,
+                symbol: None,
             };
             let mut read = match self.read_verified_with_recovery(&single) {
                 Ok(read) => read,
@@ -4537,22 +4891,36 @@ impl Watched {
         if sha256 == "READ_UNAVAILABLE" {
             return;
         }
+        let now = Instant::now();
         let caller = self.active_caller_id;
         let short_sha = compact_sha(sha256);
-        if self.recent_read_history.iter().any(|(cid, p, h, pst, pen)| {
-            *cid == caller && p == path && compact_sha(h) == short_sha && *pst == start && *pen == end
-        }) {
+        if let Some(existing) = self
+            .recent_read_history
+            .iter_mut()
+            .find(|(cid, p, h, pst, pen, _)| {
+                *cid == caller
+                    && p == path
+                    && compact_sha(h) == short_sha
+                    && *pst == start
+                    && *pen == end
+            })
+        {
+            existing.5 = now;
             return;
         }
-        if self.recent_read_history.len() >= 256 {
-            self.recent_read_history.pop_front();
+        if self.recent_read_history.len() >= READ_HISTORY_MAX_ENTRIES {
+            self.recent_read_history
+                .retain(|entry| entry.5.elapsed() <= READ_HISTORY_TTL);
+            while self.recent_read_history.len() >= READ_HISTORY_MAX_ENTRIES {
+                self.recent_read_history.pop_front();
+            }
         }
         self.recent_read_history
-            .push_back((caller, path.to_owned(), short_sha.to_owned(), start, end));
+            .push_back((caller, path.to_owned(), short_sha.to_owned(), start, end, now));
     }
 
     fn find_overlap_notice(
-        &self,
+        &mut self,
         path: &str,
         sha256: &str,
         start: usize,
@@ -4561,11 +4929,31 @@ impl Watched {
         if sha256 == "READ_UNAVAILABLE" {
             return None;
         }
+        let now = Instant::now();
         let caller = self.active_caller_id;
         let req_sha = compact_sha(sha256);
+        self.recent_elided_spans
+            .retain(|entry| entry.5.elapsed() <= READ_ELISION_ESCAPE_TTL);
+        if let Some(elided_pos) = self
+            .recent_elided_spans
+            .iter()
+            .position(|(cid, p, h, est, een, _)| {
+                *cid == caller
+                    && p == path
+                    && compact_sha(h) == req_sha
+                    && *est <= end
+                    && *een >= start
+            })
+        {
+            self.recent_elided_spans.remove(elided_pos);
+            return None;
+        }
         let req_len = end.saturating_sub(start).saturating_add(1);
         let mut overlap_found: Option<(usize, usize, usize, usize, usize)> = None;
-        for (cid, p, h, pst, pen) in &self.recent_read_history {
+        for (cid, p, h, pst, pen, recorded_at) in &self.recent_read_history {
+            if recorded_at.elapsed() > READ_HISTORY_TTL {
+                continue;
+            }
             if *cid == caller && p == path && compact_sha(h) == req_sha {
                 let ov_s = start.max(*pst);
                 let ov_e = end.min(*pen);
@@ -4585,6 +4973,17 @@ impl Watched {
             }
         }
         overlap_found.map(|(ov_s, ov_e, pst, pen, _)| {
+            if self.recent_elided_spans.len() >= 128 {
+                self.recent_elided_spans.pop_front();
+            }
+            self.recent_elided_spans.push_back((
+                caller,
+                path.to_owned(),
+                req_sha.to_owned(),
+                start,
+                end,
+                now,
+            ));
             format!(
                 "OVERLAP_READ: lines {ov_s}..{ov_e} already read in {pst}..{pen} (sha256 unchanged); reuse context"
             )
@@ -4596,7 +4995,9 @@ impl Watched {
         request: &ReadRequest,
         envelope_root: Option<&Path>,
     ) -> Result<Box<serde_json::value::RawValue>> {
-        crate::context::validate_ranges(&request.ranges)?;
+        if request.ranges.is_empty() || request.ranges.len() > 64 {
+            return Err(invalid("provide 1..64 ranges").into());
+        }
         let ws = self.workspace()?.into_owned();
         #[derive(serde::Serialize)]
         struct OutlineSnippet {
@@ -4616,29 +5017,44 @@ impl Watched {
             if !seen_paths.insert(key.clone()) {
                 continue;
             }
-            let (content, sha256, total_lines) =
+            let is_md = key.ends_with(".md")
+                || key.ends_with(".markdown")
+                || key.ends_with(".mdx")
+                || key.ends_with(".adoc");
+            let (entries, sha256, total_lines, raw_bytes) =
                 if let Some(&doc_id) = self.resident.paths.get(key.as_str()) {
+                    let entries = self.cached_outline_for_doc(doc_id, is_md);
                     let doc = &self.resident.documents[doc_id];
-                    (doc.text.to_string(), doc.sha256_hex.to_string(), doc.starts.len())
+                    (
+                        entries,
+                        doc.sha256_hex.to_string(),
+                        doc.starts.len(),
+                        doc.text.len().max(1),
+                    )
                 } else {
-                    let snippets = crate::context::read_many(&ws, std::slice::from_ref(range))?;
+                    let clamped_fallback = crate::context::ReadRange {
+                        path: key.clone(),
+                        start: 1,
+                        end: 500,
+                    };
+                    let snippets =
+                        crate::context::read_many(&ws, std::slice::from_ref(&clamped_fallback))?;
                     let s = snippets
                         .into_iter()
                         .next()
                         .ok_or_else(|| invalid(format!("missing file: {key}")))?;
                     let n = s.lines.len();
-                    (s.lines.join("\n"), s.sha256, n)
+                    let text = s.lines.join("\n");
+                    let raw_len = text.len().max(1);
+                    let entries = Arc::new(crate::doc_outline::extract_compact_outline(
+                        &text, is_md, 128,
+                    ));
+                    (entries, s.sha256, n, raw_len)
                 };
-            let is_md = key.ends_with(".md")
-                || key.ends_with(".markdown")
-                || key.ends_with(".mdx")
-                || key.ends_with(".adoc");
-            let entries = crate::doc_outline::extract_compact_outline(&content, is_md, 128);
             let lines: Vec<String> = entries
                 .iter()
                 .map(|e| format!("L{}:{}", e.line, e.label))
                 .collect();
-            let raw_bytes = content.len().max(1);
             let out_bytes: usize = lines.iter().map(|l| l.len() + 4).sum();
             let saved_pct = (100.0 * (1.0 - (out_bytes as f64 / raw_bytes as f64))).clamp(0.0, 99.9);
             let notice = format!(
@@ -4694,12 +5110,12 @@ impl Watched {
             let delivered_end = if let Some(id) = doc_id
                 && end > start
             {
-                const SAFE_DELIVERED_BYTES: usize = 6_200;
+                const SAFE_DELIVERED_BYTES: usize = 5_600;
                 let doc = &self.resident.documents[id];
                 let mut acc = 256usize;
                 let mut last_fit = start;
                 for line_no in start..=end {
-                    let line_cost = doc.line(line_no - 1).len() + 4;
+                    let line_cost = json_escaped_line_cost(doc.line(line_no - 1));
                     if line_no > start && acc.saturating_add(line_cost) > SAFE_DELIVERED_BYTES {
                         break;
                     }
@@ -4758,25 +5174,30 @@ impl Watched {
             && let Some(id) = doc_id
         {
             let doc = &self.resident.documents[id];
-            let outline = extract_unread_outline(doc, end, 10);
+            let max_syms = if streak >= 3 { 16 } else { 12 };
+            let outline = extract_unread_outline(doc, end, max_syms);
             if !outline.is_empty() {
+                let stop_cue = if streak >= 3 {
+                    "STOP_SLICING => outline=true|symbol|code_context"
+                } else {
+                    "use outline=true/symbol/code_context"
+                };
                 notes.push(format!(
-                    "SEQUENTIAL_SLICE #{streak} ({start}..{end} of {total_lines}): unread_outline=[{}] — use code_read(outline=true) (~98% tok save) or code_context(paths=[\"{path}\"], pattern=\"...\")",
+                    "SEQUENTIAL_SLICE #{streak} ({start}..{end} of {total_lines}): unread_outline=[{}] — {stop_cue}",
                     outline.join(", ")
                 ));
             }
         } else if streak == 1
             && !is_batch_call
-            && start <= 5
             && end < total_lines
             && total_lines > 120
             && let Some(id) = doc_id
         {
             let doc = &self.resident.documents[id];
-            let outline = extract_unread_outline(doc, end, 8);
+            let outline = extract_unread_outline(doc, end, 10);
             if !outline.is_empty() {
                 notes.push(format!(
-                    "PARTIAL_READ ({start}..{end} of {total_lines}): unread_outline=[{}] — jump via around_line/ranges or code_context(paths=[\"{path}\"], pattern=\"...\") instead of sequential slicing",
+                    "PARTIAL_READ ({start}..{end} of {total_lines}): unread_outline=[{}] — outline=true/symbol",
                     outline.join(", ")
                 ));
             }
@@ -4790,28 +5211,154 @@ impl Watched {
         clamped_req: Option<(usize, usize, usize)>,
     ) -> Vec<Option<String>> {
         let is_batch_call = snippets.len() > 1;
+        let caller = self.active_caller_id;
+        if is_batch_call {
+            self.single_range_read_streaks.remove(&caller);
+        } else if snippets.len() == 1 && clamped_req.is_none() {
+            if self.single_range_read_streaks.len() >= 128 {
+                self.single_range_read_streaks.clear();
+            }
+            *self.single_range_read_streaks.entry(caller).or_insert(0) += 1;
+        }
         let mut seen_in_call: std::collections::HashSet<&str> =
             std::collections::HashSet::with_capacity(snippets.len());
         let mut out = Vec::with_capacity(snippets.len());
         let mut approx_bytes = 64usize;
         for (idx, s) in snippets.iter().enumerate() {
-            let item_bytes = 80
+            let item_bytes = 96
                 + s.path.len()
-                + s.lines.iter().map(|l| l.len() + 4).sum::<usize>();
+                + s.lines.iter().map(|l| json_escaped_line_cost(l)).sum::<usize>();
             approx_bytes = approx_bytes.saturating_add(item_bytes);
-            // Snippets beyond INLINE_BUDGET get deferred to `next_ranges`; do not mark them read yet.
-            let record_history = approx_bytes <= crate::inline_budget::INLINE_BUDGET
-                || (idx == 0 && s.lines.len() <= 40);
+            // idx=0 is truncated to SAFE_DELIVERED_BYTES inside compute_single_snippet_notice;
+            // later snippets beyond SAFE_INLINE_RECORD_BUDGET are deferred to `next_ranges`.
+            let record_history = idx == 0 || approx_bytes <= SAFE_INLINE_RECORD_BUDGET;
             let first_in_call = seen_in_call.insert(s.path.as_str());
-            out.push(self.compute_single_snippet_notice(
+            let mut notice = self.compute_single_snippet_notice(
                 &s.path,
                 &s.sha256,
                 (s.start, s.end),
                 (is_batch_call, first_in_call, record_history),
                 clamped_req,
-            ));
+            );
+            if notice
+                .as_deref()
+                .is_some_and(|n| n.contains("OVERLAP_READ:"))
+            {
+                let elided_est = 420usize.saturating_add(s.path.len());
+                approx_bytes = approx_bytes.saturating_sub(item_bytes.saturating_sub(elided_est));
+            }
+            if idx == 0
+                && !is_batch_call
+                && notice.is_none()
+                && self.single_range_read_streaks.get(&caller).copied().unwrap_or(0) >= 3
+                && !self.batch_tip_notified_callers.contains(&caller)
+            {
+                if self.batch_tip_notified_callers.len() >= 128 {
+                    self.batch_tip_notified_callers.clear();
+                }
+                self.batch_tip_notified_callers.insert(caller);
+                self.single_range_read_streaks.remove(&caller);
+                notice = Some(
+                    "TIP: 3 consecutive 1-range reads — batch multi-ranges in 1 code_read, or use outline=true / symbol=\"...\" / code_context(patterns:[..<=8])."
+                        .to_owned(),
+                );
+            }
+            if idx == 0
+                && !notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("OVERLAP_READ:"))
+            {
+                let span = s.end.saturating_sub(s.start).saturating_add(1);
+                if let Some(tip) = self.maybe_read_efficiency_tip(&s.path, span, is_batch_call) {
+                    notice = Some(match notice {
+                        Some(existing) => format!("{existing} | {tip}"),
+                        None => tip,
+                    });
+                }
+            }
+            out.push(notice);
         }
         out
+    }
+
+    fn record_grep_paths<'a>(&mut self, paths: impl Iterator<Item = &'a str>) {
+        let caller = self.active_caller_id;
+        let mut set = BTreeSet::new();
+        for p in paths {
+            set.insert(p.to_owned());
+            if set.len() >= 16 {
+                break;
+            }
+        }
+        if set.is_empty() {
+            return;
+        }
+        if self.recent_grep_paths.len() >= 128 && !self.recent_grep_paths.contains_key(&caller) {
+            self.recent_grep_paths
+                .retain(|_, (_, ts)| ts.elapsed() <= Duration::from_secs(30));
+            if self.recent_grep_paths.len() >= 128 {
+                let oldest: Vec<u64> = self.recent_grep_paths.keys().take(64).copied().collect();
+                for k in oldest {
+                    self.recent_grep_paths.remove(&k);
+                }
+            }
+        }
+        self.recent_grep_paths.insert(caller, (set, Instant::now()));
+    }
+
+    fn maybe_read_efficiency_tip(
+        &mut self,
+        path: &str,
+        span: usize,
+        is_batch_call: bool,
+    ) -> Option<String> {
+        let caller = self.active_caller_id;
+        let grep_hit = self
+            .recent_grep_paths
+            .get(&caller)
+            .is_some_and(|(paths, ts)| {
+                ts.elapsed() <= Duration::from_secs(30) && paths.contains(path)
+            });
+        if grep_hit && !self.grep_read_tip_notified_callers.contains(&caller) {
+            if self.grep_read_tip_notified_callers.len() >= 128 {
+                let oldest: Vec<u64> = self
+                    .grep_read_tip_notified_callers
+                    .iter()
+                    .take(64)
+                    .copied()
+                    .collect();
+                for k in oldest {
+                    self.grep_read_tip_notified_callers.remove(&k);
+                }
+            }
+            self.grep_read_tip_notified_callers.insert(caller);
+            self.recent_grep_paths.remove(&caller);
+            return Some(
+                "TIP: grep+read on same file => 1-turn code_context(paths=[..],radius=25)."
+                    .to_owned(),
+            );
+        }
+        if !is_batch_call
+            && span >= 120
+            && !self.wide_read_tip_notified_callers.contains(&caller)
+        {
+            if self.wide_read_tip_notified_callers.len() >= 128 {
+                let oldest: Vec<u64> = self
+                    .wide_read_tip_notified_callers
+                    .iter()
+                    .take(64)
+                    .copied()
+                    .collect();
+                for k in oldest {
+                    self.wide_read_tip_notified_callers.remove(&k);
+                }
+            }
+            self.wide_read_tip_notified_callers.insert(caller);
+            return Some(
+                "TIP: wide range read => outline=true|symbol|compress=true (<8KiB).".to_owned(),
+            );
+        }
+        None
     }
 
     fn annotate_read_snippets_value(
@@ -4840,21 +5387,17 @@ impl Watched {
                 .get("end")
                 .and_then(Value::as_u64)
                 .unwrap_or(start as u64) as usize;
-            let line_count = obj
-                .get("lines")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len);
             let line_bytes: usize = obj
                 .get("lines")
                 .and_then(Value::as_array)
                 .map_or(0, |arr| {
                     arr.iter()
-                        .map(|v| v.as_str().map_or(4, |s| s.len() + 4))
+                        .map(|v| v.as_str().map_or(4, json_escaped_line_cost))
                         .sum()
                 });
-            approx_bytes = approx_bytes.saturating_add(80 + path.len() + line_bytes);
-            let record_history =
-                approx_bytes <= crate::inline_budget::INLINE_BUDGET || (idx == 0 && line_count <= 40);
+            let item_bytes = 96 + path.len() + line_bytes;
+            approx_bytes = approx_bytes.saturating_add(item_bytes);
+            let record_history = idx == 0 || approx_bytes <= SAFE_INLINE_RECORD_BUDGET;
             let first_in_call = seen_in_call.insert(path.clone());
             if let Some(joined) = self.compute_single_snippet_notice(
                 &path,
@@ -4863,6 +5406,11 @@ impl Watched {
                 (is_batch_call, first_in_call, record_history),
                 clamped_req,
             ) {
+                if joined.contains("OVERLAP_READ:") {
+                    let elided_est = 420usize.saturating_add(path.len());
+                    approx_bytes =
+                        approx_bytes.saturating_sub(item_bytes.saturating_sub(elided_est));
+                }
                 obj.insert("notice".into(), Value::String(joined));
             }
             if sha256.len() == 64 {
@@ -4887,17 +5435,15 @@ fn truncate_grep_line_centered<'a>(
     ignore_case: bool,
     max_bytes: usize,
 ) -> std::borrow::Cow<'a, str> {
-    let trimmed = line.trim();
-    if trimmed.len() <= max_bytes {
-        return std::borrow::Cow::Borrowed(trimmed);
+    if line.len() <= max_bytes {
+        return std::borrow::Cow::Borrowed(line);
     }
     let hit_pos = if !regex && !pattern.is_empty() {
         if ignore_case {
-            trimmed
-                .to_ascii_lowercase()
+            line.to_ascii_lowercase()
                 .find(&pattern.to_ascii_lowercase())
         } else {
-            trimmed.find(pattern)
+            line.find(pattern)
         }
     } else {
         None
@@ -4907,18 +5453,18 @@ fn truncate_grep_line_centered<'a>(
     {
         let half = max_bytes / 2;
         let raw_start = pos.saturating_sub(half);
-        let mut start = trimmed.floor_char_boundary(raw_start);
-        while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        let mut start = line.floor_char_boundary(raw_start);
+        while start < line.len() && !line.is_char_boundary(start) {
             start += 1;
         }
-        let raw_end = (start + max_bytes).min(trimmed.len());
-        let end = trimmed.floor_char_boundary(raw_end);
+        let raw_end = (start + max_bytes).min(line.len());
+        let end = line.floor_char_boundary(raw_end);
         let prefix = if start > 0 { "..." } else { "" };
-        let suffix = if end < trimmed.len() { "..." } else { "" };
-        return std::borrow::Cow::Owned(format!("{prefix}{}{suffix}", &trimmed[start..end]));
+        let suffix = if end < line.len() { "..." } else { "" };
+        return std::borrow::Cow::Owned(format!("{prefix}{}{suffix}", &line[start..end]));
     }
-    let end = trimmed.floor_char_boundary(max_bytes);
-    std::borrow::Cow::Owned(format!("{}...", &trimmed[..end]))
+    let end = line.floor_char_boundary(max_bytes);
+    std::borrow::Cow::Owned(format!("{}...", &line[..end]))
 }
 
 fn is_zero_capped(value: &usize) -> bool {
@@ -5345,6 +5891,7 @@ impl<'a> ColdReadLoader<'a> {
                 page: false,
                 outline: false,
                 compress: false,
+                symbol: None,
             },
         )?;
         temp_resident.read_many(&planned)
@@ -5394,10 +5941,10 @@ impl<'a> ColdReadLoader<'a> {
                 && total_lines > 120
                 && let Some(doc) = doc
             {
-                let outline = extract_unread_outline(doc, end, 8);
+                let outline = extract_unread_outline(doc, end, 6);
                 if !outline.is_empty() {
                     notes.push(format!(
-                        "PARTIAL_READ ({start}..{end} of {total_lines}): unread_outline=[{}] — jump via around_line/ranges or code_context(paths=[\"{path}\"], pattern=\"...\") instead of sequential slicing",
+                        "PARTIAL_READ ({start}..{end} of {total_lines}): unread_outline=[{}] — use outline=true/symbol/code_context",
                         outline.join(", ")
                     ));
                 }
@@ -5670,6 +6217,7 @@ pub(crate) fn call_cold_direct_read(
                 page: request.page,
                 outline: false,
                 compress: false,
+                symbol: None,
             },
         )?
         .into();

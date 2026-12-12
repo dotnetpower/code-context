@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.29.0
+
+- **Daemon Startup Prewarming & Activity-Ranked Root Residency (`daemon.rs`, `deploy/code-context.service`):**
+  - Add opt-in daemon startup prewarming (`CCTX_STARTUP_PREWARM_ROOTS`, default `0` for standalone/test runs, configured to `3` in `deploy/code-context.service`) that ranks registered roots by O(1) symlink-safe `.git/{index,logs/HEAD,HEAD}` activity `mtime` before scheduling warm loads, preventing cold-start misses on active repositories after daemon restarts.
+  - Harden `deploy/code-context.service` with `LockPersonality=yes` and `RestrictSUIDSGID=yes`.
+- **Direct Symbol Jump, Wire Compaction & Byte-Fidelity Guards (`watched.rs`, `shared_mcp.rs`, `query.rs`, `vscode-extension`):**
+  - Add `symbol` direct jump support to `code_read` / `#cctxNativeRead` (MCP + Native parity) alongside `outline=true` and `compress=true`, plus expanded `QueryCache` partial invalidation and hit/miss telemetry.
+  - Compact oversized `code_status` responses (`finalize_code_status_response`) and over-budget read payloads while strictly preserving trailing whitespace on normal `<8 KiB` inline reads/context responses so exact `edit` patches never fail due to whitespace drift.
+  - Reject unsolicited daemon responses in `DaemonClient` and add `wave13Parity.test.ts` covering `symbol`/`outline`/`compress` argument forwarding.
+- **Deterministic Markdown Instruction Optimizer & Short-TTL Cache Hygiene (`instruction_optimizer.rs`, `prompt_formula.rs`, `usage_insights.rs`, `diagnostics.rs`):**
+  - Add `cctx prompt optimize-instructions <path> [--write] [--json]` with atomic writes, symlink rejection, and 4 MiB safety cap to deduplicate Markdown bullets and apply active BPE profile replacements.
+  - Expand `cctx usage` advisories and extension instructions with short-TTL stateless HTTP cache hygiene (sync vs. async shell wake-up guidance, 55–60 turn / 160K–180K token compaction thresholds, and zero-prose intermediate tool turns).
+- **191-Rule Security & Runtime Hardening (`audit.rs`, `security_guards.rs`, `mcp.rs`, `probe/*`, `journal.rs`, `exclusion_policy.rs`):**
+  - Expand `cctx audit --json` to 191 rules with `RT190_IPC_FRAMING_LIVE_WIRING` and `RT191_RUNTIME_ZERO_PANIC_PARITY`, enforce JSON-RPC envelope validation in `mcp::handle_engine`, and harden HTTP/JSON/table/image/log probes and compaction journals against malformed inputs and panic paths.
+
 ## 0.28.0
 
 - **Zero-Opt-In Token Compression, Outline Mode & Multi-Pattern Context (`watched.rs`, `shared_mcp.rs`, `context.rs`):**

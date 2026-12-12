@@ -134,8 +134,9 @@ pub fn find<'a>(
                 })
         } else {
             let path = Path::new(candidate);
-            let glob = glob.as_ref().expect("compiled glob");
-            glob.is_match(path) || path.file_name().is_some_and(|name| glob.is_match(name))
+            glob.as_ref().is_some_and(|g| {
+                g.is_match(path) || path.file_name().is_some_and(|name| g.is_match(name))
+            })
         };
         if matched {
             if !fuzzy_backup.is_empty() {

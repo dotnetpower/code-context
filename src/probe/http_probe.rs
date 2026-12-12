@@ -225,7 +225,8 @@ fn short_endpoint_label(url: &str) -> String {
 }
 
 fn is_loopback_http(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
+    let lower = url.trim().to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("http://") else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -233,8 +234,39 @@ fn is_loopback_http(url: &str) -> bool {
         bracketed.split(']').next().unwrap_or("")
     } else {
         authority.split(':').next().unwrap_or("")
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    }
+    .trim_end_matches('.');
+    if host == "localhost" || host == "::1" {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_http_method(method: &str) -> Result<()> {
+    if method.is_empty()
+        || method.len() > 16
+        || !method.bytes().all(|b| b.is_ascii_uppercase() || b == b'-')
+    {
+        return Err(invalid(format!("invalid HTTP method `{method}`")).into());
+    }
+    Ok(())
+}
+
+fn validate_http_header(name: &str, value: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 128
+        || !name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+        })
+    {
+        return Err(invalid(format!("invalid HTTP header name `{name}`")).into());
+    }
+    if value.len() > 8_192 || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(invalid(format!("invalid control/CRLF bytes in HTTP header `{name}`")).into());
+    }
+    Ok(())
 }
 
 fn strip_sensitive_redirect_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
@@ -276,22 +308,29 @@ struct VerifiedAuthority {
     host: String,
     port: u16,
     public_ips: Vec<std::net::IpAddr>,
+    resolved_addrs: Vec<SocketAddr>,
     is_non_public: bool,
     is_ip_literal: bool,
 }
 
 fn resolve_verified_authority(authority: &str, default_port: u16) -> Result<VerifiedAuthority> {
-    let (host, port) = split_authority_host_port(authority, default_port);
+    let (raw_host, port) = split_authority_host_port(authority, default_port);
+    let host = raw_host.trim_end_matches('.');
     let lower = host.to_ascii_lowercase();
     if lower == "localhost"
         || lower.ends_with(".localhost")
         || lower.ends_with(".internal")
         || lower == "metadata.google.internal"
     {
+        let resolved_addrs: Vec<SocketAddr> = (host, port)
+            .to_socket_addrs()
+            .map(|it| it.collect())
+            .unwrap_or_default();
         return Ok(VerifiedAuthority {
             host: host.to_string(),
             port,
             public_ips: Vec::new(),
+            resolved_addrs,
             is_non_public: true,
             is_ip_literal: false,
         });
@@ -302,6 +341,7 @@ fn resolve_verified_authority(authority: &str, default_port: u16) -> Result<Veri
             host: host.to_string(),
             port,
             public_ips: if non_pub { Vec::new() } else { vec![ip] },
+            resolved_addrs: vec![SocketAddr::new(ip, port)],
             is_non_public: non_pub,
             is_ip_literal: true,
         });
@@ -323,6 +363,7 @@ fn resolve_verified_authority(authority: &str, default_port: u16) -> Result<Veri
         host: host.to_string(),
         port,
         public_ips,
+        resolved_addrs: addrs,
         is_non_public: any_non_public,
         is_ip_literal: false,
     })
@@ -411,6 +452,11 @@ fn fetch_via_rust_tcp(
     let mut initial_is_non_public = false;
     let timeout = Duration::from_secs(timeout_secs.clamp(1, 60));
 
+    validate_http_method(&cur_method)?;
+    for (k, v) in &cur_headers {
+        validate_http_header(k, v)?;
+    }
+
     for hop in 0..=5u32 {
         let (scheme, rest) = validate_http_url(&current_url)?;
         if scheme != "http" {
@@ -442,34 +488,32 @@ fn fetch_via_rust_tcp(
             }
             None => (rest, "/".to_string()),
         };
+        let verified_hop = resolve_verified_authority(authority, 80)?;
         if let Some(ref orig) = initial_authority {
+            if !initial_is_non_public && verified_hop.is_non_public {
+                return Err(invalid(format!(
+                    "SSRF_REDIRECT_BLOCKED: refusing redirect from public host `{orig}` to internal/private target `{authority}`"
+                ))
+                .into());
+            }
             if !orig.eq_ignore_ascii_case(authority) {
-                enforce_safe_redirect_hop(initial_is_non_public, orig, authority, 80)?;
                 cur_headers = strip_sensitive_redirect_headers(&cur_headers);
+                cur_body = None;
             }
         } else {
-            initial_is_non_public = authority_resolves_to_non_public(authority, 80)?;
+            initial_is_non_public = verified_hop.is_non_public;
             initial_authority = Some(authority.to_string());
         }
         let path_no_frag = path_and_query.split('#').next().unwrap_or("/");
-        let host_port = if authority.contains(':') && !authority.ends_with(']') {
-            authority.to_string()
-        } else {
-            format!("{authority}:80")
-        };
-
-        let addrs: Vec<SocketAddr> = host_port
-            .to_socket_addrs()
-            .map_err(|e| invalid(format!("DNS/socket resolve failed for {authority}: {e}")))?
-            .collect();
-        if addrs.is_empty() {
+        if verified_hop.resolved_addrs.is_empty() {
             return Err(invalid(format!("no socket address for {authority}")).into());
         }
 
-        let mut stream = connect_any_socket_addr(&addrs, timeout)?;
+        let mut stream = connect_any_socket_addr(&verified_hop.resolved_addrs, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
 
+        validate_http_method(&cur_method)?;
         let mut req = format!("{cur_method} {path_no_frag} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
         let has_ua = cur_headers
             .iter()
@@ -484,6 +528,7 @@ fn fetch_via_rust_tcp(
             req.push_str("Accept: application/json, */*;q=0.8\r\n");
         }
         for (k, v) in &cur_headers {
+            validate_http_header(k, v)?;
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         if let Some(b) = cur_body {
@@ -522,7 +567,9 @@ fn fetch_via_rust_tcp(
         if matches!(status, 301 | 302 | 303 | 307 | 308)
             && let Some(loc) = resp_headers.get("location")
         {
-            if (301..=303).contains(&status) && cur_method == "POST" {
+            if (status == 303 && cur_method != "GET" && cur_method != "HEAD")
+                || ((301..=302).contains(&status) && cur_method == "POST")
+            {
                 cur_method = "GET".to_string();
                 cur_body = None;
             }
@@ -567,7 +614,11 @@ fn fetch_via_rust_tcp(
 fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut line_buf = Vec::with_capacity(64);
+    let mut scratch = [0u8; 8_192];
     for _chunk_idx in 0..65_536 {
+        if out.len() >= max_bytes {
+            break;
+        }
         if super::read_bounded_line(reader, &mut line_buf, 4_096)? == 0 {
             break;
         }
@@ -583,9 +634,16 @@ fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Vec
             break;
         }
         let to_read = chunk_len.min(max_bytes.saturating_sub(out.len()));
-        let mut chunk = vec![0u8; to_read];
-        reader.read_exact(&mut chunk)?;
-        out.extend_from_slice(&chunk);
+        let mut rem = to_read;
+        while rem > 0 {
+            let want = rem.min(scratch.len());
+            let n = reader.read(&mut scratch[..want])?;
+            if n == 0 {
+                return Err(invalid("unexpected EOF in HTTP chunked body").into());
+            }
+            out.extend_from_slice(&scratch[..n]);
+            rem -= n;
+        }
         if to_read < chunk_len {
             break;
         }
@@ -614,12 +672,20 @@ pub fn resolve_redirect_url(
     current_path_and_query: &str,
     location: &str,
 ) -> String {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        location.to_string()
-    } else if let Some(rest) = location.strip_prefix("//") {
+    let loc = location.trim();
+    let lower = loc.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        loc.to_string()
+    } else if let Some(rest) = loc.strip_prefix("//") {
         format!("{scheme}://{rest}")
-    } else if location.starts_with('/') {
-        format!("{scheme}://{authority}{location}")
+    } else if loc.contains("://")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("file:")
+    {
+        loc.to_string()
+    } else if loc.starts_with('/') {
+        format!("{scheme}://{authority}{loc}")
     } else {
         let base_path = current_path_and_query
             .split(['?', '#'])
@@ -629,8 +695,52 @@ pub fn resolve_redirect_url(
             Some(idx) => &base_path[..=idx],
             None => "/",
         };
-        format!("{scheme}://{authority}{dir}{location}")
+        format!("{scheme}://{authority}{dir}{loc}")
     }
+}
+
+fn spawn_curl_pipe_reader<R: Read + Send + 'static>(
+    mut stream: R,
+    cap: usize,
+) -> (
+    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::mpsc::Receiver<()>,
+) {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(cap.min(8_192))));
+    let overflowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = std::sync::Arc::clone(&shared);
+    let flag = std::sync::Arc::clone(&overflowed);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8_192];
+        let mut total = 0usize;
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if total < cap {
+                        let keep = n.min(cap - total);
+                        if let Ok(mut guard) = writer.lock() {
+                            guard.extend_from_slice(&buf[..keep]);
+                        }
+                        total += keep;
+                        if keep < n {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                            break;
+                        }
+                    } else {
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = done_tx.send(());
+    });
+    (shared, overflowed, done_rx)
 }
 
 /// Executes HTTPS/HTTP via `curl --config -` over stdin (with Rust-controlled redirects so custom sensitive headers never leak across origins).
@@ -648,29 +758,47 @@ fn fetch_via_curl(
     let mut cur_headers: Vec<(String, String)> = headers.to_vec();
     let mut cur_body: Option<&[u8]> = body;
     let mut initial_authority: Option<String> = None;
+    let mut initial_scheme: Option<String> = None;
     let mut initial_is_non_public = false;
+
+    validate_http_method(&cur_method)?;
+    for (k, v) in &cur_headers {
+        validate_http_header(k, v)?;
+    }
 
     let connect_timeout = timeout_secs.clamp(1, 30);
     let max_time = timeout_secs.clamp(1, 60);
 
-    for _hop in 0..=5 {
+    for hop in 0..=5u32 {
         let (scheme, rest) = validate_http_url(&current_url)?;
         let default_port = if scheme == "https" { 443 } else { 80 };
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         let verified_hop = resolve_verified_authority(authority, default_port)?;
         if let Some(ref orig) = initial_authority {
-            if !orig.eq_ignore_ascii_case(authority) {
-                if !initial_is_non_public && verified_hop.is_non_public {
-                    return Err(invalid(format!(
-                        "SSRF_REDIRECT_BLOCKED: refusing cross-origin redirect from public host `{orig}` to internal/private target `{authority}`"
-                    ))
-                    .into());
-                }
+            if !initial_is_non_public && verified_hop.is_non_public {
+                return Err(invalid(format!(
+                    "SSRF_REDIRECT_BLOCKED: refusing redirect from public host `{orig}` to internal/private target `{authority}`"
+                ))
+                .into());
+            }
+            let orig_scheme = initial_scheme.as_deref().unwrap_or("https");
+            if crate::security_guards::should_strip_auth_on_redirect(
+                orig_scheme,
+                orig,
+                scheme,
+                authority,
+                hop,
+                5,
+            ) {
                 cur_headers = strip_sensitive_redirect_headers(&cur_headers);
+            }
+            if !orig.eq_ignore_ascii_case(authority) {
+                cur_body = None;
             }
         } else {
             initial_is_non_public = verified_hop.is_non_public;
             initial_authority = Some(authority.to_string());
+            initial_scheme = Some(scheme.to_string());
         }
 
         let hdr_file = tempfile::NamedTempFile::new()?;
@@ -721,26 +849,37 @@ fn fetch_via_curl(
             ));
         }
 
-        let mut child = Command::new("curl")
-            .args([
-                "--silent",
-                "--show-error",
-                "--compressed",
-                "--proto",
-                "=http,https",
-                "--connect-timeout",
-                &connect_timeout.to_string(),
-                "--max-time",
-                &max_time.to_string(),
-                "--max-filesize",
-                &MAX_HTTP_BODY_BYTES.to_string(),
-                "--dump-header",
-            ])
-            .arg(hdr_file.path())
-            .args(["--config", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "--disable",
+            "--no-netrc",
+            "--silent",
+            "--show-error",
+            "--compressed",
+            "--proto",
+            "=http,https",
+            "--connect-timeout",
+            &connect_timeout.to_string(),
+            "--max-time",
+            &max_time.to_string(),
+            "--max-filesize",
+            &MAX_HTTP_BODY_BYTES.to_string(),
+            "--dump-header",
+        ])
+        .arg(hdr_file.path())
+        .args(["--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        for var in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+        ] {
+            cmd.env_remove(var);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| invalid(format!("failed to invoke `curl`: {e}")))?;
 
@@ -748,15 +887,60 @@ fn fetch_via_curl(
             let _ = stdin.write_all(cfg.as_bytes());
         }
 
-        let output = child.wait_with_output()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| invalid("missing curl stdout"))?;
+        let stderr_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| invalid("missing curl stderr"))?;
+        let (out_shared, out_overflow, out_done) =
+            spawn_curl_pipe_reader(stdout, MAX_HTTP_BODY_BYTES);
+        let (err_shared, _err_overflow, err_done) =
+            spawn_curl_pipe_reader(stderr_pipe, 64 * 1024);
+
+        let hop_deadline = Duration::from_secs(max_time.saturating_add(5));
+        let hop_started = Instant::now();
+        let mut exit_status = None;
+        while hop_started.elapsed() < hop_deadline {
+            if out_overflow.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = child.kill();
+                exit_status = child.wait().ok();
+                break;
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    exit_status = Some(st);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+        if exit_status.is_none() {
+            let _ = child.kill();
+            exit_status = child.wait().ok();
+        }
+        let _ = out_done.recv_timeout(Duration::from_millis(250));
+        let _ = err_done.recv_timeout(Duration::from_millis(250));
         let raw_hdr_text = std::fs::read_to_string(hdr_file.path()).unwrap_or_default();
         let (status, resp_headers) = parse_last_http_header_block(&raw_hdr_text);
 
-        if !output.status.success() {
-            let stderr = scrub_secrets(&String::from_utf8_lossy(&output.stderr), secrets);
-            let code_info = output
-                .status
-                .code()
+        if out_overflow.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(invalid(format!(
+                "HTTP response body exceeded MAX_HTTP_BODY_BYTES ({MAX_HTTP_BODY_BYTES}) for {}",
+                redact_url(&current_url, secrets)
+            ))
+            .into());
+        }
+
+        let succeeded = exit_status.is_some_and(|st| st.success());
+        if !succeeded {
+            let err_bytes = err_shared.lock().map(|g| g.clone()).unwrap_or_default();
+            let stderr = scrub_secrets(&String::from_utf8_lossy(&err_bytes), secrets);
+            let code_info = exit_status
+                .and_then(|st| st.code())
                 .map(|c| format!(" (curl exit {c})"))
                 .unwrap_or_default();
             let status_prefix = if status > 0 {
@@ -775,7 +959,9 @@ fn fetch_via_curl(
         if matches!(status, 301 | 302 | 303 | 307 | 308)
             && let Some(loc) = resp_headers.get("location")
         {
-            if (301..=303).contains(&status) && cur_method == "POST" {
+            if (status == 303 && cur_method != "GET" && cur_method != "HEAD")
+                || ((301..=302).contains(&status) && cur_method == "POST")
+            {
                 cur_method = "GET".to_string();
                 cur_body = None;
             }
@@ -787,7 +973,7 @@ fn fetch_via_curl(
             continue;
         }
 
-        let mut resp_body = output.stdout;
+        let mut resp_body = out_shared.lock().map(|g| g.clone()).unwrap_or_default();
         if resp_body.len() > MAX_HTTP_BODY_BYTES {
             resp_body.truncate(MAX_HTTP_BODY_BYTES);
         }
@@ -1389,6 +1575,7 @@ mod ssrf_and_dualstack_tests {
             host: "api.example.test".into(),
             port: 443,
             public_ips: vec!["93.184.216.34".parse().unwrap()],
+            resolved_addrs: Vec::new(),
             is_non_public: false,
             is_ip_literal: false,
         };
@@ -1402,6 +1589,7 @@ mod ssrf_and_dualstack_tests {
             host: "93.184.216.34".into(),
             port: 443,
             public_ips: vec!["93.184.216.34".parse().unwrap()],
+            resolved_addrs: Vec::new(),
             is_non_public: false,
             is_ip_literal: true,
         };
@@ -1410,6 +1598,7 @@ mod ssrf_and_dualstack_tests {
             host: "localhost".into(),
             port: 8080,
             public_ips: Vec::new(),
+            resolved_addrs: Vec::new(),
             is_non_public: true,
             is_ip_literal: false,
         };
@@ -1427,5 +1616,13 @@ mod ssrf_extended_range_tests {
         assert!(is_non_public_ip("64:ff9b::1".parse().unwrap()));
         assert!(is_non_public_ip("240.0.0.1".parse().unwrap()));
         assert!(!is_non_public_ip("1.1.1.1".parse().unwrap()));
+        assert!(validate_http_method("GET").is_ok());
+        assert!(validate_http_method("GET\r\nX-Injected: 1").is_err());
+        assert!(validate_http_header("X-Test", "ok").is_ok());
+        assert!(validate_http_header("X-Test", "bad\r\nEvil: 1").is_err());
+        assert!(is_loopback_http("HTTP://LOCALHOST.:8080/health"));
+        assert!(is_loopback_http("http://127.0.0.2:8080/health"));
+        assert_eq!(resolve_redirect_url("https", "a.test", "/", "  HTTPS://b.test/ok  "), "HTTPS://b.test/ok");
+        assert_eq!(resolve_redirect_url("https", "a.test", "/", "file:///etc/passwd"), "file:///etc/passwd");
     }
 }

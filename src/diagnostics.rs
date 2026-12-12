@@ -1140,6 +1140,165 @@ fn usage_from_home_with_label(
     )
 }
 
+#[derive(Default, Clone)]
+struct TurnRec {
+    ts: f64,
+    harness: &'static str,
+    session: String,
+    agent_id: String,
+    model: String,
+    display_name: String,
+    effort: String,
+    input_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    output_tokens: u64,
+    reasoning_tokens: u64,
+    duration_ms: f64,
+    nano_aiu: u64,
+    rates: TokenRates,
+    bpe_saved_aic: f64,
+    after_system_notification: bool,
+}
+
+impl TurnRec {
+    fn effective_turn_aic(&self) -> f64 {
+        if self.nano_aiu > 0 {
+            self.nano_aiu as f64 / 1_000_000_000.0
+        } else {
+            let uncached = self
+                .input_tokens
+                .saturating_sub(self.cache_read_tokens)
+                .saturating_sub(self.cache_write_tokens);
+            (uncached as f64 * self.rates.input)
+                + (self.cache_read_tokens as f64 * self.rates.cache_read)
+                + (self.cache_write_tokens as f64 * self.rates.cache_write)
+                + (self.output_tokens as f64 * self.rates.output)
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct CallRec {
+    session: String,
+    agent_id: String,
+    seq: usize,
+    cwd: Option<String>,
+    unregistered_root: Option<String>,
+    tool: String,
+    target: String,
+    model: Option<String>,
+    started_at: Option<f64>,
+    completed_at: Option<f64>,
+    success: Option<bool>,
+    payload_tokens: u64,
+    offloaded: bool,
+    sequential_slice: bool,
+    cache_miss: bool,
+    cache_load_failed: bool,
+    error_detail: &'static str,
+    trace_total_ms: Option<f64>,
+    batch_ranges: usize,
+    has_anchor: bool,
+    around_line: bool,
+    turn_compressed: bool,
+    is_shell_lookup: bool,
+    non_source_host_only: bool,
+    pre_edit_view: bool,
+    saved_tokens: u64,
+    compounded_tokens: u64,
+    payload_saved_aic: f64,
+    avoided_turns: f64,
+    turn_saved_tokens: u64,
+    turn_saved_aic: f64,
+    turn_bucket_id: i64,
+    effective_avoided_turns: f64,
+    turn_saved_secs: f64,
+    io_saved_secs: f64,
+    prefill_saved_secs: f64,
+}
+
+type CopilotSessionStamp = (u64, u32, u64, u64);
+
+#[derive(Clone)]
+struct CachedCopilotSession {
+    stamp: CopilotSessionStamp,
+    min_cutoff: f64,
+    cwd: Option<String>,
+    api_endpoints: std::collections::BTreeMap<String, String>,
+    turns: Vec<TurnRec>,
+    calls: Vec<(String, CallRec)>,
+}
+
+fn extract_api_endpoints_from_checkpoint(
+    event: &Value,
+    out: &mut std::collections::BTreeMap<String, String>,
+) {
+    let Some(arr) = event
+        .get("data")
+        .and_then(|d| d.get("promptCacheBreakState"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for item in arr {
+        for container in [
+            item.get("models").and_then(Value::as_object),
+            item.get("baselineUpdate")
+                .and_then(|b| b.get("models"))
+                .and_then(Value::as_object),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for (model_id, meta) in container {
+                if let Some(ep) = meta.get("api_endpoint").and_then(Value::as_str) {
+                    out.insert(model_id.clone(), ep.to_owned());
+                }
+            }
+        }
+    }
+}
+
+fn copilot_session_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, CachedCopilotSession>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, CachedCopilotSession>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::with_capacity(512)))
+}
+
+fn specs_fingerprint(specs: &[crate::catalog::Spec]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    for spec in specs {
+        mix(spec.root.to_string_lossy().as_bytes());
+        for s in &spec.scopes {
+            mix(s.as_bytes());
+        }
+        for g in &spec.globs {
+            mix(g.as_bytes());
+        }
+        for exc in &spec.excludes {
+            mix(exc.as_bytes());
+        }
+    }
+    h
+}
+
+fn file_stamp(path: &Path, specs_fp: u64) -> Option<CopilotSessionStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((dur.as_secs(), dur.subsec_nanos(), meta.len(), specs_fp))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn usage_from_homes_with_label(
     state_homes: &[PathBuf],
@@ -1185,354 +1344,499 @@ fn usage_from_homes_with_label(
     }
     let session_files: Vec<PathBuf> = session_files_by_id.into_values().map(|(_, p)| p).collect();
 
-    #[derive(Default)]
-    struct TurnRec {
-        ts: f64,
-        harness: &'static str,
-        session: String,
-        agent_id: String,
-        model: String,
-        display_name: String,
-        effort: String,
-        input_tokens: u64,
-        cache_read_tokens: u64,
-        cache_write_tokens: u64,
-        output_tokens: u64,
-        reasoning_tokens: u64,
-        duration_ms: f64,
-        nano_aiu: u64,
-        rates: TokenRates,
-        bpe_saved_aic: f64,
-    }
-
-    impl TurnRec {
-        fn effective_turn_aic(&self) -> f64 {
-            if self.nano_aiu > 0 {
-                self.nano_aiu as f64 / 1_000_000_000.0
-            } else {
-                let uncached = self
-                    .input_tokens
-                    .saturating_sub(self.cache_read_tokens)
-                    .saturating_sub(self.cache_write_tokens);
-                (uncached as f64 * self.rates.input)
-                    + (self.cache_read_tokens as f64 * self.rates.cache_read)
-                    + (self.cache_write_tokens as f64 * self.rates.cache_write)
-                    + (self.output_tokens as f64 * self.rates.output)
-            }
-        }
-    }
-
-    #[derive(Default, Clone)]
-    struct CallRec {
-        session: String,
-        agent_id: String,
-        seq: usize,
-        cwd: Option<String>,
-        unregistered_root: Option<String>,
-        tool: String,
-        target: String,
-        model: Option<String>,
-        started_at: Option<f64>,
-        completed_at: Option<f64>,
-        success: Option<bool>,
-        payload_tokens: u64,
-        offloaded: bool,
-        sequential_slice: bool,
-        cache_miss: bool,
-        cache_load_failed: bool,
-        error_detail: &'static str,
-        trace_total_ms: Option<f64>,
-        batch_ranges: usize,
-        has_anchor: bool,
-        around_line: bool,
-        turn_compressed: bool,
-        is_shell_lookup: bool,
-        non_source_host_only: bool,
-        pre_edit_view: bool,
-        saved_tokens: u64,
-        compounded_tokens: u64,
-        payload_saved_aic: f64,
-        avoided_turns: f64,
-        turn_saved_tokens: u64,
-        turn_saved_aic: f64,
-        turn_bucket_id: i64,
-        effective_avoided_turns: f64,
-        turn_saved_secs: f64,
-        io_saved_secs: f64,
-        prefill_saved_secs: f64,
-    }
-
     let mut turns: Vec<TurnRec> = Vec::new();
     let mut calls: std::collections::BTreeMap<(String, String), CallRec> = std::collections::BTreeMap::new();
     let mut session_cwds: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut model_api_endpoints: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     let mut active_sessions: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut git_root_cache: std::collections::BTreeMap<String, Option<String>> =
         std::collections::BTreeMap::new();
     let mut spec_filter_cache: std::collections::BTreeMap<PathBuf, SpecHostFilter> =
         std::collections::BTreeMap::new();
     let mut seq_counter: usize = 0;
+    let specs_fp = specs_fingerprint(registered_specs);
 
-    for path in &session_files {
-        let session_id = path
-            .parent()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "unknown".into());
-        let Ok(file) = std::fs::File::open(path) else {
-            continue;
-        };
-        let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
-        let mut cwd: Option<String> = None;
-        let mut last_model_by_agent: std::collections::BTreeMap<String, String> =
-            std::collections::BTreeMap::new();
-        let mut last_usage_sig_by_agent: std::collections::BTreeMap<
-            String,
-            (String, f64, String, u64, u64),
-        > = std::collections::BTreeMap::new();
-        let mut line = String::with_capacity(4096);
-        while let Ok(Some(valid_line)) =
-            codex::read_bounded_jsonl_line(&mut reader, &mut line, codex::MAX_JSONL_LINE_BYTES)
+    #[allow(clippy::too_many_arguments)]
+    fn parse_one(
+        path: &Path,
+        session_id: &str,
+        cutoff: f64,
+        specs_fp: u64,
+        stamp: Option<CopilotSessionStamp>,
+        registered_specs: &[crate::catalog::Spec],
+        git_root_cache: &mut std::collections::BTreeMap<String, Option<String>>,
+        spec_filter_cache: &mut std::collections::BTreeMap<PathBuf, SpecHostFilter>,
+    ) -> Option<CachedCopilotSession> {
+        let session_id = session_id.to_owned();
         {
-            if !valid_line {
-                continue;
-            }
-            if !line.contains("\"session.usage_record\"")
-                && !line.contains("\"assistant.usage\"")
-                && !line.contains("\"tool.execution_")
-                && !line.contains("\"session.start\"")
-                && !line.contains("\"subagent.started\"")
-            {
-                continue;
-            }
-            let Ok(event) = serde_json::from_str::<Value>(&line) else {
-                continue;
+            let Ok(file) = std::fs::File::open(path) else {
+                return None;
             };
-            let Some(event_type) = event.get("type").and_then(Value::as_str) else {
-                continue;
-            };
-            let agent_id = event
-                .get("agentId")
-                .and_then(Value::as_str)
-                .unwrap_or("main")
-                .to_owned();
-            if event_type == "session.start"
-                && let Some(c) = event
-                    .get("data")
-                    .and_then(|d| d.get("context"))
-                    .and_then(|ctx| ctx.get("cwd"))
-                    .and_then(Value::as_str)
+            let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+            let mut cwd: Option<String> = None;
+            let mut last_model_by_agent: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+            let mut last_usage_sig_by_agent: std::collections::BTreeMap<
+                String,
+                (String, f64, String, u64, u64),
+            > = std::collections::BTreeMap::new();
+            let mut local_turns: Vec<TurnRec> = Vec::new();
+            let mut local_calls: std::collections::BTreeMap<String, CallRec> =
+                std::collections::BTreeMap::new();
+            let mut local_api_endpoints: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+            let mut pending_sys_notif_by_agent: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut local_seq: usize = 0;
+            let mut line = String::with_capacity(4096);
+            while let Ok(Some(valid_line)) =
+                codex::read_bounded_jsonl_line(&mut reader, &mut line, codex::MAX_JSONL_LINE_BYTES)
             {
-                cwd = Some(c.to_owned());
-                session_cwds.insert(session_id.clone(), c.to_owned());
-            } else if event_type == "subagent.started"
-                && let Some(m) = event
-                    .get("data")
-                    .and_then(|d| d.get("model"))
+                if !valid_line {
+                    continue;
+                }
+                let is_endpoint_ckpt =
+                    local_api_endpoints.is_empty() && line.contains("\"api_endpoint\"");
+                if !is_endpoint_ckpt
+                    && !line.contains("\"session.usage_record\"")
+                    && !line.contains("\"assistant.usage\"")
+                    && !line.contains("\"tool.execution_")
+                    && !line.contains("\"session.start\"")
+                    && !line.contains("\"subagent.started\"")
+                    && !line.contains("\"system.notification\"")
+                {
+                    continue;
+                }
+                let Ok(event) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if is_endpoint_ckpt {
+                    extract_api_endpoints_from_checkpoint(&event, &mut local_api_endpoints);
+                    continue;
+                }
+                let Some(event_type) = event.get("type").and_then(Value::as_str) else {
+                    continue;
+                };
+                let agent_id = event
+                    .get("agentId")
                     .and_then(Value::as_str)
-            {
-                last_model_by_agent.insert(agent_id.clone(), m.to_owned());
-            } else if (event_type == "session.usage_record" || event_type == "assistant.usage")
-                && let Some(m) = event
-                    .get("data")
-                    .and_then(|d| d.get("usage").or(Some(d)))
-                    .and_then(|u| u.get("model"))
-                    .and_then(Value::as_str)
-            {
-                last_model_by_agent.insert(agent_id.clone(), m.to_owned());
-            }
-            let Some(ts) = event_unix_ts(&event) else {
-                continue;
-            };
-            if ts < cutoff || ts > now {
-                continue;
-            }
-            if event_type == "session.usage_record" || event_type == "assistant.usage" {
-                let usage_obj = event.get("data").and_then(|d| {
-                    if event_type == "session.usage_record" {
-                        d.get("usage")
-                    } else {
-                        d.get("usage").or(Some(d))
+                    .unwrap_or("main")
+                    .to_owned();
+                if event_type == "session.start"
+                    && let Some(c) = event
+                        .get("data")
+                        .and_then(|d| d.get("context"))
+                        .and_then(|ctx| ctx.get("cwd"))
+                        .and_then(Value::as_str)
+                {
+                    cwd = Some(c.to_owned());
+                } else if event_type == "subagent.started"
+                    && let Some(m) = event
+                        .get("data")
+                        .and_then(|d| d.get("model"))
+                        .and_then(Value::as_str)
+                {
+                    last_model_by_agent.insert(agent_id.clone(), m.to_owned());
+                } else if (event_type == "session.usage_record" || event_type == "assistant.usage")
+                    && let Some(m) = event
+                        .get("data")
+                        .and_then(|d| d.get("usage").or(Some(d)))
+                        .and_then(|u| u.get("model"))
+                        .and_then(Value::as_str)
+                {
+                    last_model_by_agent.insert(agent_id.clone(), m.to_owned());
+                }
+                let Some(ts) = event_unix_ts(&event) else {
+                    continue;
+                };
+                if ts < cutoff {
+                    continue;
+                }
+                if event_type == "system.notification" {
+                    pending_sys_notif_by_agent.insert(agent_id);
+                    continue;
+                }
+                if event_type == "session.usage_record" || event_type == "assistant.usage" {
+                    let usage_obj = event.get("data").and_then(|d| {
+                        if event_type == "session.usage_record" {
+                            d.get("usage")
+                        } else {
+                            d.get("usage").or(Some(d))
+                        }
+                    });
+                    if let Some(u) = usage_obj {
+                        let model = u
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_owned();
+                        let display_name = u
+                            .get("modelDisplayName")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&model)
+                            .to_owned();
+                        let effort = u
+                            .get("reasoningEffort")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-")
+                            .to_owned();
+                        let nano_aiu = u
+                            .get("copilotUsage")
+                            .and_then(|cu| cu.get("totalNanoAiu"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let rates = extract_token_rates(u, Some(&model));
+                        let in_tok = u.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
+                        let out_tok = u.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
+                        let is_dup_pair = last_usage_sig_by_agent.get(&agent_id).is_some_and(
+                            |(prev_type, prev_ts, prev_m, prev_in, prev_out)| {
+                                prev_type != event_type
+                                    && (ts - *prev_ts).abs() <= 2.0
+                                    && *prev_m == model
+                                    && *prev_in == in_tok
+                                    && *prev_out == out_tok
+                            },
+                        );
+                        if !is_dup_pair {
+                            last_usage_sig_by_agent.insert(
+                                agent_id.clone(),
+                                (event_type.to_owned(), ts, model.clone(), in_tok, out_tok),
+                            );
+                            let after_notif = pending_sys_notif_by_agent.remove(&agent_id);
+                            local_turns.push(TurnRec {
+                                ts,
+                                harness: "copilot",
+                                session: session_id.clone(),
+                                agent_id,
+                                model,
+                                display_name,
+                                effort,
+                                input_tokens: in_tok,
+                                cache_read_tokens: u
+                                    .get("cacheReadTokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                                cache_write_tokens: u
+                                    .get("cacheWriteTokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                                output_tokens: out_tok,
+                                reasoning_tokens: u
+                                    .get("reasoningTokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0),
+                                duration_ms: u.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
+                                nano_aiu,
+                                rates,
+                                bpe_saved_aic: 0.0,
+                                after_system_notification: after_notif,
+                            });
+                        }
                     }
-                });
-                if let Some(u) = usage_obj {
-                    let model = u
-                        .get("model")
+                } else if event_type == "tool.execution_start" {
+                    let Some(data) = event.get("data") else {
+                        continue;
+                    };
+                    let Some(call_id) = data.get("toolCallId").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let tool = data
+                        .get("toolName")
                         .and_then(Value::as_str)
                         .unwrap_or("unknown")
                         .to_owned();
-                    let display_name = u
-                        .get("modelDisplayName")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&model)
-                        .to_owned();
-                    let effort = u
-                        .get("reasoningEffort")
-                        .and_then(Value::as_str)
-                        .unwrap_or("-")
-                        .to_owned();
-                    let nano_aiu = u
-                        .get("copilotUsage")
-                        .and_then(|cu| cu.get("totalNanoAiu"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let rates = extract_token_rates(u, Some(&model));
-                    active_sessions.insert(session_id.clone());
-                    let in_tok = u.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
-                    let out_tok = u.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
-                    let is_dup_pair = last_usage_sig_by_agent.get(&agent_id).is_some_and(
-                        |(prev_type, prev_ts, prev_m, prev_in, prev_out)| {
-                            prev_type != event_type
-                                && (ts - *prev_ts).abs() <= 2.0
-                                && *prev_m == model
-                                && *prev_in == in_tok
-                                && *prev_out == out_tok
-                        },
-                    );
-                    if !is_dup_pair {
-                        last_usage_sig_by_agent.insert(
-                            agent_id.clone(),
-                            (event_type.to_owned(), ts, model.clone(), in_tok, out_tok),
+                    let args = data.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    let shell_info = shell_lookup::inspect_shell_call(&tool, &args);
+                    let target = shell_info
+                        .inferred_target
+                        .clone()
+                        .or_else(|| {
+                            args.get("path")
+                                .or_else(|| args.get("paths"))
+                                .or_else(|| args.get("filePath"))
+                                .or_else(|| args.get("file_path"))
+                                .or_else(|| args.get("input"))
+                                .or_else(|| args.get("patch"))
+                                .map(Value::to_string)
+                        })
+                        .unwrap_or_default();
+                    let effective_session_cwd =
+                        shell_info.inferred_cwd.as_deref().or(cwd.as_deref());
+                    let (effective_cwd, unregistered_root, oversized_host_only) =
+                        infer_call_workspace(
+                            &tool,
+                            &args,
+                            shell_info
+                                .is_source_lookup
+                                .then_some(shell_info.inferred_target.as_deref())
+                                .flatten(),
+                            effective_session_cwd,
+                            registered_specs,
+                            git_root_cache,
+                            spec_filter_cache,
                         );
-                        turns.push(TurnRec {
-                            ts,
-                            harness: "copilot",
-                            session: session_id.clone(),
-                            agent_id,
-                            model,
-                            display_name,
-                            effort,
-                            input_tokens: in_tok,
-                            cache_read_tokens: u
-                                .get("cacheReadTokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0),
-                            cache_write_tokens: u
-                                .get("cacheWriteTokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0),
-                            output_tokens: out_tok,
-                            reasoning_tokens: u
-                                .get("reasoningTokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0),
-                            duration_ms: u.get("duration").and_then(Value::as_f64).unwrap_or(0.0),
-                            nano_aiu,
-                            rates,
-                            bpe_saved_aic: 0.0,
-                        });
-                    }
-                }
-            } else if event_type == "tool.execution_start" {
-                let Some(data) = event.get("data") else {
-                    continue;
-                };
-                let Some(call_id) = data.get("toolCallId").and_then(Value::as_str) else {
-                    continue;
-                };
-                active_sessions.insert(session_id.clone());
-                let tool = data
-                    .get("toolName")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_owned();
-                let args = data.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                let shell_info = shell_lookup::inspect_shell_call(&tool, &args);
-                let target = shell_info
-                    .inferred_target
-                    .clone()
-                    .or_else(|| {
-                        args.get("path")
-                            .or_else(|| args.get("paths"))
-                            .or_else(|| args.get("filePath"))
-                            .or_else(|| args.get("file_path"))
-                            .or_else(|| args.get("input"))
-                            .or_else(|| args.get("patch"))
-                            .map(Value::to_string)
-                    })
-                    .unwrap_or_default();
-                let effective_session_cwd = shell_info.inferred_cwd.as_deref().or(cwd.as_deref());
-                let (effective_cwd, unregistered_root, oversized_host_only) = infer_call_workspace(
-                    &tool,
-                    &args,
-                    shell_info
-                        .is_source_lookup
-                        .then_some(shell_info.inferred_target.as_deref())
-                        .flatten(),
-                    effective_session_cwd,
-                    registered_specs,
-                    &mut git_root_cache,
-                    &mut spec_filter_cache,
-                );
-                let non_source_host_only = oversized_host_only
-                    || shell_info.non_source_host_only
-                    || (classify_tool_group(&tool) == "builtin_search_read"
-                        && shell_lookup::is_non_source_target(&target));
-                let call_model = data
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| last_model_by_agent.get(&agent_id).cloned())
-                    .or_else(|| last_model_by_agent.get("main").cloned());
-                let (batch_ranges, has_anchor, around_line) = read_call_shape(&args);
-                seq_counter += 1;
-                let entry = calls.entry((session_id.clone(), call_id.to_owned())).or_default();
-                entry.session = session_id.clone();
-                entry.agent_id = agent_id;
-                entry.seq = seq_counter;
-                entry.cwd = effective_cwd;
-                entry.unregistered_root = unregistered_root;
-                entry.tool = tool.clone();
-                entry.target = target;
-                entry.model = call_model;
-                entry.started_at = Some(ts);
-                entry.batch_ranges = batch_ranges;
-                entry.has_anchor = has_anchor;
-                entry.around_line = around_line;
-                entry.turn_compressed = is_turn_compressed(&tool, &args);
-                entry.is_shell_lookup = shell_info.is_source_lookup;
-                entry.non_source_host_only = non_source_host_only;
-            } else if event_type == "tool.execution_complete" {
-                let Some(data) = event.get("data") else {
-                    continue;
-                };
-                let Some(call_id) = data.get("toolCallId").and_then(Value::as_str) else {
-                    continue;
-                };
-                active_sessions.insert(session_id.clone());
-                let entry = calls.entry((session_id.clone(), call_id.to_owned())).or_default();
-                if entry.session.is_empty() {
-                    entry.session = session_id.clone();
-                }
-                if entry.agent_id.is_empty() {
-                    entry.agent_id = agent_id.clone();
-                }
-                if entry.model.is_none() {
-                    entry.model = data
+                    let non_source_host_only = oversized_host_only
+                        || shell_info.non_source_host_only
+                        || (classify_tool_group(&tool) == "builtin_search_read"
+                            && shell_lookup::is_non_source_target(&target));
+                    let call_model = data
                         .get("model")
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                         .or_else(|| last_model_by_agent.get(&agent_id).cloned())
                         .or_else(|| last_model_by_agent.get("main").cloned());
-                }
-                entry.completed_at = Some(ts);
-                entry.success = data.get("success").and_then(Value::as_bool);
-                if let Some(res) = data.get("result") {
-                    let (chars, offloaded, seq_slice) = extract_result_chars(res, 0);
-                    entry.trace_total_ms = extract_trace_total_ms(res, 0);
-                    entry.payload_tokens = chars.div_ceil(4) as u64;
-                    entry.offloaded = offloaded;
-                    entry.sequential_slice = seq_slice;
-                }
-                if entry.success == Some(false) {
-                    let err_str = data
-                        .get("error")
-                        .map(Value::to_string)
-                        .unwrap_or_default();
-                    entry.error_detail = outcome::detail(Some(&err_str));
-                    entry.cache_miss = err_str.contains("CACHE_MISS root=");
-                    entry.cache_load_failed = err_str.contains("CACHE_LOAD_FAILED root=");
+                    let (batch_ranges, has_anchor, around_line) = read_call_shape(&args);
+                    local_seq += 1;
+                    let entry = local_calls.entry(call_id.to_owned()).or_default();
+                    entry.session = session_id.clone();
+                    entry.agent_id = agent_id;
+                    entry.seq = local_seq;
+                    entry.cwd = effective_cwd;
+                    entry.unregistered_root = unregistered_root;
+                    entry.tool = tool;
+                    entry.target = target;
+                    entry.model = call_model;
+                    entry.started_at = Some(ts);
+                    entry.batch_ranges = batch_ranges;
+                    entry.has_anchor = has_anchor;
+                    entry.around_line = around_line;
+                    entry.turn_compressed = is_turn_compressed(&entry.tool, &args);
+                    entry.is_shell_lookup = shell_info.is_source_lookup;
+                    entry.non_source_host_only = non_source_host_only;
+                } else if event_type == "tool.execution_complete" {
+                    let Some(data) = event.get("data") else {
+                        continue;
+                    };
+                    let Some(call_id) = data.get("toolCallId").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let entry = local_calls.entry(call_id.to_owned()).or_default();
+                    if entry.session.is_empty() {
+                        entry.session = session_id.clone();
+                    }
+                    if entry.agent_id.is_empty() {
+                        entry.agent_id = agent_id.clone();
+                    }
+                    if entry.model.is_none() {
+                        entry.model = data
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .or_else(|| last_model_by_agent.get(&agent_id).cloned())
+                            .or_else(|| last_model_by_agent.get("main").cloned());
+                    }
+                    entry.completed_at = Some(ts);
+                    entry.success = data.get("success").and_then(Value::as_bool);
+                    if let Some(res) = data.get("result") {
+                        let (chars, offloaded, seq_slice) = extract_result_chars(res, 0);
+                        entry.trace_total_ms = extract_trace_total_ms(res, 0);
+                        entry.payload_tokens = chars.div_ceil(4) as u64;
+                        entry.offloaded = offloaded;
+                        entry.sequential_slice = seq_slice;
+                    }
+                    if entry.success == Some(false) {
+                        let err_str = data
+                            .get("error")
+                            .map(Value::to_string)
+                            .unwrap_or_default();
+                        entry.error_detail = outcome::detail(Some(&err_str));
+                        entry.cache_miss = err_str.contains("CACHE_MISS root=");
+                        entry.cache_load_failed = err_str.contains("CACHE_LOAD_FAILED root=");
+                    }
                 }
             }
+            let mut ordered_calls: Vec<(String, CallRec)> = local_calls.into_iter().collect();
+            ordered_calls.sort_by_key(|(_, rec)| rec.seq);
+            Some(CachedCopilotSession {
+                stamp: stamp.unwrap_or((0, 0, 0, specs_fp)),
+                min_cutoff: cutoff,
+                cwd,
+                api_endpoints: local_api_endpoints,
+                turns: local_turns,
+                calls: ordered_calls,
+            })
+        }
+    }
+
+    let mut resolved_sessions: Vec<(String, Option<CachedCopilotSession>)> =
+        Vec::with_capacity(session_files.len());
+    let mut uncached_jobs: Vec<(usize, &PathBuf, String, Option<CopilotSessionStamp>)> = Vec::new();
+    {
+        let guard = copilot_session_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for (idx, path) in session_files.iter().enumerate() {
+            let session_id = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "unknown".into());
+            let stamp = file_stamp(path, specs_fp);
+            let cached_opt = stamp.and_then(|st| {
+                guard
+                    .get(path)
+                    .filter(|entry| entry.stamp == st && entry.min_cutoff <= cutoff)
+                    .cloned()
+            });
+            if cached_opt.is_some() {
+                resolved_sessions.push((session_id, cached_opt));
+            } else {
+                resolved_sessions.push((session_id.clone(), None));
+                uncached_jobs.push((idx, path, session_id, stamp));
+            }
+        }
+    }
+
+    if !uncached_jobs.is_empty() {
+        let mut newly_parsed: Vec<(usize, &PathBuf, bool, CachedCopilotSession)> =
+            Vec::with_capacity(uncached_jobs.len());
+        let worker_count = if uncached_jobs.len() >= 8 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8)
+                .min(uncached_jobs.len())
+        } else {
+            1
+        };
+        if worker_count <= 1 {
+            for (idx, path, session_id, stamp) in &uncached_jobs {
+                if let Some(built) = parse_one(
+                    path,
+                    session_id,
+                    cutoff,
+                    specs_fp,
+                    *stamp,
+                    registered_specs,
+                    &mut git_root_cache,
+                    &mut spec_filter_cache,
+                ) {
+                    newly_parsed.push((*idx, *path, stamp.is_some(), built));
+                }
+            }
+        } else {
+            type CopilotParseJob<'a> = (usize, &'a PathBuf, &'a str, Option<CopilotSessionStamp>);
+            let mut buckets: Vec<Vec<CopilotParseJob<'_>>> =
+                (0..worker_count).map(|_| Vec::new()).collect();
+            for (job_i, (idx, path, session_id, stamp)) in uncached_jobs.iter().enumerate() {
+                buckets[job_i % worker_count].push((*idx, *path, session_id.as_str(), *stamp));
+            }
+            let partial_lists: Vec<Vec<(usize, &PathBuf, bool, CachedCopilotSession)>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = buckets
+                        .into_iter()
+                        .map(|bucket| {
+                            scope.spawn(move || {
+                                let mut local_git_cache = std::collections::BTreeMap::new();
+                                let mut local_spec_cache = std::collections::BTreeMap::new();
+                                let mut out = Vec::with_capacity(bucket.len());
+                                for (idx, path, session_id, stamp) in bucket {
+                                    if let Some(built) = parse_one(
+                                        path,
+                                        session_id,
+                                        cutoff,
+                                        specs_fp,
+                                        stamp,
+                                        registered_specs,
+                                        &mut local_git_cache,
+                                        &mut local_spec_cache,
+                                    ) {
+                                        out.push((idx, path, stamp.is_some(), built));
+                                    }
+                                }
+                                out
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect()
+                });
+            for part in partial_lists {
+                newly_parsed.extend(part);
+            }
+        }
+        {
+            let mut guard = copilot_session_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() + newly_parsed.len() >= 1024 {
+                let target_drop = (guard.len() / 2).max(newly_parsed.len()).min(guard.len());
+                let drop_keys: Vec<PathBuf> = guard.keys().take(target_drop).cloned().collect();
+                for k in drop_keys {
+                    guard.remove(&k);
+                }
+            }
+            for (idx, path, has_stamp, built) in newly_parsed {
+                if has_stamp {
+                    guard.insert(path.clone(), built.clone());
+                }
+                resolved_sessions[idx].1 = Some(built);
+            }
+        }
+    }
+
+    for (session_id, parsed_opt) in resolved_sessions {
+        let Some(parsed) = parsed_opt else {
+            continue;
+        };
+        for (m, ep) in &parsed.api_endpoints {
+            model_api_endpoints.entry(m.clone()).or_insert_with(|| ep.clone());
+        }
+        if let Some(ref c) = parsed.cwd {
+            session_cwds.insert(session_id.clone(), c.clone());
+        }
+        for turn in &parsed.turns {
+            if turn.ts >= cutoff && turn.ts <= now {
+                active_sessions.insert(session_id.clone());
+                turns.push(turn.clone());
+            }
+        }
+        for (call_id, rec) in &parsed.calls {
+            let start_in = rec
+                .started_at
+                .is_some_and(|t| t >= cutoff && t <= now);
+            let comp_in = rec
+                .completed_at
+                .is_some_and(|t| t >= cutoff && t <= now);
+            if !start_in && !comp_in {
+                continue;
+            }
+            active_sessions.insert(session_id.clone());
+            let mut merged = if start_in {
+                let mut r = rec.clone();
+                if !comp_in {
+                    r.completed_at = None;
+                    r.success = None;
+                    r.payload_tokens = 0;
+                    r.offloaded = false;
+                    r.sequential_slice = false;
+                    r.trace_total_ms = None;
+                    r.error_detail = "";
+                    r.cache_miss = false;
+                    r.cache_load_failed = false;
+                }
+                r
+            } else {
+                CallRec {
+                    session: rec.session.clone(),
+                    agent_id: rec.agent_id.clone(),
+                    model: rec.model.clone(),
+                    completed_at: rec.completed_at,
+                    success: rec.success,
+                    payload_tokens: rec.payload_tokens,
+                    offloaded: rec.offloaded,
+                    sequential_slice: rec.sequential_slice,
+                    trace_total_ms: rec.trace_total_ms,
+                    error_detail: rec.error_detail,
+                    cache_miss: rec.cache_miss,
+                    cache_load_failed: rec.cache_load_failed,
+                    ..CallRec::default()
+                }
+            };
+            if start_in {
+                seq_counter += 1;
+                merged.seq = seq_counter;
+            }
+            calls.insert((session_id.clone(), call_id.clone()), merged);
         }
     }
 
@@ -1720,6 +2024,7 @@ fn usage_from_homes_with_label(
                             nano_aiu: (est_aic * 1_000_000_000.0).round() as u64,
                             rates,
                             bpe_saved_aic: 0.0,
+                            after_system_notification: false,
                         });
                     }
                     if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
@@ -1926,6 +2231,7 @@ fn usage_from_homes_with_label(
                 nano_aiu: ct.est_nano_aiu,
                 rates: ct.rates,
                 bpe_saved_aic: 0.0,
+                after_system_notification: false,
             });
         }
         for cc in codex_ingest.calls {
@@ -2305,9 +2611,9 @@ fn usage_from_homes_with_label(
                     c.payload_saved_aic += (c.saved_tokens as f64) * rate_j;
                     c.compounded_tokens += c.saved_tokens;
                 }
-            } else {
+            } else if let Some(&last_idx) = stream.idxs.last() {
                 c.turn_bucket_id = -1_000_000_000_i64.saturating_sub((t_ref / 2.0).floor() as i64);
-                let t_last = &turns[*stream.idxs.last().unwrap()];
+                let t_last = &turns[last_idx];
                 if c.model.is_none() {
                     c.model = Some(t_last.model.clone());
                 }
@@ -2567,7 +2873,21 @@ fn usage_from_homes_with_label(
         let med_turn = (!durs.is_empty()).then(|| durs[durs.len() / 2]);
         let mut m_cold_turns = 0usize;
         let mut m_cold_excess_aic = 0.0_f64;
+        let mut m_gt200k_turns = 0usize;
+        let mut m_fast_break_turns = 0usize;
+        let mut m_fast_break_aic = 0.0_f64;
+        let mut m_async_wake_turns = 0usize;
+        let mut m_async_wake_cold_turns = 0usize;
+        let mut m_async_wake_cold_aic = 0.0_f64;
+        let mut prev_turn_by_agent: std::collections::BTreeMap<(&str, &str), (f64, u64, &str)> =
+            std::collections::BTreeMap::new();
         for t in &m_turns {
+            if t.input_tokens > 200_000 {
+                m_gt200k_turns += 1;
+            }
+            if t.after_system_notification {
+                m_async_wake_turns += 1;
+            }
             if t.input_tokens >= 100_000
                 && (t.cache_read_tokens as f64) < (t.input_tokens as f64) * 0.50
                 && t.rates.input > t.rates.cache_read
@@ -2577,16 +2897,41 @@ fn usage_from_homes_with_label(
                     * (0.95 * t.rates.cache_read
                         + 0.05 * cold_prefix_rate(t.cache_write_tokens, t.rates))
                     + (t.output_tokens as f64) * t.rates.output;
-                m_cold_excess_aic += (t.effective_turn_aic() - warm_est).max(0.0);
+                let excess = (t.effective_turn_aic() - warm_est).max(0.0);
+                m_cold_excess_aic += excess;
+                if t.after_system_notification {
+                    m_async_wake_cold_turns += 1;
+                    m_async_wake_cold_aic += excess;
+                }
             }
+            let agent_key = (t.session.as_str(), t.agent_id.as_str());
+            if let Some(&(prev_ts, prev_in, prev_eff)) = prev_turn_by_agent.get(&agent_key) {
+                let gap_s = ((t.ts - (t.duration_ms / 1000.0)) - prev_ts).max(0.0);
+                if gap_s < 30.0
+                    && prev_eff == t.effort.as_str()
+                    && prev_in >= 50_000
+                    && (t.input_tokens as f64) >= (prev_in as f64) * 0.65
+                    && (t.cache_read_tokens as f64) < (t.input_tokens as f64) * 0.50
+                {
+                    m_fast_break_turns += 1;
+                    m_fast_break_aic += t.effective_turn_aic();
+                }
+            }
+            prev_turn_by_agent.insert(agent_key, (t.ts, t.input_tokens, t.effort.as_str()));
         }
+        let m_read_bash_calls = m_calls.iter().filter(|c| c.tool == "read_bash").count();
+        let m_gt200k_pct = (!m_turns.is_empty()).then(|| 100.0 * m_gt200k_turns as f64 / m_turns.len() as f64);
+        let m_api_endpoint = model_api_endpoints.get(&m_id).cloned();
         model_entries.push(json!({
             "model": m_id,
             "display_name": display,
             "tokenizer_profile": crate::prompt_formula::TokenizerProfile::for_model(&m_id).as_str(),
+            "api_endpoint": m_api_endpoint,
             "effort": effort,
             "sessions": sess_set.len(),
             "turns": m_turns.len(),
+            "gt200k_turns": m_gt200k_turns,
+            "gt200k_percent": m_gt200k_pct,
             "input_tokens": in_t,
             "uncached_input_tokens": uncached_t,
             "cache_write_tokens": cw_t,
@@ -2600,6 +2945,12 @@ fn usage_from_homes_with_label(
             "used_usd_api_001": m_used_aic * 0.01,
             "cold_cache_turns": m_cold_turns,
             "cold_cache_excess_aic": m_cold_excess_aic,
+            "fast_prefix_break_turns": m_fast_break_turns,
+            "fast_prefix_break_aic": m_fast_break_aic,
+            "async_wake_turns": m_async_wake_turns,
+            "async_wake_cold_turns": m_async_wake_cold_turns,
+            "async_wake_cold_aic": m_async_wake_cold_aic,
+            "read_bash_calls": m_read_bash_calls,
             "cctx_calls": m_cctx.len(),
             "context_calls": m_cctx
                 .iter()
@@ -2695,6 +3046,14 @@ fn usage_from_homes_with_label(
             cold_excess_aic: m["cold_cache_excess_aic"].as_f64().unwrap_or(0.0),
             output_tokens: m["output_tokens"].as_u64().unwrap_or(0),
             reasoning_tokens: m["reasoning_tokens"].as_u64().unwrap_or(0),
+            read_bash_calls: m["read_bash_calls"].as_u64().unwrap_or(0) as usize,
+            fast_prefix_break_turns: m["fast_prefix_break_turns"].as_u64().unwrap_or(0) as usize,
+            fast_prefix_break_aic: m["fast_prefix_break_aic"].as_f64().unwrap_or(0.0),
+            async_wake_turns: m["async_wake_turns"].as_u64().unwrap_or(0) as usize,
+            async_wake_cold_turns: m["async_wake_cold_turns"].as_u64().unwrap_or(0) as usize,
+            async_wake_cold_aic: m["async_wake_cold_aic"].as_f64().unwrap_or(0.0),
+            gt200k_turns: m["gt200k_turns"].as_u64().unwrap_or(0) as usize,
+            api_endpoint: m["api_endpoint"].as_str().map(str::to_owned),
         })
         .collect();
     let insights = usage_insights::analyze_with_lifecycle(
@@ -2914,7 +3273,9 @@ fn usage_from_homes_with_label(
         let hits = cache.and_then(|c| c.get("hits")).and_then(Value::as_u64).unwrap_or(0);
         let misses = cache.and_then(|c| c.get("misses")).and_then(Value::as_u64).unwrap_or(0);
         let d_hit_pct = (hits + misses > 0).then(|| 100.0 * hits as f64 / (hits + misses) as f64);
-        let qc = d.get("query_cache");
+        let qc = daemon_adm
+            .and_then(|a| a.get("query_cache_totals"))
+            .or_else(|| d.get("query_cache"));
         let qc_hits = qc.and_then(|q| q.get("hits")).and_then(Value::as_u64).unwrap_or(0);
         let qc_misses = qc.and_then(|q| q.get("misses")).and_then(Value::as_u64).unwrap_or(0);
         let qc_retained = qc

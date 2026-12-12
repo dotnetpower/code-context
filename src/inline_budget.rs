@@ -95,7 +95,9 @@ fn trim_tail(items: &mut Vec<Value>, excess: usize) -> (Vec<Value>, usize) {
     let mut dropped = Vec::new();
     let mut removed = 0usize;
     while removed < excess && items.len() > 1 {
-        let item = items.pop().expect("length checked");
+        let Some(item) = items.pop() else {
+            break;
+        };
         removed += item_cost(&item);
         dropped.push(item);
     }
@@ -180,7 +182,9 @@ fn trim_snippets(data: &mut Value, excess: usize) -> usize {
                 {
                     break;
                 }
-                let line = lines.pop().expect("length checked");
+                let Some(line) = lines.pop() else {
+                    break;
+                };
                 let cost = line.as_str().map_or(2, |s| json_string_len(s) + 1);
                 need = need.saturating_sub(cost);
                 removed += cost;
@@ -230,8 +234,9 @@ fn trim_snippets(data: &mut Value, excess: usize) -> usize {
         .iter()
         .filter_map(|s| Some(json!({"path": s.get("path")?, "start": s.get("start")?, "end": s.get("end")?})))
         .collect();
-    if !next.is_empty() {
-        let object = data.as_object_mut().expect("data object");
+    if !next.is_empty()
+        && let Some(object) = data.as_object_mut()
+    {
         let mut merged = next;
         if let Some(existing) = object.get("next_ranges").and_then(Value::as_array) {
             for item in existing {

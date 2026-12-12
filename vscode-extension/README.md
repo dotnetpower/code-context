@@ -2,9 +2,9 @@
   <img src="resources/banner.png" alt="Code Context — local context, less friction" width="100%">
 </p>
 
-# Code Context by dotnetpower (`v0.28.0`)
+# Code Context by dotnetpower (`v0.29.0`)
 
-**Native VS Code source context, zero-schema data/log probes (`pctx`), compaction continuity (`cctx journal`), session-adaptive BPE prompts (`cctx prompt`), and a built-in 189-rule security self-audit (`cctx audit`) on Linux, native Windows (`cctx.exe`), WSL, and SSH.**
+**Native VS Code source context, zero-schema data/log probes (`pctx`), compaction continuity (`cctx journal`), session-adaptive BPE prompts (`cctx prompt`), and a built-in 191-rule security self-audit (`cctx audit`) on Linux, native Windows (`cctx.exe`), WSL, and SSH.**
 Find files, search source, and read block-clamped nearby code with seven native VS Code Language Model Tools (`#cctxNativeContext`, `#cctxNativeGrep`, `#cctxNativeRead`, `#cctxNativeFiles`) backed by one shared Rust daemon, **18 live-wired Pure-Rust runtime kernels**, `<8 KiB` inline guards, rich document anchors (`#toc`, `#slide-N-M`), and live LLM cost telemetry (including Cache TTL & long-session hygiene). Publisher: **dotnetpower** ([migration steps](docs/SETUP.md#extension-details-resources-and-vsix-updates)).
 
 > 💰 **Net LLM cost reduction — not raw byte vanity:** Controlled Copilot A/B trials cut **net session billing by 25.4%** (`4.76B → 3.55B nanoAIU`) and **wall time by 24.7%** (`100%` accuracy). Across **159 live sessions / 7,578 turns (`24h`)**, `cctx` modeled **`$48.88` (`-26.6%`) lower spend** (`~$183.78 → $134.90` @ `$0.001/AIC`) by avoiding **`~1.58B` tokens** — **98.5%** from **avoided turns (`851.8M`)** + **avoided cache re-reads (`701.8M`, `98.7×`)**, **not** raw byte trimming (`7.1M`, `0.5%`).

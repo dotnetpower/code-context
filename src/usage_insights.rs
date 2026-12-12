@@ -65,6 +65,14 @@ pub struct ModelFacts {
     pub cold_excess_aic: f64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
+    pub read_bash_calls: usize,
+    pub fast_prefix_break_turns: usize,
+    pub fast_prefix_break_aic: f64,
+    pub async_wake_turns: usize,
+    pub async_wake_cold_turns: usize,
+    pub async_wake_cold_aic: f64,
+    pub gt200k_turns: usize,
+    pub api_endpoint: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -112,7 +120,19 @@ impl Advisory {
             ),
             "gemini_short_ttl_cliff" => (
                 2,
-                "Gemini 4 ~2m implicit-cache TTL cliff hit; avoid >90s blocking waits (task/shell) and compact near 250K tok via cctx journal.",
+                "Gemini 4 ~2m implicit-cache TTL cliff hit; avoid read_bash polling & >=60s blocking waits, compact near 160K-180K tok / 55-60 turns via cctx journal.",
+            ),
+            "read_bash_poll_storm" => (
+                2,
+                "Excessive read_bash polling burns full-context turns and breaks ~2m TTL; end turn to await automatic completion notification.",
+            ),
+            "stateless_fast_prefix_break" => (
+                2,
+                "Frequent <30s stateless /chat/completions cache breaks (incl. async system.notification wakes & >200K bleed); keep <60s cmds in sync bash, compact at 160K-180K tok, or route long loops to ws:/responses models (e.g. MAI Code 2).",
+            ),
+            "async_notification_cache_break" => (
+                2,
+                "Async system.notification wake-ups break stateless HTTP prompt caches (~18% cold rebuild); keep <60s shell commands in sync bash and reserve mode=async for >=90s builds only.",
             ),
             "cold_cache_spike" | "ttl_cache_expiry" => (
                 2,
@@ -487,12 +507,56 @@ fn advisories(
             out.push(Advisory {
                 code: "cold_cache_spike",
                 message: format!(
-                    "{} had {} large-context cold-cache turns (<50% hit), adding ~{:.1} AIC (${:.2}, {:.0}% of model spend): delegate/compact near 250K tok and use #tctxNativeRun before >60s shell waits to avoid {ttl_hint}.",
+                    "{} had {} large-context cold-cache turns (<50% hit), adding ~{:.1} AIC (${:.2}, {:.0}% of model spend): delegate/compact near 160K-180K tok and use #tctxNativeRun before >60s shell waits to avoid {ttl_hint}.",
                     model.name,
                     model.cold_turns,
                     model.cold_excess_aic,
                     model.cold_excess_aic * 0.001,
                     100.0 * model.cold_excess_aic / model.used_aic,
+                ),
+            });
+        }
+        if model.turns >= 50
+            && model.read_bash_calls >= 20
+            && model.read_bash_calls * 100 >= model.turns * 8
+        {
+            out.push(Advisory {
+                code: "read_bash_poll_storm",
+                message: format!(
+                    "{} issued {} read_bash polls across {} turns ({:.1}% of turns): stop polling read_bash (especially delay>=60s or delay=0 loops); end turn to await automatic completion notification.",
+                    model.name,
+                    model.read_bash_calls,
+                    model.turns,
+                    100.0 * ratio(model.read_bash_calls, model.turns),
+                ),
+            });
+        }
+        if model.fast_prefix_break_turns >= 5 && model.fast_prefix_break_aic >= 20.0 {
+            let ep = model.api_endpoint.as_deref().unwrap_or("stateless HTTP");
+            out.push(Advisory {
+                code: "stateless_fast_prefix_break",
+                message: format!(
+                    "{} ({ep}) suffered {} fast (<30s gap) prefix cache breaks costing ~{:.1} AIC (${:.2}, >200K turns={}/{}): compact near 160K-180K tok via `cctx journal` or route long build/refactor sessions to stateful `ws:/responses` models (e.g. MAI Code 2).",
+                    model.name,
+                    model.fast_prefix_break_turns,
+                    model.fast_prefix_break_aic,
+                    model.fast_prefix_break_aic * 0.001,
+                    model.gt200k_turns,
+                    model.turns,
+                ),
+            });
+        }
+        if model.async_wake_cold_turns >= 5 && model.async_wake_cold_aic >= 20.0 {
+            out.push(Advisory {
+                code: "async_notification_cache_break",
+                message: format!(
+                    "{} suffered {}/{} ({:.1}%) cold-cache rebuilds right after async `system.notification` wakes (+{:.1} AIC / ${:.2}): keep <60s commands in `bash(mode=\"sync\")` and reserve `mode=\"async\"` for >=90s heavy builds only.",
+                    model.name,
+                    model.async_wake_cold_turns,
+                    model.async_wake_turns.max(model.async_wake_cold_turns),
+                    100.0 * ratio(model.async_wake_cold_turns, model.async_wake_turns.max(model.async_wake_cold_turns)),
+                    model.async_wake_cold_aic,
+                    model.async_wake_cold_aic * 0.001,
                 ),
             });
         }
@@ -1255,5 +1319,36 @@ mod tests {
             .find(|a| a.code == "cold_cache_spike")
             .expect("cold_cache_spike advisory");
         assert!(spike.message.contains("~2m implicit-cache TTL cliff"), "{}", spike.message);
+    }
+
+    #[test]
+    fn gemini_read_bash_poll_storm_and_stateless_fast_prefix_break_advisories_fire() {
+        let models = vec![ModelFacts {
+            name: "Gemini 4 Neon (high)".into(),
+            turns: 200,
+            lookups: 100,
+            cctx_calls: 96,
+            used_aic: 250.0,
+            saved_aic: 90.0,
+            read_bash_calls: 30,
+            fast_prefix_break_turns: 8,
+            fast_prefix_break_aic: 45.0,
+            async_wake_turns: 40,
+            async_wake_cold_turns: 8,
+            async_wake_cold_aic: 62.0,
+            gt200k_turns: 160,
+            api_endpoint: Some("/chat/completions".into()),
+            ..ModelFacts::default()
+        }];
+        let insights = analyze_with_lifecycle(&[], &[], &models, 0, 0, &CacheLifecycleFacts::default());
+        assert!(insights.advisories.iter().any(|a| a.code == "read_bash_poll_storm"));
+        assert!(insights
+            .advisories
+            .iter()
+            .any(|a| a.code == "stateless_fast_prefix_break" && a.message.contains("/chat/completions")));
+        assert!(insights
+            .advisories
+            .iter()
+            .any(|a| a.code == "async_notification_cache_break" && a.message.contains("8/40")));
     }
 }

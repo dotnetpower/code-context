@@ -4194,16 +4194,58 @@ pub fn run_self_audit(repo_root: Option<&Path>) -> SelfAuditReport {
         }
     }
 
-    // RT-189 [Medium]: Full 189-axis audit meta-contract verifies zero-regression across all advisories, kernels, and live wiring.
+    // RT-190 [Medium]: Verify live wiring of ipc_framing defenses (TokenBucket, is_idle_expired, validate_jsonrpc_envelope).
+    rules_evaluated += 1;
+    if let Some(root) = repo_root {
+        let d_src = std::fs::read_to_string(root.join("src/daemon.rs")).unwrap_or_default();
+        let s_src = std::fs::read_to_string(root.join("src/shared_mcp.rs")).unwrap_or_default();
+        if !d_src.contains("ipc_framing::TokenBucket")
+            || !d_src.contains("ipc_framing::is_idle_expired")
+            || !s_src.contains("ipc_framing::validate_jsonrpc_envelope")
+        {
+            push(
+                "RT190_IPC_FRAMING_LIVE_WIRING",
+                AuditSeverity::Medium,
+                "security",
+                "ipc_framing security kernels (TokenBucket, is_idle_expired, validate_jsonrpc_envelope) are missing live callers.".into(),
+                "Wire ipc_framing guards into daemon.rs and shared_mcp.rs.",
+            );
+        }
+    }
+
+    // RT-191 [Medium]: Runtime Zero-Panic parity across daemon, diagnostics, inline_budget, and files production hotpaths.
+    rules_evaluated += 1;
+    if let Some(root) = repo_root {
+        let d_src = std::fs::read_to_string(root.join("src/daemon.rs")).unwrap_or_default();
+        let diag_src = std::fs::read_to_string(root.join("src/diagnostics.rs")).unwrap_or_default();
+        let b_src = std::fs::read_to_string(root.join("src/inline_budget.rs")).unwrap_or_default();
+        let f_src = std::fs::read_to_string(root.join("src/files.rs")).unwrap_or_default();
+        if d_src.contains(".expect(\"fast lookup returns raw json\")")
+            || d_src.contains(".expect(\"pending envelope\")")
+            || diag_src.contains("*stream.idxs.last().unwrap()")
+            || b_src.contains(".expect(\"length checked\")")
+            || f_src.contains(".expect(\"compiled glob\")")
+        {
+            push(
+                "RT191_RUNTIME_ZERO_PANIC_PARITY",
+                AuditSeverity::Medium,
+                "reliability",
+                "Detected production .unwrap()/.expect() panic sites in core daemon/diagnostics/budget/files hotpaths.".into(),
+                "Replace production unwrap/expect calls with checked error/Option handling.",
+            );
+        }
+    }
+
+    // RT-189 [Medium]: Full 191-axis audit meta-contract verifies zero-regression across all advisories, kernels, and live wiring.
     rules_evaluated += 1;
     {
-        if rules_evaluated != 189 {
+        if rules_evaluated != 191 {
             push(
                 "RT188_ADVISORY_REMEDIATION_META_CONTRACT",
                 AuditSeverity::Medium,
                 "correctness",
-                format!("Expected 189 evaluated audit rules, got {rules_evaluated}."),
-                "Preserve 189-axis self-audit coverage.",
+                format!("Expected 191 evaluated audit rules, got {rules_evaluated}."),
+                "Preserve 191-axis self-audit coverage.",
             );
         }
     }
@@ -4265,7 +4307,7 @@ mod tests {
     fn self_audit_passes_with_zero_critical_high_or_medium_findings() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let report = run_self_audit(Some(root));
-        assert_eq!(report.rules_evaluated, 189);
+        assert_eq!(report.rules_evaluated, 191);
         assert!(
             report.passed,
             "self-audit failed:\n{}",

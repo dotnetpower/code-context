@@ -942,8 +942,16 @@ fn render_parquet_text(s: &ParquetSummary) -> String {
 // Read-Only SQLite Inspector (`sqlite3 -readonly` + Pure-Rust B-tree Fallback)
 // ============================================================================
 
+const MAX_SQL_QUERY_BYTES: usize = 16 * 1024;
+
 pub fn validate_readonly_sql(raw: &str) -> Result<String> {
-    let stripped = strip_sql_comments(raw);
+    if raw.len() > MAX_SQL_QUERY_BYTES {
+        return Err(invalid(format!(
+            "SQL query exceeds maximum allowed length of {MAX_SQL_QUERY_BYTES} bytes"
+        ))
+        .into());
+    }
+    let stripped = strip_sql_comments(raw)?;
     let trimmed = stripped.trim().trim_end_matches(';').trim();
     if trimmed.is_empty() {
         return Err(invalid("SQL query must not be empty").into());
@@ -1083,6 +1091,11 @@ pub fn validate_readonly_sql(raw: &str) -> Result<String> {
                 | "READFILE"
                 | "EDIT"
                 | "FTS3_TOKENIZER"
+                | "ZEROBLOB"
+                | "RANDOMBLOB"
+                | "PRINTF"
+                | "SQLITE_COMPILEOPTION_GET"
+                | "SQLITE_COMPILEOPTION_USED"
         ) {
             return Err(invalid(format!(
                 "mutating or administrative SQL keyword `{tok}` is forbidden in probe mode"
@@ -1093,7 +1106,7 @@ pub fn validate_readonly_sql(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-fn strip_sql_comments(sql: &str) -> String {
+fn strip_sql_comments(sql: &str) -> Result<String> {
     let mut out = String::with_capacity(sql.len());
     let bytes = sql.as_bytes();
     let mut i = 0;
@@ -1112,10 +1125,18 @@ fn strip_sql_comments(sql: &str) -> String {
         }
         if !in_quoted && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
                 i += 1;
             }
-            i = (i + 2).min(bytes.len());
+            if !closed {
+                return Err(invalid("unterminated block comment `/*` in SQL query").into());
+            }
             out.push(' ');
             continue;
         }
@@ -1134,7 +1155,7 @@ fn strip_sql_comments(sql: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Ok(out)
 }
 
 fn quote_sqlite_ident(name: &str) -> String {
@@ -1240,6 +1261,14 @@ fn run_sqlite3_bounded(
     let safe_path = safe_sqlite_cli_path(db_path);
     let safe_sql = safe_sqlite_cli_sql(sql);
     let mut cmd = Command::new("sqlite3");
+    for var in [
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+    ] {
+        cmd.env_remove(var);
+    }
     cmd.args(["-safe", "-readonly", mode_flag, "-cmd", ".timeout 2000"])
         .arg(&safe_path)
         .arg(safe_sql.as_ref())

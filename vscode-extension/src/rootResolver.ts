@@ -983,6 +983,7 @@ export interface CopilotReadInput extends CopilotRootInput, CopilotReadRangeInpu
   page?: boolean | null;
   outline?: boolean | null;
   compress?: boolean | null;
+  symbol?: string | null;
   ranges?: CopilotReadRangeInput[] | null;
   paths?: string[] | string | null;
 }
@@ -1227,6 +1228,7 @@ export function buildReadArguments(
   page: boolean;
   outline?: boolean;
   compress?: boolean;
+  symbol?: string;
   ranges: Array<{ path: string; start: number; end: number }>;
 } {
   let rawRanges: CopilotReadRangeInput[];
@@ -1366,11 +1368,13 @@ export function buildReadArguments(
   });
   const outline = coerceBoolean(input.outline);
   const compress = coerceBoolean(input.compress);
+  const symbol = typeof input.symbol === 'string' && input.symbol.trim().length > 0 ? input.symbol.trim() : undefined;
   return {
     split_ranges: coerceBoolean(splitRanges) ?? true,
     page: coerceBoolean(input.page) ?? false,
     ...(outline ? { outline: true } : {}),
     ...(compress ? { compress: true } : {}),
+    ...(symbol ? { symbol } : {}),
     ranges: deduplicateAndMergeRanges(normalized, coerceBoolean(splitRanges) ?? true),
   };
 }
