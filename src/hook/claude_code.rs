@@ -404,6 +404,56 @@ mod tests {
     }
 
     #[test]
+    fn host_read_escape_only_covers_ignored_files_and_dockerfile_variants_are_source() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let git_ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["init", "-q"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !git_ok {
+            return;
+        }
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(root.join("src/gen.ts"), "// generated\n").unwrap();
+        std::fs::write(root.join("Dockerfile.distroless"), "FROM scratch\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "src/gen.ts\n").unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let specs = vec![spec(root)];
+        let cwd = root.to_string_lossy().into_owned();
+        let bash = |cmd: &str| {
+            run_hook(
+                &HookEvent::PreToolUse,
+                &json!({"hook_event_name": "PreToolUse", "session_id": "s4", "cwd": cwd,
+                        "tool_name": "Bash", "tool_input": {"command": cmd}}),
+                &specs,
+                state.path(),
+            )
+        };
+        let decision = |v: &Value| v["hookSpecificOutput"]["permissionDecision"].as_str().map(str::to_owned);
+
+        let abused = bash("sed -n '1,100p' src/app.ts # host-read");
+        assert_eq!(decision(&abused).as_deref(), Some("deny"), "{abused}");
+        let reason = abused["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+        assert!(reason.contains("src/app.ts is indexed source") && reason.contains("offset/limit"), "{reason}");
+        assert_eq!(
+            decision(&bash("cd src; cat app.ts | head -5 # host-read")).as_deref(),
+            Some("deny")
+        );
+        // Ignored files keep the escape hatch.
+        assert_eq!(bash("sed -n 1,20p src/gen.ts # host-read"), json!({}));
+        // `Dockerfile.*` variants are source reads now (used to slip past as unknown extensions).
+        assert_eq!(decision(&bash("sed -n 1,40p Dockerfile.distroless")).as_deref(), Some("deny"));
+        assert_eq!(decision(&bash("tail -n 30 src/app.ts")).as_deref(), Some("deny"));
+        assert_eq!(decision(&bash("sed -n 1,80p src/app.ts | grep -n export")).as_deref(), Some("deny"));
+        assert_eq!(bash("git log --oneline | grep fix | head"), json!({}));
+        assert_eq!(bash("ps aux | grep vite"), json!({}));
+    }
+
+    #[test]
     fn user_prompt_submit_checkpoint_reads_claude_transcript_usage() {
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path().join("state");

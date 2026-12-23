@@ -53,9 +53,11 @@ const KNOWN_TEXT_BASENAMES: &[&str] = &[
     "Brewfile",
 ];
 
+/// Escape comment honored only when the read targets are not indexed source (see `host_read_targets_indexed`).
+const HOST_READ_MARKER: &str = "# host-read";
+
 const ALLOW_CMD_MARKERS: &[&str] = &[
     "CCTX_ALLOW_HOST_READ",
-    "# host-read",
     "git ",
     "cargo ",
     "npm ",
@@ -86,7 +88,12 @@ pub enum HookEvent {
 
 fn is_text_extension(path: &Path) -> bool {
     if let Some(name) = path.file_name().and_then(|n| n.to_str())
-        && KNOWN_TEXT_BASENAMES.contains(&name)
+        && (KNOWN_TEXT_BASENAMES.contains(&name)
+            // `Dockerfile.distroless`, `Makefile.ci`, `api.Dockerfile` variants.
+            || KNOWN_TEXT_BASENAMES.iter().any(|base| {
+                name.strip_prefix(base).is_some_and(|rest| rest.starts_with('.'))
+                    || name.strip_suffix(base).is_some_and(|rest| rest.ends_with('.'))
+            }))
     {
         return true;
     }
@@ -96,6 +103,55 @@ fn is_text_extension(path: &Path) -> bool {
             let lower = ext.to_ascii_lowercase();
             TEXT_EXTENSIONS.contains(&lower.as_str())
         })
+}
+
+/// `# host-read` is meant for ignored/excluded files; agents also appended it to plain indexed
+/// source reads (`sed -n 1,100p src/app.ts # host-read`), bypassing code_read. Returns the first
+/// existing, non-ignored text file target under the root; any doubt (no git, ignored) => None.
+fn host_read_targets_indexed(cmd: &str, cwd: &Path, spec: &crate::catalog::Spec) -> Option<String> {
+    let mut base = cwd.to_path_buf();
+    let mut targets = Vec::new();
+    for seg in cmd
+        .split('\n')
+        .flat_map(|line| line.split("&&"))
+        .flat_map(|part| part.split(';'))
+    {
+        let code = seg.split(" #").next().unwrap_or(seg).trim();
+        let (bin, tokens) = first_bin_and_tokens(code);
+        if bin == "cd" {
+            if let Some(dir) = tokens.get(1) {
+                let dir = Path::new(dir.trim_matches(|c| c == '\'' || c == '"'));
+                base = if dir.is_absolute() { dir.to_path_buf() } else { base.join(dir) };
+            }
+            continue;
+        }
+        let first_stage = code.split('|').next().unwrap_or(code);
+        let (bin, tokens) = first_bin_and_tokens(first_stage);
+        if !matches!(bin, "cat" | "head" | "tail" | "sed" | "nl") {
+            continue;
+        }
+        for tok in tokens.iter().skip(1).filter(|t| !t.starts_with('-')) {
+            let path = base.join(tok.trim_matches(|c| c == '\'' || c == '"'));
+            if is_text_extension(&path) && path.is_file() && path.starts_with(&spec.root) {
+                let rel = path.strip_prefix(&spec.root).ok()?.to_path_buf();
+                if !is_excluded_by_prefix(&rel, spec) && !has_skip_segment(&format!("/{}", rel.display())) {
+                    targets.push(rel);
+                }
+            }
+        }
+    }
+    let first = targets.first()?.display().to_string();
+    let ignored = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&spec.root)
+        .args(["check-ignore", "-q", "--"])
+        .args(&targets)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    // 1 = none ignored (all indexed); 0 = some ignored; 128 = not a repo / error => fail open.
+    (ignored.code() == Some(1)).then_some(first)
 }
 
 fn has_skip_segment(s: &str) -> bool {
@@ -176,6 +232,7 @@ fn classify_single_pipeline(segment: &str) -> Option<ShellBypass> {
         if !matches!(
             bin,
             "head" | "tail" | "wc" | "sort" | "uniq" | "cut" | "nl" | "tr" | "sed"
+                | "grep" | "egrep" | "rg" | "awk"
         ) {
             return None;
         }
@@ -187,7 +244,7 @@ fn classify_single_pipeline(segment: &str) -> Option<ShellBypass> {
     if matches!(bin, "find" | "fd") {
         return Some(ShellBypass::Files(bin.to_owned()));
     }
-    if matches!(bin, "cat" | "head" | "sed") {
+    if matches!(bin, "cat" | "head" | "tail" | "sed") {
         if bin == "sed" && !tokens.iter().any(|t| *t == "-n" || t.starts_with("-n")) {
             return None;
         }
@@ -662,6 +719,7 @@ pub fn evaluate_pre_tool_use(payload: &Value, specs: &[crate::catalog::Spec]) ->
         {
             return json!({});
         }
+        let host_read = cmd.contains(HOST_READ_MARKER);
         let Some(bypass) = classify_shell_bypass(cmd) else {
             return json!({});
         };
@@ -686,6 +744,18 @@ pub fn evaluate_pre_tool_use(payload: &Value, specs: &[crate::catalog::Spec]) ->
             }
         }
         let root_str = spec.root.to_string_lossy();
+        if host_read {
+            let cwd = ws_root.map(Path::new).unwrap_or(&spec.root);
+            let Some(indexed) = host_read_targets_indexed(cmd, cwd, spec) else {
+                return json!({});
+            };
+            return json!({
+                "decision": "deny",
+                "reason": format!(
+                    "'# host-read' is only for ignored/excluded files; {indexed} is indexed source. Use mcp_code-context_cctx_code_read(root={root_str:?}, ranges=[{{\"path\":{indexed:?},\"start\":1,\"end\":150}}]) (or a bounded read_file with StartLine/EndLine after CACHE_MISS)."
+                )
+            });
+        }
         let (bin, suggested) = match bypass {
             ShellBypass::Files(b) => (
                 b,
@@ -703,7 +773,7 @@ pub fn evaluate_pre_tool_use(payload: &Value, specs: &[crate::catalog::Spec]) ->
         return json!({
             "decision": "deny",
             "reason": format!(
-                "Shell {bin} source lookup inside registered workspace {root_str}. Use {suggested} to save context tokens (or add '# host-read' if host access is required for excluded files)."
+                "Shell {bin} source lookup inside registered workspace {root_str}. Use {suggested} to save context tokens (after CACHE_MISS, use a bounded read_file with StartLine/EndLine; '# host-read' is only for ignored/excluded files)."
             )
         });
     }
