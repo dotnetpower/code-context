@@ -1,0 +1,24 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "code-context",
+  "displayName": "Code Context",
+  "version": "0.5.4",
+  "description": "Fast local file discovery, source search, and bounded code context for Antigravity agents, backed by the shared Code Context Rust daemon.",
+  "author": {
+    "name": "dotnetpower",
+    "url": "https://github.com/dotnetpower"
+  },
+  "homepage": "https://github.com/dotnetpower/code-context/tree/main/antigravity-plugin",
+  "repository": "https://github.com/dotnetpower/code-context",
+  "license": "MIT",
+  "keywords": [
+    "code",
+    "search",
+    "context",
+    "local"
+  ],
+  "suggestedPrompts": [
+    "Use Code Context to find this project's entry point and show the surrounding source.",
+    "Show my Code Context usage dashboard."
+  ]
+}

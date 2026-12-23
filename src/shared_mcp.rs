@@ -6,49 +6,262 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
-pub fn tools() -> Value {
-    static TOOLS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-    TOOLS.get_or_init(build_tools).clone()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpClientProfile {
+    Default,
+    Antigravity,
+    /// Claude Code (`CCTX_CLIENT_PROFILE=claude-code`): Default budgets/compaction, but compact
+    /// Claude-only instructions and tool descriptions (no VS Code / native-dispatch guidance).
+    ClaudeCode,
 }
 
-fn build_tools() -> Value {
+fn current_client_profile() -> McpClientProfile {
+    match std::env::var("CCTX_CLIENT_PROFILE") {
+        Ok(val) if val.trim().eq_ignore_ascii_case("antigravity") => McpClientProfile::Antigravity,
+        Ok(val) if matches!(val.trim().to_ascii_lowercase().as_str(), "claude-code" | "claude") => {
+            McpClientProfile::ClaudeCode
+        }
+        _ => McpClientProfile::Default,
+    }
+}
+
+fn env_inline_budget_override() -> Option<usize> {
+    std::env::var("CCTX_INLINE_BUDGET_BYTES")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(2_400, crate::inline_budget::MAX_CLIENT_INLINE_BUDGET))
+}
+
+/// `CCTX_MCP_ALWAYS_LOAD_CORE=1` marks the 4 core tools `_meta["anthropic/alwaysLoad"]` (Claude Code plugin).
+fn env_always_load_core() -> bool {
+    std::env::var("CCTX_MCP_ALWAYS_LOAD_CORE").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Line/KiB guidance advertised in the Default-profile `code_read` description, scaled from
+/// `CCTX_INLINE_BUDGET_BYTES` so larger-budget clients batch wider reads instead of paging.
+fn default_read_limits() -> (usize, usize) {
+    read_limits_for_budget(env_inline_budget_override())
+}
+
+fn read_limits_for_budget(budget: Option<usize>) -> (usize, usize) {
+    match budget {
+        Some(budget) if budget > crate::inline_budget::INLINE_BUDGET => {
+            let lines = (budget * 150 / crate::inline_budget::INLINE_BUDGET) / 50 * 50;
+            (lines.max(150), budget / 1024)
+        }
+        _ => (150, 8),
+    }
+}
+
+fn antigravity_inline_budget() -> usize {
+    env_inline_budget_override().unwrap_or(crate::inline_budget::ANTIGRAVITY_INLINE_BUDGET)
+}
+
+fn claude_code_instructions(root: Option<&std::path::Path>) -> String {
+    let root_binding = root
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<abs_root>".to_string());
+    let (read_lines, read_kib) = default_read_limits();
+    format!(
+        "CCTX (root={root_binding}): saved source => code_context (symbol+context, 1 call > Grep+Read; patterns<=8) | code_read (batched ranges <={read_lines}L,<{read_kib}KiB; outline=true then symbol) | code_grep (regex=true for a|b) | code_files (glob) before Read/Grep/Glob/bash grep|cat|sed. Results are watcher snapshots: verify fresh edits by reading, code_sync before absence claims. Batch independent lookups in 1 message. CACHE_MISS => 1 host read, resume next turn (no code_sync/poll). Excluded/ignored/.github/.vscode/tmp => host tools."
+    )
+}
+
+/// Claude Code result compaction (applied after inline-budget fitting, so it only ever shrinks):
+/// drops the routine `freshness` boilerplate (its advice lives once in the server instructions)
+/// and groups per-match `path` keys, which were ~25% of a typical `code_grep` result.
+fn claude_compact_result(name: &Value, text: String) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
+        return text;
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return text;
+    };
+    let mut changed = false;
+    if let Some(fresh) = obj.get("freshness") {
+        let routine = fresh["basis"] == "watcher_snapshot"
+            && fresh["full_disk_verified"] == false
+            && fresh.get("inventory_capped_files").is_none()
+            && matches!(
+                fresh["notice"].as_str(),
+                Some("ok" | "Verify edits w/ live disk read; code_sync before absence.")
+                    | Some("Verify recent edits with code_read or a host policy-aware live disk read; use code_sync before claiming absence.")
+            );
+        if routine {
+            obj.remove("freshness");
+            changed = true;
+        } else if let Some(notice) = fresh.get("notice").cloned() {
+            obj.insert("freshness".into(), json!({"notice": notice}));
+            changed = true;
+        }
+    }
+    let group = |matches: &Value, with_text: bool| -> Option<Value> {
+        let items = matches.as_array()?;
+        let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
+        for item in items {
+            let m = item.as_object()?;
+            let path = m.get("path")?.as_str()?;
+            let line = m.get("line")?.clone();
+            let expected = if with_text { 3 } else { 2 };
+            if m.len() != expected {
+                return None; // unknown extra fields: keep the original shape
+            }
+            let hit = if with_text {
+                json!([line, m.get("text")?.clone()])
+            } else {
+                line
+            };
+            match groups.last_mut() {
+                Some((p, hits)) if p == path => hits.push(hit),
+                _ => groups.push((path.to_owned(), vec![hit])),
+            }
+        }
+        let key = if with_text { "hits" } else { "lines" };
+        Some(Value::Array(
+            groups.into_iter().map(|(path, hits)| json!({"path": path, key: hits})).collect(),
+        ))
+    };
+    match name.as_str() {
+        Some("code_grep") => {
+            if let Some(grouped) = obj.get("matches").and_then(|m| group(m, true)) {
+                obj.insert("matches".into(), grouped);
+                changed = true;
+            }
+        }
+        Some("code_context") => {
+            if let Some(grouped) = obj
+                .get("search")
+                .and_then(|s| s.get("matches"))
+                .and_then(|m| group(m, false))
+            {
+                obj["search"]["matches"] = grouped;
+                changed = true;
+            }
+        }
+        _ => {}
+    }
+    if !changed {
+        return text;
+    }
+    serde_json::to_string(&value).unwrap_or(text)
+}
+
+fn antigravity_instructions(root: Option<&std::path::Path>) -> String {
+    let root_binding = root
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<abs_root>".to_string());
+    format!(
+        "Code Context (root={root_binding}): pass explicit absolute root. Use code_context (symbol+context in 1 call, default radius=15), code_files (glob), code_grep (regex=true for a|b), code_read (outline=true/symbol/batched ranges). On CACHE_MISS do 1 host read, resume cctx next turn."
+    )
+}
+
+pub fn tools() -> Value {
+    match current_client_profile() {
+        McpClientProfile::Antigravity => {
+            static AGY_TOOLS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+            AGY_TOOLS
+                .get_or_init(|| build_tools_for_profile(McpClientProfile::Antigravity))
+                .clone()
+        }
+        McpClientProfile::ClaudeCode => {
+            static CLAUDE_TOOLS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+            CLAUDE_TOOLS
+                .get_or_init(|| build_tools_for_profile(McpClientProfile::ClaudeCode))
+                .clone()
+        }
+        McpClientProfile::Default => {
+            static TOOLS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+            TOOLS
+                .get_or_init(|| build_tools_for_profile(McpClientProfile::Default))
+                .clone()
+        }
+    }
+}
+
+fn build_tools_for_profile(profile: McpClientProfile) -> Value {
     let mut tools = crate::mcp::tools();
     let items = tools["tools"]
         .as_array_mut()
         .expect("static tool schema is an array");
+    let (read_lines, read_kib) = default_read_limits();
+    let read_prefix = format!(
+        "Read ranges, md headings, or outline=true (~98% tok save; <={read_lines}L,<{read_kib}KiB)."
+    );
+    let always_load_core = env_always_load_core();
     for tool in items.iter_mut() {
-        tool["inputSchema"]["properties"]["root"] =
-            json!({"type":"string","description":"Explicit absolute root."});
+        let is_agy = profile == McpClientProfile::Antigravity;
+        if always_load_core
+            && matches!(
+                tool["name"].as_str(),
+                Some("code_context" | "code_read" | "code_grep" | "code_files")
+            )
+        {
+            // Claude Code: keep the core tools out of ToolSearch deferral (saves Turn-0 round trips).
+            tool["_meta"] = json!({"anthropic/alwaysLoad": true});
+        }
+        tool["inputSchema"]["properties"]["root"] = if is_agy {
+            json!({"type":"string","description":"Abs root."})
+        } else {
+            json!({"type":"string","description":"Explicit absolute root."})
+        };
         if tool["name"] != "code_read" && tool["name"] != "code_files" {
-            tool["inputSchema"]["properties"]["paths"] = json!({"type":"array","maxItems":64,"items":{"type":"string"},"description":"Relative path prefixes."});
+            tool["inputSchema"]["properties"]["paths"] = json!({"type":"array","maxItems":64,"items":{"type":"string"},"description": if is_agy { "Rel paths." } else { "Relative path prefixes." }});
             tool["inputSchema"]["properties"]["glob"] = json!({"type":"string"});
-            tool["inputSchema"]["properties"]["max_matches_per_file"] = json!({"type":"integer","minimum":1,"maximum":64,"description":"Per-file cap."});
+            tool["inputSchema"]["properties"]["max_matches_per_file"] = json!({"type":"integer","minimum":1,"maximum":64,"description": if is_agy { "Cap/file." } else { "Per-file cap." }});
+        }
+        let is_files = tool["name"] == "code_files";
+        if is_agy && let Some(props) = tool["inputSchema"]["properties"].as_object_mut() {
+            if let Some(pat) = props.get_mut("pattern").and_then(Value::as_object_mut) {
+                pat.insert("description".into(), json!("Literal (regex=true for a|b)."));
+            }
+            if is_files
+                && let Some(g) = props.get_mut("glob").and_then(Value::as_object_mut)
+            {
+                g.insert("description".into(), json!("Glob (e.g. *.rs)."));
+            }
         }
         if tool["name"] == "code_read" {
             tool["inputSchema"]["properties"]["page"] = json!({"type":"boolean","default":false,
-                "description":"Paginate >150L via next_ranges."});
+                "description": if is_agy { "Page via next_ranges.".to_owned() } else { format!("Paginate >{read_lines}L via next_ranges.") }});
             tool["inputSchema"]["properties"]["split_ranges"] =
                 json!({"type":"boolean","default":true});
             tool["inputSchema"]["properties"]["outline"] = json!({"type":"boolean","default":false,
-                "description":"Symbol/heading outline + lines (~98% tok save)."});
+                "description": if is_agy { "Outline map (~98% save)." } else { "Symbol/heading outline + lines (~98% tok save)." }});
             tool["inputSchema"]["properties"]["compress"] = json!({"type":"boolean","default":false,
-                "description":"Collapse duplicate/blank lines."});
+                "description": if is_agy { "Collapse blank/dup lines." } else { "Collapse duplicate/blank lines." }});
             tool["inputSchema"]["properties"]["symbol"] = json!({"type":"string",
-                "description":"Jump directly to one symbol/heading block in ranges[0].path."});
+                "description": if is_agy { "Jump to symbol/heading in ranges[0].path." } else { "Jump directly to one symbol/heading block in ranges[0].path." }});
         }
         if tool["name"] == "code_context" {
             tool["inputSchema"]["properties"]["patterns"] = json!({"type":"array","maxItems":8,"items":{"type":"string"},
-                "description":"Up to 8 extra patterns merged in 1 call."});
+                "description": if is_agy { "Extra patterns (<=8)." } else { "Up to 8 extra patterns merged in 1 call." }});
+            if is_agy {
+                tool["inputSchema"]["properties"]["radius"]["default"] = json!(15);
+            }
         }
-        let prefix = match tool["name"].as_str() {
-            Some("code_files") => "Find files by name/glob (!content).",
-            Some("code_grep") => "Search lines (literal; Set regex=true for a|b).",
-            Some("code_context") => "Symbol defs/callers/context in 1 call (patterns:[..]<=8; Set regex=true for a|b).",
-            _ => "Read ranges, md headings, or outline=true (~98% tok save; <=150L,<8KiB).",
+        tool["description"] = match profile {
+            McpClientProfile::Antigravity => match tool["name"].as_str() {
+                Some("code_files") => json!("Find files by glob (no content). Pass root."),
+                Some("code_grep") => json!("Search lines (regex=true for a|b). Pass root + max_matches_per_file."),
+                Some("code_context") => json!("Defs/callers/context in 1 call (default radius=15, patterns<=8). Prefer over grep+read_file."),
+                _ => json!("Read batched ranges, symbol block (symbol), or outline (outline=true, ~98% save)."),
+            },
+            McpClientProfile::Default | McpClientProfile::ClaudeCode => {
+                let prefix = match tool["name"].as_str() {
+                    Some("code_files") => "Find files by name/glob (!content).",
+                    Some("code_grep") => "Search lines (literal; Set regex=true for a|b).",
+                    Some("code_context") => "Symbol defs/callers/context in 1 call (patterns:[..]<=8; Set regex=true for a|b).",
+                    _ => read_prefix.as_str(),
+                };
+                if profile == McpClientProfile::ClaudeCode {
+                    json!(format!("{prefix} CACHE_MISS=>1 host read."))
+                } else {
+                    json!(format!(
+                        "{prefix} MCP first (backend MCP tools avoid native extension-host dispatch); Editor Chat (!MCP)=>cctxNative*; CACHE_MISS=>1 host read. Do not duplicate a pending native call."
+                    ))
+                }
+            }
         };
-        tool["description"] = json!(format!(
-            "{prefix} MCP first (backend MCP tools avoid native extension-host dispatch); Editor Chat (!MCP)=>cctxNative*; CACHE_MISS=>1 host read. Do not duplicate a pending native call."
-        ));
     }
     for (name, description) in [
         (
@@ -287,6 +500,31 @@ fn compact_over_budget_read_snippets(parsed: &mut Value) -> bool {
     };
     let mut modified = false;
     for item in snippets.iter_mut() {
+        let path_owned = item
+            .as_object()
+            .and_then(|o| o.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let start_line = item
+            .as_object()
+            .and_then(|o| o.get("start"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        let end_line = item
+            .as_object()
+            .and_then(|o| o.get("end"))
+            .and_then(Value::as_u64)
+            .unwrap_or(start_line);
+        let already_elided = item
+            .as_object()
+            .and_then(|o| o.get("notice"))
+            .and_then(Value::as_str)
+            .is_some_and(|n| {
+                n.contains("OVERLAP_READ")
+                    || n.contains("DUPLICATE_SNIPPET")
+                    || n.contains("SESSION_DEDUP_SNIPPET")
+            });
         let Some(lines) = item
             .as_object_mut()
             .and_then(|o| o.get_mut("lines"))
@@ -294,6 +532,18 @@ fn compact_over_budget_read_snippets(parsed: &mut Value) -> bool {
         else {
             continue;
         };
+        let expected_span = end_line.saturating_sub(start_line).saturating_add(1) as usize;
+        if !already_elided
+            && lines.len() == expected_span
+            && crate::mcp_session_guard::elide_over_budget_read_boilerplate(
+                &path_owned,
+                start_line,
+                end_line,
+                lines,
+            )
+        {
+            modified = true;
+        }
         let orig_len = lines.len();
         let orig_bytes: usize = lines.iter().filter_map(Value::as_str).map(str::len).sum();
         let collapse_dups = orig_len >= 16;
@@ -347,42 +597,249 @@ fn compact_over_budget_read_snippets(parsed: &mut Value) -> bool {
         flush_run(&mut out, &mut run_line, &mut run_count);
 
         let new_bytes: usize = out.iter().filter_map(Value::as_str).map(str::len).sum();
-        if out.len() < orig_len || new_bytes < orig_bytes {
+        let compacted_here = out.len() < orig_len || new_bytes < orig_bytes;
+        if compacted_here {
             *lines = out;
             modified = true;
+        }
+        const WIDE_TIP: &str = "TIP: >150L read compacted; use outline=true (~98% tok save), symbol=\"...\", or compress=true.";
+        if compacted_here
+            && orig_len > 150
+            && new_bytes.saturating_add(WIDE_TIP.len() + 24) < orig_bytes
+            && let Some(obj) = item.as_object_mut()
+        {
+            match obj.get("notice").and_then(Value::as_str).map(str::to_owned) {
+                Some(ref existing) if existing.contains("outline=true") => {}
+                Some(existing) => {
+                    let merged = format!("{existing} | {WIDE_TIP}");
+                    obj.insert("notice".into(), Value::String(merged));
+                    modified = true;
+                }
+                None => {
+                    obj.insert("notice".into(), Value::String(WIDE_TIP.into()));
+                    modified = true;
+                }
+            }
         }
     }
     modified
 }
 
-/// Fused compaction + `<8KiB` inline budget enforcement directly on an already-parsed `Value` (zero double-parse, zero clone).
-fn compact_and_fit_inline_value(name: &str, root: Option<&str>, mut parsed: Value) -> Result<String> {
-    let target_budget = (crate::session_budget::dynamic_tool_inline_budget(0.0) as usize)
-        .min(crate::inline_budget::TARGET_BUDGET);
-    let was_over_budget =
-        name == "code_read" && crate::inline_budget::json_value_len(&parsed) > target_budget;
+/// Attaches a rate-limited `SESSION_BUDGET` nudge onto an already-fitted JSON response
+/// without ever exceeding `target_budget` or losing the nudge to pagination.
+fn maybe_attach_post_fit_nudge(
+    tracker: &mut crate::mcp_session_guard::SessionBudgetTracker,
+    fitted: String,
+    target_budget: usize,
+) -> String {
+    if !tracker.should_nudge_now() || fitted.len().saturating_add(160) > target_budget {
+        return fitted;
+    }
+    let Ok(mut val) = serde_json::from_str::<Value>(&fitted) else {
+        return fitted;
+    };
+    if crate::mcp_session_guard::apply_session_budget_nudge(tracker, &mut val)
+        && let Ok(serialized) = serde_json::to_string(&val)
+        && serialized.len() <= target_budget
+    {
+        return serialized;
+    }
+    fitted
+}
+
+/// Fused compaction + dynamic inline budget enforcement directly on an already-parsed `Value` (zero double-parse, zero clone).
+fn compact_and_fit_inline_value(
+    name: &str,
+    root: Option<&str>,
+    mut parsed: Value,
+    adaptive_match_cap: Option<usize>,
+) -> Result<String> {
+    if current_client_profile() == McpClientProfile::Antigravity {
+        // Antigravity shares one long-lived `shared-mcp` stdio process across independent conversations
+        // on large-context models, so skip process-global session throttling and cross-conversation snippet elision.
+        let target_budget = antigravity_inline_budget();
+        if matches!(name, "code_read" | "code_context") {
+            let _ = compact_snippets_value(&mut parsed);
+        }
+        if name == "code_read" && crate::inline_budget::json_value_len(&parsed) > target_budget {
+            let mut candidate = parsed.clone();
+            if compact_over_budget_read_snippets(&mut candidate)
+                && crate::inline_budget::json_value_len(&candidate) <= target_budget
+            {
+                parsed = candidate;
+            }
+        }
+        let out = if crate::inline_budget::is_inline_managed_tool(name)
+            && crate::inline_budget::json_value_len(&parsed) > target_budget
+        {
+            match crate::inline_budget::fit_inline_value_owned_with_budget(
+                name,
+                root,
+                parsed,
+                target_budget,
+            ) {
+                Ok(fitted) => fitted,
+                Err(original) => serde_json::to_string(&original)?,
+            }
+        } else {
+            serde_json::to_string(&parsed)?
+        };
+        return Ok(out);
+    }
+    let now = Instant::now();
+    let (delivered_so_far, calls_so_far) = {
+        let mut guard = crate::mcp_session_guard::session_budget_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.touch_and_decay_if_idle(now);
+        guard.tool_calls = guard.tool_calls.saturating_add(1);
+        (guard.delivered_bytes, guard.tool_calls)
+    };
+    let fill_ratio = crate::mcp_session_guard::session_context_fill_ratio_with_calls(
+        delivered_so_far,
+        calls_so_far,
+    );
+    let target_budget = env_inline_budget_override().unwrap_or_else(|| {
+        (crate::session_budget::dynamic_tool_inline_budget(fill_ratio) as usize)
+            .min(crate::inline_budget::TARGET_BUDGET)
+    });
     if matches!(name, "code_read" | "code_context") {
         let _ = compact_snippets_value(&mut parsed);
     }
-    if name == "code_read"
-        && (was_over_budget || crate::inline_budget::json_value_len(&parsed) > target_budget)
-    {
-        let _ = compact_over_budget_read_snippets(&mut parsed);
+    if let Some(cap) = adaptive_match_cap {
+        let _ = crate::mcp_session_guard::annotate_adaptive_match_cap_notice(&mut parsed, cap);
     }
-    if crate::inline_budget::is_inline_managed_tool(name)
-        && crate::inline_budget::json_value_len(&parsed) > target_budget
-    {
-        match crate::inline_budget::fit_inline_value_owned(name, root, parsed) {
-            Ok(fitted) => return Ok(fitted),
-            Err(original) => return Ok(serde_json::to_string(&original)?),
+    let pending_context_commits = {
+        let mut guard = crate::mcp_session_guard::session_budget_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let pending = if name == "code_context" {
+            crate::mcp_session_guard::apply_session_context_dedup_staged(
+                &mut guard,
+                name,
+                &mut parsed,
+                now,
+            )
+            .1
+        } else {
+            Vec::new()
+        };
+        let _ = crate::mcp_session_guard::note_reread_loop_with_tracker(
+            &mut guard,
+            name,
+            &mut parsed,
+            target_budget,
+        );
+        pending
+    };
+    if name == "code_read" && crate::inline_budget::json_value_len(&parsed) > target_budget {
+        let mut candidate = parsed.clone();
+        if compact_over_budget_read_snippets(&mut candidate)
+            && crate::inline_budget::json_value_len(&candidate) <= target_budget
+        {
+            parsed = candidate;
         }
     }
-    Ok(serde_json::to_string(&parsed)?)
+    let mut trimmed_by_fit = false;
+    let out = if crate::inline_budget::is_inline_managed_tool(name)
+        && crate::inline_budget::json_value_len(&parsed) > target_budget
+    {
+        match crate::inline_budget::fit_inline_value_owned_with_budget(
+            name,
+            root,
+            parsed,
+            target_budget,
+        ) {
+            Ok(fitted) => {
+                trimmed_by_fit = true;
+                fitted
+            }
+            Err(original) => serde_json::to_string(&original)?,
+        }
+    } else {
+        serde_json::to_string(&parsed)?
+    };
+    let out = {
+        let mut guard = crate::mcp_session_guard::session_budget_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::mcp_session_guard::commit_delivered_context_snippets(
+            &mut guard,
+            &pending_context_commits,
+            if trimmed_by_fit { Some(out.as_str()) } else { None },
+            now,
+        );
+        let final_out = maybe_attach_post_fit_nudge(&mut guard, out, target_budget);
+        guard.delivered_bytes = guard.delivered_bytes.saturating_add(final_out.len() as u64);
+        final_out
+    };
+    Ok(out)
 }
 
-/// Fused single-pass snippet compaction + `<8KiB` inline budget enforcement.
-/// Skips JSON parsing entirely when the response already fits inline and needs no compaction.
+/// Fused single-pass snippet compaction + `<8KiB` inline budget enforcement (stateless default budget).
 pub(crate) fn compact_and_fit_inline(name: &str, root: Option<&str>, text: String) -> String {
+    compact_and_fit_inline_with_tracker(
+        name,
+        root,
+        text,
+        crate::inline_budget::TARGET_BUDGET,
+        None,
+        None,
+    )
+}
+
+/// Live stdio MCP entry point: applies dynamic session budget tightening, cross-turn `code_context`
+/// dedup & boilerplate elision, reread-loop detection, and rate-limited compaction nudges.
+fn compact_and_fit_inline_session(
+    name: &str,
+    root: Option<&str>,
+    text: String,
+    adaptive_match_cap: Option<usize>,
+) -> String {
+    if current_client_profile() == McpClientProfile::Antigravity {
+        return compact_and_fit_inline_with_tracker(
+            name,
+            root,
+            text,
+            antigravity_inline_budget(),
+            None,
+            None,
+        );
+    }
+    let now = Instant::now();
+    let mut guard = crate::mcp_session_guard::session_budget_tracker()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.touch_and_decay_if_idle(now);
+    guard.tool_calls = guard.tool_calls.saturating_add(1);
+    let fill_ratio = crate::mcp_session_guard::session_context_fill_ratio_with_calls(
+        guard.delivered_bytes,
+        guard.tool_calls,
+    );
+    let target_budget = env_inline_budget_override().unwrap_or_else(|| {
+        (crate::session_budget::dynamic_tool_inline_budget(fill_ratio) as usize)
+            .min(crate::inline_budget::TARGET_BUDGET)
+    });
+    let out = compact_and_fit_inline_with_tracker(
+        name,
+        root,
+        text,
+        target_budget,
+        Some(&mut guard),
+        adaptive_match_cap,
+    );
+    guard.delivered_bytes = guard.delivered_bytes.saturating_add(out.len() as u64);
+    out
+}
+
+fn compact_and_fit_inline_with_tracker(
+    name: &str,
+    root: Option<&str>,
+    text: String,
+    target_budget: usize,
+    mut tracker: Option<&mut crate::mcp_session_guard::SessionBudgetTracker>,
+    adaptive_match_cap: Option<usize>,
+) -> String {
     let has_notice_key = text.contains("\"notice\":") || text.contains("\"notice\" :");
     let has_multi_snippets =
         text.len() >= 256 && text.match_indices("\"lines\":").nth(1).is_some();
@@ -391,9 +848,21 @@ pub(crate) fn compact_and_fit_inline(name: &str, root: Option<&str>, text: Strin
             && (text.contains("OVERLAP_READ:") || text.contains("SEQUENTIAL_SLICE")))
             || has_full_sha256_field(&text)
             || has_multi_snippets);
-    let over_budget = text.len() > crate::inline_budget::TARGET_BUDGET
+    let needs_reread_pass = tracker.is_some() && name == "code_read";
+    let needs_context_dedup_pass = tracker.is_some() && name == "code_context";
+    let needs_cap_notice_pass = adaptive_match_cap.is_some();
+    let needs_nudge_pass = tracker
+        .as_deref()
+        .is_some_and(crate::mcp_session_guard::SessionBudgetTracker::should_nudge_now);
+    let over_budget = text.len() > target_budget
         && crate::inline_budget::is_inline_managed_tool(name);
-    if !needs_snippet_pass && !over_budget {
+    if !needs_snippet_pass
+        && !needs_reread_pass
+        && !needs_context_dedup_pass
+        && !needs_cap_notice_pass
+        && !needs_nudge_pass
+        && !over_budget
+    {
         return text;
     }
     let Ok(mut parsed) = serde_json::from_str::<Value>(&text) else {
@@ -404,29 +873,90 @@ pub(crate) fn compact_and_fit_inline(name: &str, root: Option<&str>, text: Strin
     } else {
         false
     };
-    if name == "code_read"
-        && (over_budget
-            || crate::inline_budget::json_value_len(&parsed) > crate::inline_budget::TARGET_BUDGET)
-        && compact_over_budget_read_snippets(&mut parsed)
+    if let Some(cap) = adaptive_match_cap
+        && crate::mcp_session_guard::annotate_adaptive_match_cap_notice(&mut parsed, cap)
     {
         compacted = true;
     }
-    if crate::inline_budget::is_inline_managed_tool(name) {
-        let len_after = crate::inline_budget::json_value_len(&parsed);
-        if len_after > crate::inline_budget::TARGET_BUDGET {
-            match crate::inline_budget::fit_inline_value_owned(name, root, parsed) {
-                Ok(fitted) if fitted.len() < text.len() => return fitted,
-                Ok(_) => return text,
-                Err(original) => {
-                    parsed = original;
+    let dedup_now = Instant::now();
+    let pending_context_commits = if needs_context_dedup_pass
+        && let Some(t) = tracker.as_deref_mut()
+    {
+        let (changed, pending) = crate::mcp_session_guard::apply_session_context_dedup_staged(
+            t,
+            name,
+            &mut parsed,
+            dedup_now,
+        );
+        if changed {
+            compacted = true;
+        }
+        pending
+    } else {
+        Vec::new()
+    };
+    if needs_reread_pass
+        && let Some(t) = tracker.as_deref_mut()
+        && crate::mcp_session_guard::note_reread_loop_with_tracker(
+            t,
+            name,
+            &mut parsed,
+            target_budget,
+        )
+    {
+        compacted = true;
+    }
+    if name == "code_read" && crate::inline_budget::json_value_len(&parsed) > target_budget {
+        let mut candidate = parsed.clone();
+        if compact_over_budget_read_snippets(&mut candidate)
+            && crate::inline_budget::json_value_len(&candidate) <= target_budget
+        {
+            parsed = candidate;
+            compacted = true;
+        }
+    }
+    let mut trimmed_by_fit = false;
+    let fitted_out = if crate::inline_budget::is_inline_managed_tool(name)
+        && crate::inline_budget::json_value_len(&parsed) > target_budget
+    {
+        match crate::inline_budget::fit_inline_value_owned_with_budget(
+            name,
+            root,
+            parsed,
+            target_budget,
+        ) {
+            Ok(fitted) if fitted.len() < text.len() || compacted => {
+                trimmed_by_fit = true;
+                fitted
+            }
+            Ok(_) => text,
+            Err(original) => {
+                if compacted {
+                    serde_json::to_string(&original).unwrap_or(text)
+                } else {
+                    text
                 }
             }
         }
-    }
-    if compacted {
+    } else if compacted {
         serde_json::to_string(&parsed).unwrap_or(text)
     } else {
         text
+    };
+    if let Some(t) = tracker {
+        crate::mcp_session_guard::commit_delivered_context_snippets(
+            t,
+            &pending_context_commits,
+            if trimmed_by_fit {
+                Some(fitted_out.as_str())
+            } else {
+                None
+            },
+            dedup_now,
+        );
+        maybe_attach_post_fit_nudge(t, fitted_out, target_budget)
+    } else {
+        fitted_out
     }
 }
 
@@ -1818,6 +2348,7 @@ fn dispatch_with_root(
     }
     let result = match method {
         "initialize" => {
+            crate::mcp_session_guard::reset_session_budget_tracker();
             let params = &request["params"];
             let requested_version = params["protocolVersion"].as_str().unwrap_or("");
             let supported_versions = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
@@ -1888,14 +2419,23 @@ fn dispatch_with_root(
             let instruction_root = default_root
                 .as_deref()
                 .and_then(|def| normalize_workspace_root_candidate(def, &specs));
-            Ok(
-                json!({"protocolVersion":protocol_version,"capabilities":{"tools":{"listChanged":false}},
-                "serverInfo":{"name":"code-context","version":env!("CARGO_PKG_VERSION")},
-                "instructions": crate::prompt_formula::render(
+            let instructions = match current_client_profile() {
+                McpClientProfile::Antigravity => {
+                    antigravity_instructions(instruction_root.as_deref())
+                }
+                McpClientProfile::ClaudeCode => {
+                    claude_code_instructions(instruction_root.as_deref())
+                }
+                McpClientProfile::Default => crate::prompt_formula::render(
                     crate::prompt_formula::PromptStyle::from_env().unwrap_or_default(),
                     crate::prompt_formula::PromptTarget::Mcp,
                     instruction_root.as_deref(),
-                )}),
+                ),
+            };
+            Ok(
+                json!({"protocolVersion":protocol_version,"capabilities":{"tools":{"listChanged":false}},
+                "serverInfo":{"name":"code-context","version":env!("CARGO_PKG_VERSION")},
+                "instructions": instructions}),
             )
         }
         "ping" => Ok(json!({})),
@@ -1929,6 +2469,12 @@ fn dispatch_with_root(
                 );
             }
             let formatting = Instant::now();
+            let claude_profile = current_client_profile() == McpClientProfile::ClaudeCode;
+            let outcome = if claude_profile {
+                outcome.map(|text| claude_compact_result(&request["params"]["name"], text))
+            } else {
+                outcome
+            };
             let mut result = match outcome {
                 Ok(mut text) => {
                     if trace.is_some() && !text.is_empty() && !text.ends_with('\n') {
@@ -1949,12 +2495,18 @@ fn dispatch_with_root(
                 trace["total_ms"] = json!(started.elapsed().as_secs_f64() * 1000.0);
                 trace["completed_unix_ms"] = json!(daemon::trace_unix_ms());
                 trace["success"] = json!(result["isError"] == false);
-                let compact_footer = json!({
-                    "trace_id": trace["trace_id"],
-                    "operation": trace["operation"],
-                    "success": trace["success"],
-                    "total_ms": (trace["total_ms"].as_f64().unwrap_or(0.0) * 100.0).round() / 100.0,
-                });
+                let total_ms = (trace["total_ms"].as_f64().unwrap_or(0.0) * 100.0).round() / 100.0;
+                // `cctx usage` only parses `total_ms`; Claude Code keeps the tool name/isError itself.
+                let compact_footer = if claude_profile {
+                    json!({"total_ms": total_ms})
+                } else {
+                    json!({
+                        "trace_id": trace["trace_id"],
+                        "operation": trace["operation"],
+                        "success": trace["success"],
+                        "total_ms": total_ms,
+                    })
+                };
                 result["content"]
                     .as_array_mut()
                     .expect("tool content")
@@ -2080,6 +2632,7 @@ fn tool_call(
             let is_host_scratch = [
                 "/.copilot/",
                 "/.claude/",
+                "/.gemini/",
                 "/.vscode/",
                 "/.vscode-server/",
             ]
@@ -2103,6 +2656,7 @@ fn tool_call(
     if arguments.contains_key(daemon::TRACE_ARGUMENT)
         || arguments.contains_key(daemon::PREV_TRACE_ARGUMENT)
         || arguments.contains_key(daemon::CALLER_ARGUMENT)
+        || arguments.contains_key(daemon::INLINE_BUDGET_ARGUMENT)
     {
         return Err(invalid("reserved internal trace argument").into());
     }
@@ -2110,10 +2664,71 @@ fn tool_call(
         let items: Vec<Value> = pending_traces.drain(..).collect();
         arguments.insert(daemon::PREV_TRACE_ARGUMENT.into(), Value::Array(items));
     }
-    if client.as_ref().is_some_and(|c| c.supports_caller_session())
-        && matches!(name, "code_files" | "code_grep" | "code_read" | "code_context")
+    if client.is_none() && allow_connect {
+        *client = Some(daemon::Client::connect_or_start_traced()?);
+    }
+    let profile = current_client_profile();
+    if profile == McpClientProfile::Antigravity
+        && name == "code_context"
+        && !arguments.contains_key("radius")
     {
-        arguments.insert(daemon::CALLER_ARGUMENT.into(), json!(mcp_caller_id()));
+        arguments.insert("radius".into(), json!(15));
+    }
+    let (adaptive_match_cap, inline_budget_hint_value) = if profile == McpClientProfile::Antigravity
+    {
+        (None, antigravity_inline_budget())
+    } else {
+        let (session_delivered, session_calls) = if allow_connect {
+            let mut guard = crate::mcp_session_guard::session_budget_tracker()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.touch_and_decay_if_idle(Instant::now());
+            (guard.delivered_bytes, guard.tool_calls)
+        } else {
+            (0, 0)
+        };
+        let cap = if allow_connect {
+            crate::mcp_session_guard::maybe_inject_adaptive_match_cap_with_calls(
+                name,
+                &mut arguments,
+                session_delivered,
+                session_calls,
+            )
+        } else {
+            None
+        };
+        let hint = env_inline_budget_override().unwrap_or_else(|| {
+            (crate::session_budget::dynamic_tool_inline_budget(
+                crate::mcp_session_guard::session_context_fill_ratio_with_calls(
+                    session_delivered,
+                    session_calls.saturating_add(1),
+                ),
+            ) as usize)
+                .min(crate::inline_budget::TARGET_BUDGET)
+        });
+        (cap, hint)
+    };
+    let sync_client_capability_args =
+        |args: &mut serde_json::Map<String, Value>, active: &daemon::Client| {
+            if active.supports_caller_session()
+                && matches!(name, "code_files" | "code_grep" | "code_read" | "code_context")
+            {
+                args.insert(daemon::CALLER_ARGUMENT.into(), json!(mcp_caller_id()));
+            } else {
+                args.remove(daemon::CALLER_ARGUMENT);
+            }
+            if active.supports_inline_budget_hint() && matches!(name, "code_read" | "code_context")
+            {
+                args.insert(
+                    daemon::INLINE_BUDGET_ARGUMENT.into(),
+                    json!(inline_budget_hint_value),
+                );
+            } else {
+                args.remove(daemon::INLINE_BUDGET_ARGUMENT);
+            }
+        };
+    if let Some(active) = client.as_ref() {
+        sync_client_capability_args(&mut arguments, active);
     }
     if let Some(trace) = trace.as_mut() {
         trace["root"] = json!(root);
@@ -2121,16 +2736,13 @@ fn tool_call(
         trace["prepare_ms"] = json!(prepare_started.elapsed().as_secs_f64() * 1000.0);
     }
     let root_text = root.as_ref().map(|path| path.to_string_lossy().into_owned());
-    let request = Request {
+    let mut request = Request {
         root,
         name: name.into(),
         arguments: Value::Object(arguments),
         compact: true,
     };
     let ipc_started = Instant::now();
-    if client.is_none() && allow_connect {
-        *client = Some(daemon::Client::connect_or_start_traced()?);
-    }
     if let Some(active_client) = client.as_mut() {
         let raw_result = match active_client.call_raw(&request) {
             Ok(bytes) => Ok(bytes),
@@ -2141,6 +2753,9 @@ fn tool_call(
                         "daemon request failed ({first}); reconnect failed ({reconnect})"
                     ))
                 })?;
+                if let Some(obj) = request.arguments.as_object_mut() {
+                    sync_client_capability_args(obj, active_client);
+                }
                 active_client.call_raw(&request)
             }
         };
@@ -2160,13 +2775,25 @@ fn tool_call(
             let mut value: Value = serde_json::from_str(&text)?;
             return finalize_code_status_response(&mut value);
         }
-        return Ok(compact_and_fit_inline(name, root_text.as_deref(), text));
+        return Ok(compact_and_fit_inline_session(
+            name,
+            root_text.as_deref(),
+            text,
+            adaptive_match_cap,
+        ));
     }
     let mut value = daemon::request(&request)?;
     if name == "code_status" {
         return finalize_code_status_response(&mut value);
     }
-    compact_and_fit_inline_value(name, root_text.as_deref(), value)
+    if !allow_connect {
+        return Ok(compact_and_fit_inline(
+            name,
+            root_text.as_deref(),
+            serde_json::to_string(&value)?,
+        ));
+    }
+    compact_and_fit_inline_value(name, root_text.as_deref(), value, adaptive_match_cap)
 }
 
 fn finalize_code_status_response(value: &mut Value) -> Result<String> {
@@ -2437,6 +3064,56 @@ mod compact_tests {
     use super::*;
 
     #[test]
+    fn read_limits_scale_with_inline_budget_override() {
+        assert_eq!(read_limits_for_budget(None), (150, 8));
+        assert_eq!(read_limits_for_budget(Some(4_000)), (150, 8));
+        assert_eq!(read_limits_for_budget(Some(20_480)), (400, 20));
+        assert_eq!(read_limits_for_budget(Some(crate::inline_budget::MAX_CLIENT_INLINE_BUDGET)), (450, 24));
+    }
+
+    #[test]
+    fn claude_compaction_groups_matches_and_drops_routine_freshness() {
+        let fresh = json!({"basis":"watcher_snapshot","generation":3,"returned_file_check":"metadata","full_disk_verified":false,"notice":"ok"});
+        let grep = json!({"matches":[
+            {"path":"a.rs","line":1,"text":"x"},{"path":"a.rs","line":4,"text":"y"},{"path":"b.rs","line":2,"text":"z"}],
+            "total_matches":3,"truncated":false,"freshness":fresh}).to_string();
+        let out: Value = serde_json::from_str(&claude_compact_result(&json!("code_grep"), grep.clone())).unwrap();
+        assert_eq!(out["matches"], json!([{"path":"a.rs","hits":[[1,"x"],[4,"y"]]},{"path":"b.rs","hits":[[2,"z"]]}]));
+        assert!(out.get("freshness").is_none());
+        assert_eq!(out["total_matches"], 3);
+        assert!(claude_compact_result(&json!("code_grep"), grep.clone()).len() < grep.len());
+
+        let ctx = json!({"search":{"matches":[{"path":"a.rs","line":60},{"path":"a.rs","line":70}],"total_matches":2},
+            "snippets":[],"freshness":{"basis":"watcher_snapshot","full_disk_verified":false,"inventory_capped_files":4,"notice":"capped"}}).to_string();
+        let out: Value = serde_json::from_str(&claude_compact_result(&json!("code_context"), ctx)).unwrap();
+        assert_eq!(out["search"]["matches"], json!([{"path":"a.rs","lines":[60,70]}]));
+        assert_eq!(out["freshness"], json!({"notice":"capped"}), "non-routine notices survive");
+
+        // Unknown match fields and non-JSON text pass through untouched.
+        let odd = json!({"matches":[{"path":"a.rs","line":1,"text":"x","column":3}]}).to_string();
+        assert_eq!(claude_compact_result(&json!("code_grep"), odd.clone()), odd);
+        assert_eq!(claude_compact_result(&json!("code_read"), "CACHE_MISS: queued".into()), "CACHE_MISS: queued");
+    }
+
+    #[test]
+    fn claude_code_profile_is_compact_and_host_neutral() {
+        let instr = claude_code_instructions(Some(std::path::Path::new("/repo")));
+        assert!(instr.contains("root=/repo") && instr.contains("CACHE_MISS"));
+        assert!(instr.len() < 600, "claude-code instructions grew: {}", instr.len());
+        let default_tools = build_tools_for_profile(McpClientProfile::Default);
+        let claude_tools = build_tools_for_profile(McpClientProfile::ClaudeCode);
+        let (d, c) = (default_tools["tools"].as_array().unwrap(), claude_tools["tools"].as_array().unwrap());
+        assert_eq!(d.len(), c.len());
+        for (d, c) in d.iter().zip(c) {
+            assert_eq!(d["name"], c["name"]);
+            assert_eq!(d["inputSchema"], c["inputSchema"], "schemas must stay identical");
+            let desc = c["description"].as_str().unwrap();
+            assert!(!desc.contains("cctxNative") && !desc.contains("Editor Chat"), "{desc}");
+            assert!(desc.len() <= d["description"].as_str().unwrap().len());
+        }
+    }
+
+    #[test]
     fn compact_and_fit_elides_medium_subset_and_partial_overlaps_before_budget_trim() {
         // 1. Medium 16-line full-subset overlap (lines 40..55 already read in 1..150) is elided.
         let subset_lines: Vec<String> = (40..=55).map(|i| format!("let v_{i} = {i};")).collect();
@@ -2588,5 +3265,182 @@ mod compact_tests {
         assert_eq!(reqs[7]["id"], 19);
         assert!(status["performance"].get("timing_contract").is_none());
         assert!(status["cache"].get("cold_lookup").is_none());
+    }
+
+    #[test]
+    fn dynamic_session_budget_tightens_under_pressure_and_flags_reread_loop() {
+        assert_eq!(
+            crate::session_budget::dynamic_tool_inline_budget(
+                crate::mcp_session_guard::session_context_fill_ratio(0)
+            ),
+            7_400
+        );
+        assert_eq!(
+            crate::session_budget::dynamic_tool_inline_budget(
+                crate::mcp_session_guard::session_context_fill_ratio(500_000)
+            ),
+            5_400
+        );
+        assert_eq!(
+            crate::session_budget::dynamic_tool_inline_budget(
+                crate::mcp_session_guard::session_context_fill_ratio(650_000)
+            ),
+            3_600
+        );
+        let big_lines: Vec<String> = (1..=90)
+            .map(|i| format!("fn step_{i}() {{ let val = \"{}\"; }}", "x".repeat(60)))
+            .collect();
+        let val = json!([{
+            "path": "src/tight.rs",
+            "start": 1,
+            "end": 90,
+            "sha256": "abcdef012345",
+            "lines": big_lines,
+        }]);
+        let tight = crate::inline_budget::fit_inline_value_owned_with_budget(
+            "code_read",
+            None,
+            val.clone(),
+            3_600,
+        )
+        .expect("must fit tight 3600B budget");
+        assert!(tight.len() <= 3_600, "len={}", tight.len());
+
+        // Live stdio path respects caller target_budget and flags reread loops on 3rd consecutive read
+        // using an isolated tracker (zero parallel test global-state race).
+        let tight_stdio = compact_and_fit_inline_with_tracker(
+            "code_read",
+            None,
+            serde_json::to_string(&val).unwrap(),
+            3_600,
+            None,
+            None,
+        );
+        assert!(tight_stdio.len() <= 3_600, "stdio len={}", tight_stdio.len());
+        let mut isolated = crate::mcp_session_guard::SessionBudgetTracker::new();
+        let small_read = serde_json::to_string(&json!([{
+            "path": "src/reread_loop_test.rs",
+            "start": 1,
+            "end": 2,
+            "sha256": "abcdef012345",
+            "lines": ["fn a() {}", "fn b() {}"],
+        }]))
+        .unwrap();
+        let _ = compact_and_fit_inline_with_tracker(
+            "code_read",
+            None,
+            small_read.clone(),
+            7_399,
+            Some(&mut isolated),
+            None,
+        );
+        let _ = compact_and_fit_inline_with_tracker(
+            "code_read",
+            None,
+            small_read.clone(),
+            7_399,
+            Some(&mut isolated),
+            None,
+        );
+        let third = compact_and_fit_inline_with_tracker(
+            "code_read",
+            None,
+            small_read,
+            7_399,
+            Some(&mut isolated),
+            None,
+        );
+        assert!(third.contains("REREAD_LOOP:"), "expected REREAD_LOOP on 3rd read: {third}");
+
+        // Over-budget multi-snippet read must not burn SESSION_BUDGET cooldown when paginated.
+        let mut nudge_tracker = crate::mcp_session_guard::SessionBudgetTracker::new();
+        nudge_tracker.delivered_bytes = 600_000;
+        nudge_tracker.tool_calls = 50;
+        let big_out = compact_and_fit_inline_with_tracker(
+            "code_read",
+            None,
+            serde_json::to_string(&val).unwrap(),
+            3_600,
+            Some(&mut nudge_tracker),
+            None,
+        );
+        assert!(big_out.len() <= 3_600, "big_out len={}", big_out.len());
+        if big_out.contains("SESSION_BUDGET:") {
+            assert_eq!(nudge_tracker.last_compaction_nudge_call, 50);
+        } else {
+            assert_eq!(nudge_tracker.last_compaction_nudge_call, 0);
+        }
+    }
+
+    #[test]
+    fn session_dedup_does_not_commit_code_context_snippets_dropped_into_next_ranges() {
+        let make_lines = |tag: &str| -> Vec<String> {
+            (1..=35)
+                .map(|i| format!("    let {tag}_line_{i:02} = \"padding_content_for_inline_budget_test_0123456789\";"))
+                .collect()
+        };
+        let multi_ctx = json!({
+            "search": {
+                "matches": [
+                    {"path": "a.rs", "line": 10},
+                    {"path": "b.rs", "line": 10},
+                    {"path": "c.rs", "line": 10}
+                ],
+                "total_matches": 3,
+                "truncated": false
+            },
+            "snippets": [
+                {"path": "a.rs", "start": 1, "end": 35, "sha256": "aaaaaaaaaaaa", "lines": make_lines("a")},
+                {"path": "b.rs", "start": 1, "end": 35, "sha256": "bbbbbbbbbbbb", "lines": make_lines("b")},
+                {"path": "c.rs", "start": 1, "end": 35, "sha256": "cccccccccccc", "lines": make_lines("c")}
+            ]
+        });
+        let mut tracker = crate::mcp_session_guard::SessionBudgetTracker::new();
+        let call1 = compact_and_fit_inline_with_tracker(
+            "code_context",
+            None,
+            serde_json::to_string(&multi_ctx).unwrap(),
+            3_600,
+            Some(&mut tracker),
+            None,
+        );
+        let v1: Value = serde_json::from_str(&call1).unwrap();
+        assert!(
+            v1["next_ranges"].as_array().is_some_and(|arr| !arr.is_empty()),
+            "expected tail snippets deferred to next_ranges: {v1}"
+        );
+        // Follow-up query targeting c.rs (which was dropped into next_ranges) must receive full
+        // lines with NO SESSION_DEDUP_SNIPPET elision.
+        let c_only = json!({
+            "search": {"matches": [{"path": "c.rs", "line": 10}], "total_matches": 1, "truncated": false},
+            "snippets": [
+                {"path": "c.rs", "start": 1, "end": 35, "sha256": "cccccccccccc", "lines": make_lines("c")}
+            ]
+        });
+        let call2 = compact_and_fit_inline_with_tracker(
+            "code_context",
+            None,
+            serde_json::to_string(&c_only).unwrap(),
+            7_399,
+            Some(&mut tracker),
+            None,
+        );
+        assert!(
+            !call2.contains("SESSION_DEDUP_SNIPPET"),
+            "undelivered c.rs snippet must not be elided on first real delivery: {call2}"
+        );
+        // Repeating c.rs AFTER real intact delivery SHOULD elide non-focus lines.
+        let call3 = compact_and_fit_inline_with_tracker(
+            "code_context",
+            None,
+            serde_json::to_string(&c_only).unwrap(),
+            7_399,
+            Some(&mut tracker),
+            None,
+        );
+        assert!(
+            call3.contains("SESSION_DEDUP_SNIPPET"),
+            "already-delivered c.rs snippet should elide on repeat: {call3}"
+        );
     }
 }

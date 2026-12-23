@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Code Context · Antigravity usage</title>
+  <style nonce="__NONCE__">
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #0c1421; color: #e8eef8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 18px 24px; }
+    main { max-width: 1160px; margin: auto; }
+    header, .controls { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+    .eyebrow { color: #6de3c0; font-size: 11px; letter-spacing: .14em; font-weight: 700; }
+    h1 { margin: 3px 0 4px; font-size: clamp(22px, 3vw, 28px); letter-spacing: -.03em; }
+    p { color: #a7b6ce; line-height: 1.45; margin: 0; font-size: 13px; }
+    select, button { font: inherit; background: #16243a; color: #edf4ff; border: 1px solid #3b506f; border-radius: 8px; padding: 6px 10px; }
+    button { cursor: pointer; }
+    button:hover { border-color: #6de3c0; }
+    :focus-visible { outline: 2px solid #6de3c0; outline-offset: 2px; }
+    .controls { justify-content: flex-start; margin: 12px 0 14px; font-size: 13px; }
+    .control-group { display: inline-flex; align-items: center; gap: 8px; }
+    .hero-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
+    .hero-card { background: linear-gradient(155deg, #13253d 0%, #101d30 100%); border: 1px solid #314c70; border-radius: 14px; padding: 16px 18px; }
+    .hero-value { font-size: clamp(24px, 3.2vw, 31px); font-weight: 800; letter-spacing: -.03em; line-height: 1.15; margin: 4px 0 6px; }
+    .hero-sub { font-size: 13px; color: #d5e2f5; font-weight: 500; line-height: 1.4; }
+    .hero-meta { margin-top: 6px; font-size: 11.5px; color: #8fa3bf; line-height: 1.4; }
+    .cost-accent { color: #6de3c0; }
+    .time-accent { color: #7cc8ff; }
+    .bar-track { display: flex; width: 100%; height: 8px; background: #1a2c47; border-radius: 999px; overflow: hidden; margin: 10px 0 8px; }
+    .bar-seg { height: 100%; transition: width .25s ease; }
+    .seg-spent { background: #3b5f8c; }
+    .seg-saved { background: #4cdbb2; }
+    .seg-turns { background: #5fb8ff; }
+    .seg-prefill { background: #4cdbb2; }
+    .seg-io { background: #a891ff; }
+    .bar-legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: #9db0cb; }
+    .dot { display: inline-block; width: 8px; height: 8px; border-radius: 999px; margin-right: 4px; vertical-align: middle; }
+    .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    .card, section { background: #111f32; border: 1px solid #293d59; border-radius: 12px; padding: 14px 16px; }
+    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+    .card h2, .hero-card h2 { font-size: 12px; color: #b7c5d9; margin: 0; font-weight: 600; }
+    .badge { font-size: 10px; padding: 2px 7px; border-radius: 999px; background: #1b2f4d; color: #91b4de; white-space: nowrap; }
+    .badge-ok { background: #133935; color: #6de3c0; }
+    .value { font-size: 24px; font-weight: 700; letter-spacing: -.03em; line-height: 1.15; }
+    #savings, #adoption { color: #6de3c0; }
+    .warn { color: #ffd58a !important; }
+    .bad { color: #f59da5 !important; }
+    .hint { margin-top: 6px; font-size: 12px; color: #a7b6ce; line-height: 1.4; }
+    .health { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+    .pill { background: #0f1b2d; border: 1px solid #253854; border-radius: 10px; padding: 10px 14px; font-size: 12px; }
+    .pill-label { color: #91a3bd; font-size: 11px; margin-bottom: 4px; }
+    .pill-val { color: #e8eef8; font-weight: 600; font-size: 13px; }
+    section { margin-top: 12px; }
+    section h2 { margin: 0; font-size: 15px; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; white-space: nowrap; font-size: 13px; }
+    th, td { padding: 8px 10px; text-align: right; border-bottom: 1px solid #293d59; }
+    th { color: #a7b6ce; font-size: 12px; font-weight: 500; }
+    th:first-child, td:first-child { text-align: left; }
+    .cell-good { color: #6de3c0; font-weight: 600; }
+    .cell-time { color: #7cc8ff; font-weight: 600; }
+    .cell-muted { color: #7e92ad; }
+    .advisory-list { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 8px; }
+    .advisory-item { display: flex; gap: 10px; align-items: baseline; font-size: 12.5px; color: #cad8ec; background: #0e1a2b; border: 1px solid #243752; border-radius: 8px; padding: 8px 12px; line-height: 1.45; }
+    .advisory-code { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 11px; color: #ffd58a; background: #2c2415; border: 1px solid #4f3f1d; border-radius: 6px; padding: 1px 6px; white-space: nowrap; }
+    #empty { padding: 14px 0; }
+    .notice { border-left: 3px solid #6de3c0; padding: 6px 14px; margin: 12px 0 0; font-size: 12.5px; color: #c7d5e8; }
+    #error { background: #49232c; border: 1px solid #f59da5; border-radius: 8px; padding: 12px; color: #ffe1e4; margin-bottom: 12px; }
+    #warnings { color: #ffd58a; margin-bottom: 10px; }
+    details { margin-top: 10px; color: #a7b6ce; font-size: 12px; line-height: 1.55; }
+    details p { margin-top: 5px; font-size: 12px; }
+    summary { cursor: pointer; color: #e8eef8; }
+    footer { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 12px; color: #91a3bd; font-size: 12px; }
+    [hidden] { display: none !important; }
+    @media (max-width: 900px) { .hero-cards { grid-template-columns: 1fr; } .cards, .health { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 520px) { body { padding: 14px 12px; } .cards, .health { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div><div class="eyebrow">CODE CONTEXT / ANTIGRAVITY</div><h1>Your context, cost &amp; time saved.</h1></div>
+    <span class="hint">Local-only · Trace-replayed cost &amp; time model · Real wall-clock telemetry</span>
+  </header>
+  <div class="controls">
+    <span class="control-group">
+      <label for="scope">MCP Scope</label>
+      <select id="scope"><option value="all" selected>All recorded connections</option><option value="current">Current MCP connection</option></select>
+    </span>
+    <span class="control-group">
+      <label for="window">Transcript Window</label>
+      <select id="window">
+        <option value="1">Last 1 hour</option>
+        <option value="6">Last 6 hours</option>
+        <option value="8" selected>Last 8 hours</option>
+        <option value="24">Last 24 hours</option>
+      </select>
+    </span>
+    <button id="refresh" type="button">Refresh</button>
+    <label><input id="automatic" type="checkbox" checked> Auto-refresh (3s)</label>
+  </div>
+  <p id="error" role="alert" hidden></p>
+  <p id="warnings" role="status" hidden></p>
+  <div id="metrics" hidden>
+    <div class="hero-cards">
+      <article class="hero-card">
+        <div class="card-head">
+          <h2 id="cost-title">Estimated cost savings (8h)</h2>
+          <span class="badge badge-ok" id="cost-source-badge">Trace-replayed</span>
+        </div>
+        <div class="hero-value cost-accent" id="cost-saved">—</div>
+        <div class="hero-sub" id="cost-compare">Waiting for Antigravity usage telemetry…</div>
+        <div class="bar-track" aria-hidden="true">
+          <div class="bar-seg seg-spent" id="bar-cost-spent"></div>
+          <div class="bar-seg seg-saved" id="bar-cost-saved"></div>
+        </div>
+        <div class="bar-legend" id="cost-legend"></div>
+        <div class="hero-meta" id="cost-breakdown">Modeled USD equivalent @ $0.001/AIC (not provider billing).</div>
+      </article>
+      <article class="hero-card">
+        <div class="card-head">
+          <h2 id="time-title">Estimated time savings (8h)</h2>
+          <span class="badge" id="time-turns-badge">Avoided turns</span>
+        </div>
+        <div class="hero-value time-accent" id="time-saved">—</div>
+        <div class="hero-sub" id="time-breakdown">Waiting for Antigravity turn telemetry…</div>
+        <div class="bar-track" aria-hidden="true">
+          <div class="bar-seg seg-turns" id="bar-time-turns"></div>
+          <div class="bar-seg seg-prefill" id="bar-time-prefill"></div>
+          <div class="bar-seg seg-io" id="bar-time-io"></div>
+        </div>
+        <div class="bar-legend" id="time-legend"></div>
+        <div class="hero-meta" id="time-wall">Turns + prompt prefill + in-memory index lookup savings.</div>
+      </article>
+    </div>
+
+    <div class="cards">
+      <article class="card">
+        <div class="card-head"><h2 id="adoption-title">Source adoption (8h)</h2><span class="badge">Global</span></div>
+        <div class="value" id="adoption">—</div>
+        <p class="hint" id="adoption-detail">Waiting for Antigravity transcripts…</p>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2 id="cache-title">Prompt cache hit (8h)</h2><span class="badge">Global</span></div>
+        <div class="value" id="cache-hit">—</div>
+        <p class="hint" id="token-detail">Observed from local Antigravity transcripts.</p>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>Net MCP tokens avoided</h2><span class="badge" id="mcp-badge-1">All MCP</span></div>
+        <div class="value" id="savings">—</div>
+        <p class="hint" id="savings-hint">Unique-file net baseline (repeat reads penalized).</p>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>Observed MCP calls</h2><span class="badge" id="mcp-badge-2">All MCP</span></div>
+        <div class="value" id="calls">0</div>
+        <p class="hint" id="outcomes"></p>
+      </article>
+    </div>
+
+    <div class="health">
+      <div class="pill"><div class="pill-label">Real wall-clock median (Global)</div><div class="pill-val" id="wall-latency">—</div></div>
+      <div class="pill"><div class="pill-label">Host &gt;10KiB offloads (target 0)</div><div class="pill-val" id="host-offloads">—</div></div>
+      <div class="pill"><div class="pill-label">Turn waste: grep→read · 3x+ slices</div><div class="pill-val" id="turn-waste">—</div></div>
+      <div class="pill"><div class="pill-label">Avg tok/turn · Peak thread ctx</div><div class="pill-val" id="ctx-load">—</div></div>
+    </div>
+    <p class="notice" id="coverage"></p>
+
+    <section id="model-section" hidden>
+      <h2 id="model-heading">Cost &amp; time savings by model (8h)</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Model</th>
+              <th scope="col">Sessions / Turns</th>
+              <th scope="col">Cache Hit</th>
+              <th scope="col">Adoption</th>
+              <th scope="col">Used (est.)</th>
+              <th scope="col">Cost Saved (est.)</th>
+              <th scope="col">Time Saved (est.)</th>
+            </tr>
+          </thead>
+          <tbody id="model-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="advisory-section" hidden>
+      <h2 id="advisory-heading">Optimization advisories (8h)</h2>
+      <ul class="advisory-list" id="advisory-list"></ul>
+    </section>
+
+    <section>
+      <h2>MCP tool activity</h2>
+      <p id="empty">No MCP calls recorded yet. Ask Antigravity to inspect a file or symbol with Code Context, then refresh.</p>
+      <div class="table-wrap">
+        <table id="operations" hidden>
+          <thead><tr><th scope="col">Tool</th><th scope="col">Calls</th><th scope="col">Failures</th><th scope="col">Index misses</th><th scope="col">Truncated</th><th scope="col">Returned ~tok</th><th scope="col">Net avoided ~tok</th><th scope="col">Daemon IPC</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <details>
+        <summary>How cost savings, time savings, and adoption are calculated</summary>
+        <p><strong>Cost savings (est.):</strong> Powered by <code>cctx usage --json</code> trace replay across local Antigravity transcripts using per-model input/cache-read/output rates (@ $0.001/AIC). Combines smaller tool payloads, pre-compaction cached prefix re-reads, avoided search→read round-trip turns, and formula prompt compression. Modeled estimate — not a provider invoice.</p>
+        <p><strong>Time savings (est.):</strong> Sum of (1) avoided LLM round-trip latency using measured per-model Antigravity turn durations (parallel bursts capped per turn bucket so concurrent calls never double-count), (2) prompt prefill time saved at 200K tok/s, and (3) in-memory trigram index lookup speed vs disk search.</p>
+        <p><strong>Honest source adoption:</strong> Excludes non-source/host paths (<code>/tmp</code>, <code>.github</code>, <code>.gemini</code>, <code>browser_sandbox</code>), <code>search_web</code>, pre-edit <code>read_file → edit_file</code> checks, and hook-blocked fallbacks that never executed.</p>
+      </details>
+    </section>
+    <footer><span id="session-count"></span><span id="updated" role="status" aria-live="polite"></span></footer>
+  </div>
+</main>
+<script nonce="__NONCE__">
+  const $ = (id) => document.getElementById(id);
+  const format = (value) => new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 }).format(value);
+  const pct = (value) => `${Number(value).toFixed(1)}%`;
+  const usd = (value) => `$${Number(value || 0).toFixed(2)}`;
+  const plural = (n, singular, pluralWord = `${singular}s`) => `${format(n)} ${n === 1 ? singular : pluralWord}`;
+  const compact = (value) => value >= 1e6 ? `${(value / 1e6).toFixed(2)}M` : value >= 1e3 ? `${(value / 1e3).toFixed(1)}K` : format(value);
+  const delta = (value) => value === null ? 'Not measured' : `~${format(value)}`;
+  const msText = (v) => v === null || v === undefined ? '—' : v >= 1000 ? `${(v / 1000).toFixed(1)}s` : `${v}ms`;
+  const durText = (secs) => {
+    const s = Math.max(0, Math.round(Number(secs || 0)));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${r}s`;
+    return `${r}s`;
+  };
+  const setLegend = (el, items) => {
+    el.replaceChildren();
+    for (const item of items) {
+      const span = document.createElement('span');
+      const dot = document.createElement('span');
+      dot.className = `dot ${item.cls}`;
+      span.append(dot, document.createTextNode(item.label));
+      el.append(span);
+    }
+  };
+  let controller = null;
+  async function refresh() {
+    if (controller) controller.abort();
+    const current = new AbortController();
+    controller = current;
+    const timeoutId = setTimeout(() => current.abort(), 5000);
+    try {
+      const scope = $('scope').value;
+      const win = $('window').value;
+      const response = await fetch(`api/usage?scope=${encodeURIComponent(scope)}&window=${encodeURIComponent(win)}`, {
+        cache: 'no-store', signal: current.signal,
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      const t = data.totals;
+      const agy = data.antigravity || {};
+      const sav = data.savings || null;
+      const winLabel = `${agy.windowHours ?? win}h`;
+      const mcpScopeLabel = scope === 'all' ? 'All MCP' : 'Current MCP';
+      $('mcp-badge-1').textContent = mcpScopeLabel;
+      $('mcp-badge-2').textContent = mcpScopeLabel;
+      $('cost-title').textContent = `Estimated cost savings (${winLabel})`;
+      $('time-title').textContent = `Estimated time savings (${winLabel})`;
+      $('adoption-title').textContent = `Source adoption (${winLabel})`;
+      $('cache-title').textContent = `Prompt cache hit (${winLabel})`;
+      $('model-heading').textContent = `Cost & time savings by model (${winLabel})`;
+      $('advisory-heading').textContent = `Optimization advisories (${winLabel})`;
+
+      if (sav && (sav.savedUsd > 0 || sav.usedUsd > 0 || sav.timeSavedSecs > 0)) {
+        const totalUsd = Math.max(0.0001, sav.withoutCctxUsd);
+        const spentPct = Math.min(100, Math.max(0, (sav.usedUsd / totalUsd) * 100));
+        const savedPctBar = Math.max(0, 100 - spentPct);
+        $('cost-source-badge').textContent = sav.source === 'cctx_cli' ? 'Trace-replayed' : 'Transcript est.';
+        $('cost-saved').textContent = `${usd(sav.savedUsd)} saved · ${pct(sav.savingsPct)} less`;
+        $('cost-compare').textContent = `Without cctx ~${usd(sav.withoutCctxUsd)} → With cctx ${usd(sav.usedUsd)} · ~${compact(sav.tokensAvoided)} tokens avoided`;
+        $('bar-cost-spent').style.width = `${spentPct.toFixed(1)}%`;
+        $('bar-cost-saved').style.width = `${savedPctBar.toFixed(1)}%`;
+        setLegend($('cost-legend'), [
+          { cls: 'seg-spent', label: `With cctx ${usd(sav.usedUsd)} (${pct(spentPct)})` },
+          { cls: 'seg-saved', label: `Saved ${usd(sav.savedUsd)} (${pct(sav.savingsPct)})` },
+        ]);
+        const multPart = sav.cacheRereadMultiplier > 0 ? ` (${sav.cacheRereadMultiplier.toFixed(1)}x cache)` : '';
+        $('cost-breakdown').textContent = `Payloads ${compact(sav.smallerPayloadsTokens)} + Cache re-reads ${compact(sav.cacheRereadTokens)}${multPart} + Avoided turns ${compact(sav.avoidedTurnTokens)} · USD @ $0.001/AIC, not a bill.`;
+
+        const totalSecs = Math.max(0.1, sav.timeSavedSecs);
+        const tTurnsPct = (sav.turnTimeSavedSecs / totalSecs) * 100;
+        const tPrefillPct = (sav.prefillTimeSavedSecs / totalSecs) * 100;
+        const tIoPct = Math.max(0, 100 - tTurnsPct - tPrefillPct);
+        $('time-saved').textContent = `~${durText(sav.timeSavedSecs)} saved`;
+        $('time-turns-badge').textContent = `~${format(Math.round(sav.effectiveAvoidedTurns || sav.avoidedTurns || 0))} avoided turns`;
+        $('time-breakdown').textContent = `Avoided turns ~${durText(sav.turnTimeSavedSecs)} · Prefill ~${durText(sav.prefillTimeSavedSecs)} · Index I/O ~${durText(sav.ioTimeSavedSecs)}`;
+        $('bar-time-turns').style.width = `${tTurnsPct.toFixed(1)}%`;
+        $('bar-time-prefill').style.width = `${tPrefillPct.toFixed(1)}%`;
+        $('bar-time-io').style.width = `${tIoPct.toFixed(1)}%`;
+        setLegend($('time-legend'), [
+          { cls: 'seg-turns', label: `Turns ${pct(tTurnsPct)}` },
+          { cls: 'seg-prefill', label: `Prefill ${pct(tPrefillPct)}` },
+          { cls: 'seg-io', label: `Index I/O ${pct(tIoPct)}` },
+        ]);
+        $('time-wall').textContent = `Parallel turn bursts capped per turn · Real tool median: cctx ${msText(agy.cctxMedianWallMs)} vs shell ${msText(agy.shellMedianWallMs)}`;
+      } else {
+        $('cost-source-badge').textContent = 'No turns yet';
+        $('cost-saved').textContent = '—';
+        $('cost-compare').textContent = `No Antigravity transcript activity in the last ${winLabel}.`;
+        $('bar-cost-spent').style.width = '0%';
+        $('bar-cost-saved').style.width = '0%';
+        $('cost-legend').replaceChildren();
+        $('cost-breakdown').textContent = 'Modeled USD equivalent @ $0.001/AIC (not provider billing).';
+        $('time-saved').textContent = '—';
+        $('time-turns-badge').textContent = '0 avoided turns';
+        $('time-breakdown').textContent = `No time savings recorded in the last ${winLabel}.`;
+        $('bar-time-turns').style.width = '0%';
+        $('bar-time-prefill').style.width = '0%';
+        $('bar-time-io').style.width = '0%';
+        $('time-legend').replaceChildren();
+        $('time-wall').textContent = 'Turns + prompt prefill + in-memory index lookup savings.';
+      }
+
+      const modelList = Array.isArray(sav?.models) ? sav.models : [];
+      $('model-rows').replaceChildren();
+      for (const m of modelList) {
+        const tr = document.createElement('tr');
+        const noLookups = m.adoptionPct === null || m.adoptionPct === undefined;
+        const cells = [
+          { text: m.model, cls: '' },
+          { text: `${format(m.sessions)} / ${format(m.turns)}`, cls: '' },
+          { text: m.cacheHitPct !== null && m.cacheHitPct !== undefined ? pct(m.cacheHitPct) : '—', cls: '' },
+          { text: noLookups ? '— (no source)' : pct(m.adoptionPct), cls: noLookups ? 'cell-muted' : '' },
+          { text: usd(m.usedUsd), cls: '' },
+          { text: usd(m.savedUsd), cls: m.savedUsd > 0 ? 'cell-good' : 'cell-muted' },
+          { text: m.timeSavedSecs > 0 ? `~${durText(m.timeSavedSecs)}` : '—', cls: m.timeSavedSecs > 0 ? 'cell-time' : 'cell-muted' },
+        ];
+        for (const c of cells) {
+          const td = document.createElement('td');
+          td.textContent = c.text;
+          if (c.cls) td.className = c.cls;
+          tr.append(td);
+        }
+        $('model-rows').append(tr);
+      }
+      $('model-section').hidden = modelList.length === 0;
+
+      const advList = Array.isArray(sav?.advisories) ? sav.advisories : [];
+      $('advisory-list').replaceChildren();
+      for (const adv of advList) {
+        const li = document.createElement('li');
+        li.className = 'advisory-item';
+        const code = document.createElement('span');
+        code.className = 'advisory-code';
+        code.textContent = adv.code;
+        const msg = document.createElement('span');
+        msg.textContent = adv.message;
+        li.append(code, msg);
+        $('advisory-list').append(li);
+      }
+      $('advisory-section').hidden = advList.length === 0;
+
+      const rows = Object.entries(data.operations).sort(([a], [b]) => a.localeCompare(b));
+      let rowReturnedSum = 0;
+      let rowAvoidedSum = 0;
+      let hasAvoided = false;
+      $('rows').replaceChildren();
+      for (const [name, op] of rows) {
+        const retTok = Math.ceil(op.responseBytes / 4);
+        rowReturnedSum += retTok;
+        const saved = op.baselineCalls ? Math.trunc((op.baselineBytes - op.baselineResponseBytes) / 4) : null;
+        if (saved !== null) {
+          rowAvoidedSum += saved;
+          hasAvoided = true;
+        }
+        const row = document.createElement('tr');
+        for (const value of [name, format(op.calls), format(op.failures), format(op.cacheMisses), format(op.inlineTruncations || 0),
+          `~${format(retTok)}`, delta(saved), `${(op.totalMs / op.calls).toFixed(1)} ms`]) {
+          const cell = document.createElement('td');
+          cell.textContent = value;
+          row.append(cell);
+        }
+        $('rows').append(row);
+      }
+
+      $('savings').textContent = hasAvoided ? delta(rowAvoidedSum) : '—';
+      $('savings').classList.toggle('bad', hasAvoided && rowAvoidedSum < 0);
+      const uniqueNote = t.uniqueFilesMeasured ? `${plural(t.uniqueFilesMeasured, 'unique file')} · ${plural(t.repeatFileReads || 0, 'repeat slice')}` : 'Unique-file net baseline (repeat reads penalized).';
+      $('savings-hint').textContent = uniqueNote;
+
+      $('calls').textContent = format(t.calls);
+      const truncPct = t.calls ? ((t.inlineTruncations || 0) / t.calls) * 100 : 0;
+      $('outcomes').textContent = `${plural(t.failures, 'failure')} · ${plural(t.cacheMisses, 'index miss', 'index misses')} · ${format(t.inlineTruncations || 0)} truncated (${pct(truncPct)})`;
+
+      const displayAdoption = sav?.adoptionPct !== null && sav?.adoptionPct !== undefined ? sav.adoptionPct : agy.adoptionPct;
+      $('adoption').textContent = displayAdoption !== null && displayAdoption !== undefined ? pct(displayAdoption) : '—';
+      $('adoption').classList.toggle('warn', displayAdoption !== null && displayAdoption < 70);
+      if (sav && sav.cctxCalls !== null && sav.builtinSourceCalls !== null) {
+        const extras = [];
+        if (sav.excludedPreEditCalls > 0) extras.push(`${format(sav.excludedPreEditCalls)} pre-edit`);
+        if (sav.hookBlockedFallbacks > 0) extras.push(`${format(sav.hookBlockedFallbacks)} hook-blocked`);
+        const extraStr = extras.length ? ` (excl. ${extras.join(', ')})` : '';
+        $('adoption-detail').textContent = `cctx ${format(sav.cctxCalls)} · read_file ${format(sav.builtinSourceCalls)} · shell ${format(sav.shellSourceCalls ?? 0)}${extraStr}`;
+      } else {
+        $('adoption-detail').textContent = agy.turns
+          ? `cctx ${format(agy.cctxCalls)} · read_file ${format(agy.sourceReadFileCalls)} · shell ${format(agy.shellSearchCalls)}`
+          : `No Antigravity transcript activity in the last ${winLabel}.`;
+      }
+
+      $('cache-hit').textContent = agy.cacheHitPct !== null && agy.cacheHitPct !== undefined ? pct(agy.cacheHitPct) : '—';
+      const rebuildPart = agy.cacheMissRebuilds
+        ? ` · ${plural(agy.cacheMissRebuilds, 'rebuild')} (${compact(agy.cacheMissRebuildTokens)} uncached)`
+        : '';
+      $('token-detail').textContent = agy.turns
+        ? `in ${compact(agy.inputTokens)} · cache ${compact(agy.cacheReadTokens)} · out ${compact(agy.outputTokens)} · ${plural(agy.turns, 'turn')}${rebuildPart}`
+        : 'Transcript token counts unavailable.';
+
+      $('wall-latency').textContent = `cctx ${msText(agy.cctxMedianWallMs)} · read ${msText(agy.readFileMedianWallMs)} · shell ${msText(agy.shellMedianWallMs)}`;
+      $('host-offloads').textContent = agy.turns ? `${format(agy.hostOffloads || 0)} offloads` : '—';
+      $('host-offloads').classList.toggle('warn', (agy.hostOffloads || 0) > 0);
+      $('turn-waste').textContent = agy.turns ? `${format(agy.grepThenReadSplits || 0)} splits · ${format(agy.multiReadFiles || 0)} files` : '—';
+      $('turn-waste').classList.toggle('warn', ((agy.grepThenReadSplits || 0) + (agy.multiReadFiles || 0)) > 0);
+      $('ctx-load').textContent = agy.avgTokensPerTurn ? `${compact(agy.avgTokensPerTurn)}/turn · peak ${compact(agy.maxPromptTokens || 0)}` : '—';
+
+      const readCtxFailures = ['code_read', 'code_context'].reduce((sum, k) => sum + (data.operations[k]?.failures || 0) + (data.operations[k]?.cacheMisses || 0), 0);
+      const failNote = readCtxFailures ? `; ${plural(readCtxFailures, 'failed/miss call')} excluded` : '';
+      const wireNote = data.wireTokensSaved > 0
+        ? ` · Wire compaction saved ~${format(data.wireTokensSaved)} tok (${pct(data.wireCompactionPct)})`
+        : '';
+      $('coverage').textContent = `${format(t.baselineCalls)} read/context calls with net baseline; ${format(t.baselineUnavailable)} unmeasured${failNote}. Delivered ~${format(rowReturnedSum)} tok${wireNote}.`;
+
+      $('empty').hidden = t.calls > 0;
+      $('operations').hidden = t.calls === 0;
+      $('session-count').textContent = `${plural(data.sessions, 'recorded MCP connection')} · ${plural(agy.sessions || 0, 'Antigravity session')} in ${winLabel}`;
+      $('updated').textContent = `Updated ${new Date(data.updatedAt).toLocaleTimeString('en-US', { hour12: false })}`;
+      $('warnings').textContent = data.warnings.join(' ');
+      $('warnings').hidden = data.warnings.length === 0;
+      $('error').hidden = true;
+      $('metrics').hidden = false;
+    } catch (error) {
+      if (error.name === 'AbortError' && controller !== current) return;
+      $('error').textContent = `Usage unavailable: ${error.message}. Keep the Antigravity MCP connection running, then retry.`;
+      $('error').hidden = false;
+      $('metrics').hidden = true;
+    } finally {
+      clearTimeout(timeoutId);
+      if (controller === current) controller = null;
+    }
+  }
+  $('refresh').addEventListener('click', refresh);
+  $('scope').addEventListener('change', refresh);
+  $('window').addEventListener('change', refresh);
+  setInterval(() => { if ($('automatic').checked) refresh(); }, 3000);
+  refresh();
+</script>
+</body>
+</html>

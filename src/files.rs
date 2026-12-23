@@ -226,3 +226,182 @@ pub fn find<'a>(
     }
     Ok(result)
 }
+
+/// Projects a cached `FileResult` to satisfy a narrower `FileQuery` (tighter `limit` or
+/// subset `paths` on the same normalized glob) without rescanning the workspace document list.
+#[must_use]
+pub fn project_superset(
+    cached_glob: &str,
+    cached_paths: &[String],
+    cached_limit: usize,
+    cached: &FileResult,
+    request: &FileQuery,
+) -> Option<FileResult> {
+    if request.glob.is_empty()
+        || request.glob.len() > 1024
+        || !(1..=1000).contains(&request.limit)
+        || trim_leading_dot_slash(cached_glob) != trim_leading_dot_slash(&request.glob)
+    {
+        return None;
+    }
+    let cached_prefixes = paths(cached_paths).ok()?;
+    let req_prefixes = paths(&request.paths).ok()?;
+    let same_paths = cached_prefixes == req_prefixes;
+    if same_paths {
+        if cached_limit < request.limit && cached.truncated {
+            return None;
+        }
+        let paths: Vec<String> = cached.paths.iter().take(request.limit).cloned().collect();
+        let total_matches = cached.total_matches;
+        return Some(FileResult {
+            truncated: total_matches > request.limit,
+            paths,
+            total_matches,
+        });
+    }
+    if cached.truncated {
+        return None;
+    }
+    let normalized_glob = trim_leading_dot_slash(&request.glob);
+    let is_fuzzy_eligible = normalized_glob.len() >= 2
+        && !normalized_glob.contains(['*', '?', '[', ']', '{', '}', '/', '\\', '.']);
+    if is_fuzzy_eligible {
+        return None;
+    }
+    let covered = cached_prefixes.is_empty()
+        || (!req_prefixes.is_empty()
+            && req_prefixes
+                .iter()
+                .all(|req_p| cached_prefixes.iter().any(|c_p| req_p.starts_with(c_p))));
+    if !covered {
+        return None;
+    }
+    let filtered: Vec<&str> = cached
+        .paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| crate::query::path_matches_str(p, &req_prefixes))
+        .collect();
+    let total_matches = filtered.len();
+    let projected_paths: Vec<String> = filtered
+        .into_iter()
+        .take(request.limit)
+        .map(String::from)
+        .collect();
+    Some(FileResult {
+        paths: projected_paths,
+        total_matches,
+        truncated: total_matches > request.limit,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_superset_handles_limit_and_path_narrowing_safely() {
+        let full = FileResult {
+            paths: vec![
+                "src/a.rs".into(),
+                "src/sub/b.rs".into(),
+                "src_other/d.rs".into(),
+                "tests/c.rs".into(),
+            ],
+            total_matches: 4,
+            truncated: false,
+        };
+        let narrowed = project_superset(
+            "*.rs",
+            &[],
+            100,
+            &full,
+            &FileQuery {
+                glob: "./*.rs".into(),
+                paths: vec!["src".into()],
+                limit: 1,
+            },
+        )
+        .expect("non-truncated global files result must project to src/");
+        assert_eq!(narrowed.paths, vec!["src/a.rs"]);
+        assert_eq!(narrowed.total_matches, 2);
+        assert!(narrowed.truncated);
+
+        // Sibling directory sharing string prefix (`src_other`) is NOT covered by `src`.
+        assert!(project_superset(
+            "*.rs",
+            &["src".into()],
+            100,
+            &full,
+            &FileQuery {
+                glob: "*.rs".into(),
+                paths: vec!["src_other".into()],
+                limit: 10,
+            },
+        )
+        .is_none());
+
+        // Scoped cache (`paths=["src"]`) must NEVER hijack a global query (`paths=[]`).
+        assert!(project_superset(
+            "*.rs",
+            &["src".into()],
+            100,
+            &full,
+            &FileQuery {
+                glob: "*.rs".into(),
+                paths: vec![],
+                limit: 100,
+            },
+        )
+        .is_none());
+
+        // Plain-stem fuzzy-eligible globs decline path-narrowing projection so fuzzy fallback runs.
+        assert!(project_superset(
+            "query",
+            &[],
+            100,
+            &full,
+            &FileQuery {
+                glob: "query".into(),
+                paths: vec!["src".into()],
+                limit: 10,
+            },
+        )
+        .is_none());
+
+        let truncated_full = FileResult {
+            paths: vec!["src/a.rs".into(), "src/b.rs".into()],
+            total_matches: 10,
+            truncated: true,
+        };
+        // Narrowing paths on a truncated superset must decline projection.
+        assert!(project_superset(
+            "*.rs",
+            &[],
+            2,
+            &truncated_full,
+            &FileQuery {
+                glob: "*.rs".into(),
+                paths: vec!["src".into()],
+                limit: 2,
+            },
+        )
+        .is_none());
+        // Tightening limit on identical paths of a truncated result is exact.
+        let tighter = project_superset(
+            "*.rs",
+            &[],
+            2,
+            &truncated_full,
+            &FileQuery {
+                glob: "*.rs".into(),
+                paths: vec![],
+                limit: 1,
+            },
+        )
+        .expect("tighter limit on identical paths must project");
+        assert_eq!(tighter.paths, vec!["src/a.rs"]);
+        assert_eq!(tighter.total_matches, 10);
+        assert!(tighter.truncated);
+    }
+}

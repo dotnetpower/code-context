@@ -474,3 +474,268 @@ fn shared_mcp_initializes_without_daemon_negotiates_version_and_supports_content
         let _ = hung_mcp.wait();
     }
 }
+
+#[test]
+fn shared_mcp_live_session_dedup_files_superset_and_status_wiring() {
+    use std::io::{BufRead, BufReader};
+
+    let binary = env!("CARGO_BIN_EXE_cctx");
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("cctx-home");
+    let user_home = temp.path().join("user-home");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(&user_home).unwrap();
+    let mut alpha = String::new();
+    alpha.push_str("pub fn container() -> u32 {\n");
+    for i in 2..=15 {
+        if i == 8 {
+            alpha.push_str("    let target_val = 42;\n");
+        } else if i == 10 {
+            alpha.push_str("    let other_val = 99;\n");
+        } else {
+            alpha.push_str(&format!("    let filler_{i} = {i};\n"));
+        }
+    }
+    alpha.push_str("    target_val + other_val\n}\n");
+    std::fs::write(repo.join("src/alpha.rs"), alpha).unwrap();
+    std::fs::write(repo.join("src/beta.rs"), "pub fn beta_fn() -> u32 { 7 }\n").unwrap();
+
+    let daemon_child = PrivateDaemon(
+        Command::new(binary)
+            .env("CCTX_HOME", &home)
+            .env("HOME", &user_home)
+            .env_remove("CCTX_IO_GUARD")
+            .env_remove("CCTX_MEMORY_GUARD")
+            .arg("daemon")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let wait_start = Instant::now();
+    loop {
+        if Command::new(binary)
+            .env("CCTX_HOME", &home)
+            .arg("ping")
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            break;
+        }
+        assert!(wait_start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let init_status = Command::new(binary)
+        .env("CCTX_HOME", &home)
+        .env("HOME", &user_home)
+        .arg("--root")
+        .arg(&repo)
+        .arg("init")
+        .status()
+        .unwrap();
+    assert!(init_status.success());
+
+    let mut mcp = Command::new(binary)
+        .env("CCTX_HOME", &home)
+        .env("HOME", &user_home)
+        .current_dir(&repo)
+        .arg("shared-mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut stdout = BufReader::new(mcp.stdout.take().unwrap());
+    let root_str = repo.canonicalize().unwrap().to_string_lossy().into_owned();
+
+    let mut send = |req: serde_json::Value| -> serde_json::Value {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let _ = send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}));
+    let _ = send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code_sync","arguments":{"root":root_str}}}));
+
+    // 1. files_cache + project_superset narrowed path query
+    let f1 = send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_files","arguments":{"root":root_str,"glob":"*.rs"}}}));
+    let f1_text = f1["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(f1_text.contains("src/alpha.rs") && f1_text.contains("src/beta.rs"), "{f1_text}");
+    let f2 = send(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"code_files","arguments":{"root":root_str,"glob":"*.rs","paths":["src"]}}}));
+    let f2_text = f2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(f2_text.contains("src/alpha.rs") && f2_text.contains("src/beta.rs"), "{f2_text}");
+
+    // 2. code_context repeat is elided across turns (via daemon OVERLAP_READ or session guard SESSION_DEDUP_SNIPPET)
+    let c1 = send(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"code_context","arguments":{"root":root_str,"pattern":"target_val","radius":16}}}));
+    let c1_text = c1["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!c1_text.contains("SESSION_DEDUP_SNIPPET") && !c1_text.contains("OVERLAP_READ:"), "{c1_text}");
+    let c2 = send(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"code_context","arguments":{"root":root_str,"pattern":"target_val","radius":16}}}));
+    let c2_text = c2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        (c2_text.contains("OVERLAP_READ:") || c2_text.contains("SESSION_DEDUP_SNIPPET"))
+            && c2_text.contains("unchanged lines"),
+        "expected cross-turn dedup on repeat context: {c2_text}"
+    );
+    let c3 = send(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"code_context","arguments":{"root":root_str,"pattern":"other_val","radius":16}}}));
+    let c3_text = c3["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!c3_text.contains("SESSION_DEDUP_SNIPPET"), "different focus line must not be stubbed by session guard: {c3_text}");
+
+    // 3. code_read is never stubbed by session context dedup
+    let _r1 = send(json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"code_read","arguments":{"root":root_str,"ranges":[{"path":"src/alpha.rs","start":1,"end":17}]}}}));
+    let r2 = send(json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"code_read","arguments":{"root":root_str,"ranges":[{"path":"src/alpha.rs","start":1,"end":17}]}}}));
+    let r2_text = r2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!r2_text.contains("SESSION_DEDUP_SNIPPET"), "code_read must never be session-dedup stubbed: {r2_text}");
+
+    // 4. code_status exposes cold_start_planner monorepo_scoping_recommended & query_cache active_entries
+    let st = send(json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"code_status","arguments":{"root":root_str}}}));
+    let st_text = st["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(st_text.contains("\"monorepo_scoping_recommended\":false"), "{st_text}");
+    assert!(st_text.contains("\"active_entries\":"), "{st_text}");
+
+    drop(stdin);
+    let _ = mcp.wait();
+    drop(daemon_child);
+}
+
+#[test]
+fn antigravity_profile_uses_slim_schema_and_20kib_inline_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("cctx-home");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    // Create a ~12 KiB file (> 7.4 KiB default cap, < 20 KiB Antigravity cap).
+    let mut big = String::new();
+    for i in 1..=200 {
+        big.push_str(&format!(
+            "pub fn generated_item_{i:03}(arg: usize) -> usize {{ arg.saturating_add({i}) }} // padding line\n"
+        ));
+    }
+    big.push_str("pub fn realistic_multi_line_fn(mut x: usize) -> usize {\n");
+    for step in 1..=22 {
+        big.push_str(&format!("    x = x.saturating_add({step});\n"));
+    }
+    big.push_str("    x\n}\n");
+    assert!(big.len() > 10_000 && big.len() < 20_000);
+    std::fs::write(repo.join("src/big.rs"), &big).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_cctx");
+    let daemon_child = std::process::Command::new(bin)
+        .env("CCTX_HOME", &home)
+        .arg("daemon")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _daemon_guard = KillOnDrop(daemon_child);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let ping = std::process::Command::new(bin)
+            .env("CCTX_HOME", &home)
+            .arg("ping")
+            .output()
+            .unwrap();
+        if ping.status.success() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "daemon did not become ready");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let reg = std::process::Command::new(bin)
+        .env("CCTX_HOME", &home)
+        .args(["--root", repo.to_str().unwrap(), "register"])
+        .output()
+        .unwrap();
+    assert!(reg.status.success(), "{}", String::from_utf8_lossy(&reg.stderr));
+    let sync = std::process::Command::new(bin)
+        .env("CCTX_HOME", &home)
+        .args(["--root", repo.to_str().unwrap(), "sync"])
+        .output()
+        .unwrap();
+    assert!(sync.status.success(), "{}", String::from_utf8_lossy(&sync.stderr));
+
+    let mut mcp = std::process::Command::new(bin)
+        .env("CCTX_HOME", &home)
+        .env("CCTX_CLIENT_PROFILE", "antigravity")
+        .arg("shared-mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(mcp.stdout.take().unwrap());
+    let mut send = |req: serde_json::Value| -> serde_json::Value {
+        use std::io::{BufRead, Write};
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let init = send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"antigravity","version":"1"}}}));
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(!instructions.contains("cctxNative"), "Antigravity instructions should not contain VS Code cctxNative noise: {instructions}");
+    assert!(instructions.len() < 600, "Antigravity instructions should stay concise: len={}", instructions.len());
+
+    let listed = send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    for tool in tools {
+        let desc = tool["description"].as_str().unwrap_or("");
+        assert!(!desc.contains("cctxNative"), "Antigravity tool description should omit cctxNative: {desc}");
+    }
+
+    // Reading 100 lines (~10 KiB > 7.4 KiB default cap, < 12.8 KiB Antigravity JSON cap) succeeds without truncation.
+    let read_ok = send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_read","arguments":{"root":repo.to_str().unwrap(),"ranges":[{"path":"src/big.rs","start":1,"end":100}]}}}));
+    assert_eq!(read_ok["result"]["isError"], false);
+    let text_ok = read_ok["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text_ok.len() > 7_400 && text_ok.len() <= 12_800, "expected 7.4..12.8KiB JSON payload without truncation, got {}B", text_ok.len());
+    assert!(!text_ok.contains("inline budget (<"), "should not truncate ~10KiB JSON read under 12.8KiB Antigravity cap: {text_ok}");
+
+    // Reading 200 lines (1..200, ~19 KiB) is cleanly capped <= 12.8 KiB JSON (which compacts to <9.6 KiB plain text).
+    let read_capped = send(json!({"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"code_read","arguments":{"root":repo.to_str().unwrap(),"ranges":[{"path":"src/big.rs","start":1,"end":200}]}}}));
+    assert_eq!(read_capped["result"]["isError"], false);
+    let text_capped = read_capped["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text_capped.len() <= 13_000, "Antigravity JSON payload must stay under 12.8KiB budget, got {}B", text_capped.len());
+    assert!(text_capped.contains("inline budget (<"), "expected clean pagination notice: {text_capped}");
+
+    // .gemini scratch root is rejected explicitly as host scratch.
+    let gemini_dir = dir.path().join(".gemini/antigravity/brain/conv-1");
+    std::fs::create_dir_all(&gemini_dir).unwrap();
+    let scratch = send(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"code_files","arguments":{"root":gemini_dir.to_str().unwrap(),"glob":"*"}}}));
+    assert_eq!(scratch["result"]["isError"], true);
+    let scratch_text = scratch["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(scratch_text.contains("UNREGISTERED_SCRATCH_ROOT"), "{scratch_text}");
+
+    // code_context omits radius -> Antigravity defaults to radius=15:
+    // 1) Definition hit activates smart asymmetric clamping (1 line above, 5 lines below: 200..206 instead of symmetric 198..204).
+    let ctx_def = send(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"code_context","arguments":{"root":repo.to_str().unwrap(),"pattern":"realistic_multi_line_fn"}}}));
+    assert_eq!(ctx_def["result"]["isError"], false);
+    let ctx_def_val: serde_json::Value = serde_json::from_str(ctx_def["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ctx_def_val["snippets"][0]["start"], 200);
+    assert_eq!(ctx_def_val["snippets"][0]["end"], 206);
+
+    // 2) Body/non-definition hit gets full radius=15 context (>=20 lines) instead of 7 lines.
+    let ctx_body = send(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"code_context","arguments":{"root":repo.to_str().unwrap(),"pattern":"x = x.saturating_add(12)"}}}));
+    assert_eq!(ctx_body["result"]["isError"], false);
+    let ctx_body_val: serde_json::Value = serde_json::from_str(ctx_body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let body_lines = ctx_body_val["snippets"][0]["lines"].as_array().unwrap().len();
+    assert!(body_lines >= 20, "expected default radius=15 on body hit, got {body_lines}: {ctx_body_val}");
+
+    drop(stdin);
+    let _ = mcp.wait();
+}

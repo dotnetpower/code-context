@@ -20,11 +20,11 @@ const LITERAL_CACHE_ENTRIES: usize = 64;
 const CACHE_PATTERN_BYTES: usize = 256 * 1024;
 const MATCHER_MEMORY_LIMIT: usize = 4 * 1024 * 1024;
 const MATCHER_MEMORY_ESTIMATE: usize = MATCHER_MEMORY_LIMIT * 2;
-const RESULT_CACHE_ENTRIES: usize = 32;
+const RESULT_CACHE_ENTRIES: usize = 128;
 const RESULT_CACHE_BYTES: usize = 4 * 1024 * 1024;
-const CONTEXT_CACHE_ENTRIES: usize = 64;
+const CONTEXT_CACHE_ENTRIES: usize = 256;
 const CONTEXT_CACHE_BYTES: usize = 8 * 1024 * 1024;
-const ELIGIBLE_CACHE_ENTRIES: usize = 32;
+const ELIGIBLE_CACHE_ENTRIES: usize = 64;
 const INDEX_OPERATION_BYTE_EQUIVALENT: usize = 64;
 // Tuning queries showed no reliable win once candidate bytes exceeded 75% of
 // the eligible corpus. Holdout queries are not used to choose this threshold.
@@ -244,6 +244,10 @@ impl QueryCache {
         )
     }
 
+    pub fn active_entries(&self) -> u64 {
+        (self.results.len() + self.contexts.len()) as u64
+    }
+
     pub fn stats(&self) -> serde_json::Value {
         let hits = self.result_hits.saturating_add(self.context_hits);
         let misses = self.result_misses.saturating_add(self.context_misses);
@@ -258,6 +262,7 @@ impl QueryCache {
             "pattern_bytes":self.pattern_bytes,
             "entry_limit":CACHE_ENTRIES,
             "pattern_byte_limit":CACHE_PATTERN_BYTES,
+            "active_entries":self.active_entries(),
             "result_entries":self.results.len(),
             "result_bytes":self.result_bytes,
             "result_entry_limit":RESULT_CACHE_ENTRIES,
@@ -329,7 +334,7 @@ impl QueryCache {
             }
             return;
         }
-        let check_global = dirty_paths.len() <= 4;
+        let check_global = dirty_paths.len() <= 16;
         let dirty_texts: Vec<&str> = if check_global {
             dirty_paths
                 .iter()
@@ -394,6 +399,12 @@ impl QueryCache {
                     return false;
                 };
                 if let Some(matcher) = entry.compiled.matcher.as_ref() {
+                    if entry.compiled.per_line {
+                        return !dirty_texts.iter().any(|txt| {
+                            txt.split_inclusive('\n')
+                                .any(|line| matcher.is_match(line.as_bytes()).unwrap_or(true))
+                        });
+                    }
                     return !dirty_texts
                         .iter()
                         .any(|txt| matcher.is_match(txt.as_bytes()).unwrap_or(true));
@@ -573,11 +584,12 @@ impl QueryCache {
     }
 
     fn get_result(&mut self, generation: u64, query: &Query) -> Option<std::sync::Arc<SearchResult>> {
-        if let Some(position) = self
-            .results
-            .iter()
-            .position(|entry| entry.generation == generation && &entry.query == query)
-        {
+        if validate(query).is_err() || paths(&query.paths).is_err() {
+            return None;
+        }
+        if let Some(position) = self.results.iter().position(|entry| {
+            entry.generation == generation && queries_semantically_equal(&entry.query, query)
+        }) {
             self.result_hits = self.result_hits.saturating_add(1);
             if position + 1 == self.results.len() || self.results.len() < RESULT_CACHE_ENTRIES / 2 {
                 return Some(self.results[position].result.clone());
@@ -589,9 +601,8 @@ impl QueryCache {
         }
         // Superset projection cache hit:
         // 1) Exact filter match with larger limit; OR
-        // 2) Non-truncated broader query (empty/covering `paths`, unbounded or higher `max_matches_per_file`)
-        //    projected in-memory in O(hits) — turning `code_grep -> code_context` and
-        //    `global -> narrowed path` follow-ups into sub-10us RAM cache hits!
+        // 2) Non-truncated broader query (empty/covering `paths`, `glob: None` covering narrowed glob,
+        //    unbounded or higher `max_matches_per_file`) projected in-memory in O(hits).
         let superset_pos = self
             .results
             .iter()
@@ -601,51 +612,100 @@ impl QueryCache {
                     && entry.query.regex == query.regex
                     && entry.query.ignore_case == query.ignore_case
                     && entry.query.glob == query.glob
-                    && entry.query.paths == query.paths
+                    && paths_semantically_equal(&entry.query.paths, &query.paths)
                     && entry.query.max_matches_per_file == query.max_matches_per_file
                     && entry.query.limit > query.limit
             })
             .or_else(|| {
                 self.results.iter().position(|entry| {
+                    let pattern_covers = entry.query.pattern == query.pattern
+                        && entry.query.ignore_case == query.ignore_case;
+                    let case_superset = !query.regex
+                        && !entry.query.regex
+                        && !query.pattern.contains('\x1f')
+                        && entry.query.ignore_case
+                        && !query.ignore_case
+                        && entry.query.pattern.eq_ignore_ascii_case(&query.pattern);
                     entry.generation == generation
                         && !entry.result.truncated
-                        && entry.query.pattern == query.pattern
                         && entry.query.regex == query.regex
-                        && entry.query.ignore_case == query.ignore_case
-                        && entry.query.glob == query.glob
+                        && (pattern_covers || case_superset)
+                        && superset_glob_covers(
+                            entry.query.glob.as_deref(),
+                            query.glob.as_deref(),
+                        )
                         && superset_paths_cover(&entry.query.paths, &query.paths)
                         // Exact when no per-file cap dropped hits (`total_matches == matches.len()`).
                         && entry.result.total_matches == entry.result.matches.len()
                 })
             });
-        let (cached_arc, same_filters) = if let Some(pos) = superset_pos {
-            let entry = &self.results[pos];
-            let same = entry.query.paths == query.paths
-                && entry.query.max_matches_per_file == query.max_matches_per_file;
-            (entry.result.clone(), same)
-        } else if let Some(ctx_pos) = self.contexts.iter().position(|entry| {
-            entry.generation == generation
-                && !entry.result.search.truncated
-                && entry.result.search.total_matches == entry.result.search.matches.len()
-                && entry.query.pattern == query.pattern
-                && entry.query.regex == query.regex
-                && entry.query.ignore_case == query.ignore_case
-                && entry.query.glob == query.glob
-                && superset_paths_cover(&entry.query.paths, &query.paths)
-        }) {
-            // Cross-cache hit: serve `code_grep` (or follow-up search) from a non-truncated
-            // `code_context` entry without re-scanning the corpus.
-            let entry = &self.contexts[ctx_pos];
-            let same = entry.query.paths == query.paths
-                && entry.query.max_matches_per_file == query.max_matches_per_file;
-            (std::sync::Arc::new(entry.result.search.clone()), same)
+        let (cached_arc, same_filters, needs_glob_filter, needs_case_filter, cached_max_per_file) =
+            if let Some(pos) = superset_pos {
+                let entry = &self.results[pos];
+                let same_glob = entry.query.glob == query.glob;
+                let case_narrowed = entry.query.ignore_case && !query.ignore_case;
+                let same = !case_narrowed
+                    && paths_semantically_equal(&entry.query.paths, &query.paths)
+                    && same_glob
+                    && entry.query.max_matches_per_file == query.max_matches_per_file;
+                (
+                    entry.result.clone(),
+                    same,
+                    !same_glob && query.glob.is_some(),
+                    case_narrowed,
+                    entry.query.max_matches_per_file,
+                )
+            } else if let Some(ctx_pos) = self.contexts.iter().position(|entry| {
+                let pattern_covers = entry.query.pattern == query.pattern
+                    && entry.query.ignore_case == query.ignore_case;
+                let case_superset = !query.regex
+                    && !entry.query.regex
+                    && !query.pattern.contains('\x1f')
+                    && entry.query.ignore_case
+                    && !query.ignore_case
+                    && entry.query.pattern.eq_ignore_ascii_case(&query.pattern);
+                entry.generation == generation
+                    && !entry.result.search.truncated
+                    && entry.result.search.total_matches == entry.result.search.matches.len()
+                    && entry.query.regex == query.regex
+                    && (pattern_covers || case_superset)
+                    && superset_glob_covers(entry.query.glob.as_deref(), query.glob.as_deref())
+                    && superset_paths_cover(&entry.query.paths, &query.paths)
+            }) {
+                // Cross-cache hit: serve `code_grep` (or follow-up search) from a non-truncated
+                // `code_context` entry without re-scanning the corpus.
+                let entry = &self.contexts[ctx_pos];
+                let same_glob = entry.query.glob == query.glob;
+                let case_narrowed = entry.query.ignore_case && !query.ignore_case;
+                let same = !case_narrowed
+                    && paths_semantically_equal(&entry.query.paths, &query.paths)
+                    && same_glob
+                    && entry.query.max_matches_per_file == query.max_matches_per_file;
+                (
+                    std::sync::Arc::new(entry.result.search.clone()),
+                    same,
+                    !same_glob && query.glob.is_some(),
+                    case_narrowed,
+                    entry.query.max_matches_per_file,
+                )
+            } else {
+                self.result_misses = self.result_misses.saturating_add(1);
+                return None;
+            };
+        let compiled_glob = if needs_glob_filter {
+            match glob(query) {
+                Ok(g) => Some(g),
+                Err(_) => {
+                    self.result_misses = self.result_misses.saturating_add(1);
+                    return None;
+                }
+            }
         } else {
-            self.result_misses = self.result_misses.saturating_add(1);
-            return None;
+            None
         };
-        self.result_hits = self.result_hits.saturating_add(1);
         let cached = cached_arc.as_ref();
         if same_filters {
+            self.result_hits = self.result_hits.saturating_add(1);
             if cached.matches.len() <= query.limit && !cached.truncated {
                 return Some(cached_arc);
             }
@@ -657,13 +717,8 @@ impl QueryCache {
             };
             return Some(std::sync::Arc::new(sliced));
         }
-        // Project non-truncated superset hits through narrowed paths & per-file cap.
-        let norm_paths: Vec<String> = query
-            .paths
-            .iter()
-            .map(|p| p.trim().trim_start_matches("./").trim_end_matches('/').to_owned())
-            .filter(|p| !p.is_empty() && p != ".")
-            .collect();
+        // Project non-truncated superset hits through narrowed paths, glob & per-file cap.
+        let norm_paths = normalize_query_paths(&query.paths);
         let mut per_file: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         let mut projected = Vec::new();
         let mut total_matching = 0usize;
@@ -679,10 +734,29 @@ impl QueryCache {
             {
                 continue;
             }
+            if let Some(ref gf) = compiled_glob
+                && !gf.matches_path(&hit.path)
+            {
+                continue;
+            }
+            if needs_case_filter
+                && !hit.text.contains(&query.pattern) {
+                    if hit.text.ends_with("...") || hit.text.len() >= 200 {
+                        // Guard against truncated hit lines causing false misses.
+                        self.result_misses = self.result_misses.saturating_add(1);
+                        return None;
+                    }
+                    continue;
+                }
             total_matching += 1;
             if let Some(cap) = query.max_matches_per_file {
                 let c = per_file.entry(hit.path.as_str()).or_insert(0);
                 if *c >= cap {
+                    if cached_max_per_file != query.max_matches_per_file {
+                        // Fall back to full scan so definition-priority per-file selection is preserved.
+                        self.result_misses = self.result_misses.saturating_add(1);
+                        return None;
+                    }
                     continue;
                 }
                 *c += 1;
@@ -691,7 +765,8 @@ impl QueryCache {
                 projected.push(hit.clone());
             }
         }
-        let truncated = projected.len() < total_matching;
+        self.result_hits = self.result_hits.saturating_add(1);
+        let truncated = total_matching > query.limit;
         Some(std::sync::Arc::new(SearchResult {
             matches: projected,
             total_matches: total_matching,
@@ -732,11 +807,16 @@ impl QueryCache {
         query: &Query,
         radius: usize,
     ) -> Option<std::sync::Arc<ContextResult>> {
+        if validate(query).is_err() || paths(&query.paths).is_err() {
+            return None;
+        }
         let pos = self
             .contexts
             .iter()
             .position(|entry| {
-                entry.generation == generation && &entry.query == query && entry.radius == radius
+                entry.generation == generation
+                    && entry.radius == radius
+                    && queries_semantically_equal(&entry.query, query)
             })
             .or_else(|| {
                 // Superset-limit hit: reuse a non-truncated context entry with identical pattern/filters
@@ -747,7 +827,7 @@ impl QueryCache {
                         && entry.query.pattern == query.pattern
                         && entry.query.regex == query.regex
                         && entry.query.ignore_case == query.ignore_case
-                        && entry.query.paths == query.paths
+                        && paths_semantically_equal(&entry.query.paths, &query.paths)
                         && entry.query.glob == query.glob
                         && entry.query.max_matches_per_file == query.max_matches_per_file
                         && entry.query.limit >= query.limit
@@ -765,33 +845,52 @@ impl QueryCache {
             self.contexts.push_back(entry);
             return Some(result);
         }
-        // Superset-path & radius-subset projection: reuse a non-truncated covering context entry
-        // (same or broader `paths`, `entry.radius >= radius`) in O(hits) without rescanning.
+        // Superset-path, case-superset & radius-subset projection: reuse a non-truncated covering
+        // context entry (same or broader `paths`, `entry.radius >= radius`) in O(hits) without rescanning.
         if let Some(sup_pos) = self.contexts.iter().position(|entry| {
+            let pattern_covers = entry.query.pattern == query.pattern
+                && entry.query.ignore_case == query.ignore_case;
+            let case_superset = !query.regex
+                && !entry.query.regex
+                && !query.pattern.contains('\x1f')
+                && entry.query.ignore_case
+                && !query.ignore_case
+                && entry.query.pattern.eq_ignore_ascii_case(&query.pattern);
             entry.generation == generation
                 && entry.radius >= radius
-                && entry.query.pattern == query.pattern
                 && entry.query.regex == query.regex
-                && entry.query.ignore_case == query.ignore_case
-                && entry.query.glob == query.glob
+                && (pattern_covers || case_superset)
+                && superset_glob_covers(entry.query.glob.as_deref(), query.glob.as_deref())
                 && superset_paths_cover(&entry.query.paths, &query.paths)
                 && !entry.result.search.truncated
                 && entry.result.search.total_matches == entry.result.search.matches.len()
         }) {
             let sup_radius = self.contexts[sup_pos].radius;
-            let norm_paths: Vec<String> = query
-                .paths
-                .iter()
-                .map(|p| p.trim().trim_start_matches("./").trim_end_matches('/').to_owned())
-                .filter(|p| !p.is_empty() && p != ".")
-                .collect();
+            let cached_max_per_file = self.contexts[sup_pos].query.max_matches_per_file;
+            let needs_case_filter =
+                self.contexts[sup_pos].query.ignore_case && !query.ignore_case;
+            let needs_glob =
+                self.contexts[sup_pos].query.glob != query.glob && query.glob.is_some();
+            let compiled_glob = if needs_glob {
+                match glob(query) {
+                    Ok(g) => Some(g),
+                    Err(_) => {
+                        self.context_misses = self.context_misses.saturating_add(1);
+                        return None;
+                    }
+                }
+            } else {
+                None
+            };
+            let norm_paths = normalize_query_paths(&query.paths);
             let path_matches = |p: &str| -> bool {
-                norm_paths.is_empty()
+                let p_ok = norm_paths.is_empty()
                     || norm_paths.iter().any(|prefix| {
                         p == prefix.as_str()
                             || p.strip_prefix(prefix.as_str())
                                 .is_some_and(|rest| rest.starts_with('/'))
-                    })
+                    });
+                p_ok && compiled_glob.as_ref().is_none_or(|gf| gf.matches_path(p))
             };
             let sup = &self.contexts[sup_pos].result;
             let mut per_file: std::collections::HashMap<&str, usize> =
@@ -802,10 +901,23 @@ impl QueryCache {
                 if !path_matches(&hit.path) {
                     continue;
                 }
+                if needs_case_filter && !hit.text.contains(&query.pattern) {
+                    if hit.text.ends_with("...") || hit.text.len() >= 200 {
+                        // Guard against truncated hit lines causing false misses.
+                        self.context_misses = self.context_misses.saturating_add(1);
+                        return None;
+                    }
+                    continue;
+                }
                 total_matching += 1;
                 if let Some(cap) = query.max_matches_per_file {
                     let c = per_file.entry(hit.path.as_str()).or_insert(0);
                     if *c >= cap {
+                        if cached_max_per_file != query.max_matches_per_file {
+                            // Fall back to full scan so definition-priority per-file selection & snippets match exactly.
+                            self.context_misses = self.context_misses.saturating_add(1);
+                            return None;
+                        }
                         continue;
                     }
                     *c += 1;
@@ -814,9 +926,9 @@ impl QueryCache {
                     projected_matches.push(hit.clone());
                 }
             }
-            let truncated = projected_matches.len() < total_matching;
+            let truncated = total_matching > query.limit;
             if !truncated {
-                let snippets_opt: Option<Vec<Snippet>> = if sup_radius == radius {
+                let snippets_opt: Option<Vec<Snippet>> = if sup_radius == radius && !needs_case_filter {
                     Some(
                         sup.snippets
                             .iter()
@@ -957,6 +1069,55 @@ fn default_limit() -> usize {
     200
 }
 
+fn canonicalize_query_path(raw: &str) -> String {
+    let stripped = strip_path_line_or_anchor_suffix(raw.trim());
+    let norm = crate::workspace::normalize(std::path::Path::new(stripped));
+    let mut s = norm.to_string_lossy().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_owned();
+    }
+    while s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+fn normalize_query_paths(paths: &[String]) -> Vec<String> {
+    let mut norm: Vec<String> = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let cleaned = canonicalize_query_path(raw);
+        if cleaned.is_empty() || cleaned == "." {
+            // `paths` is an OR-union where "." / "" matches the entire workspace.
+            return Vec::new();
+        }
+        norm.push(cleaned);
+    }
+    norm.sort();
+    norm.dedup();
+    norm
+}
+
+fn paths_semantically_equal(a: &[String], b: &[String]) -> bool {
+    if a == b {
+        return true;
+    }
+    normalize_query_paths(a) == normalize_query_paths(b)
+}
+
+fn queries_semantically_equal(a: &Query, b: &Query) -> bool {
+    a.pattern == b.pattern
+        && a.regex == b.regex
+        && a.ignore_case == b.ignore_case
+        && a.glob == b.glob
+        && a.limit == b.limit
+        && a.max_matches_per_file == b.max_matches_per_file
+        && paths_semantically_equal(&a.paths, &b.paths)
+}
+
+fn superset_glob_covers(cached_glob: Option<&str>, requested_glob: Option<&str>) -> bool {
+    cached_glob == requested_glob || cached_glob.is_none()
+}
+
 fn superset_paths_cover(cached_paths: &[String], requested_paths: &[String]) -> bool {
     if cached_paths.is_empty() {
         return true;
@@ -964,14 +1125,14 @@ fn superset_paths_cover(cached_paths: &[String], requested_paths: &[String]) -> 
     if requested_paths.is_empty() {
         return false;
     }
+    let norm_cached: Vec<String> = cached_paths.iter().map(|c| canonicalize_query_path(c)).collect();
     requested_paths.iter().all(|req| {
-        let r = req.trim().trim_start_matches("./").trim_end_matches('/');
-        cached_paths.iter().any(|cov| {
-            let c = cov.trim().trim_start_matches("./").trim_end_matches('/');
+        let r = canonicalize_query_path(req);
+        norm_cached.iter().any(|c| {
             c.is_empty()
                 || c == "."
-                || r == c
-                || r.strip_prefix(c).is_some_and(|rest| rest.starts_with('/'))
+                || r == *c
+                || r.strip_prefix(c.as_str()).is_some_and(|rest| rest.starts_with('/'))
         })
     })
 }
@@ -980,16 +1141,16 @@ fn query_paths_overlap_dirty(
     query_paths: &[String],
     dirty_paths: &std::collections::BTreeSet<String>,
 ) -> bool {
+    let norm_dirty: Vec<String> = dirty_paths.iter().map(|d| canonicalize_query_path(d)).collect();
     for raw_q in query_paths {
-        let q = raw_q.trim().trim_start_matches("./").trim_end_matches('/');
+        let q = canonicalize_query_path(raw_q);
         if q.is_empty() || q == "." {
             return true;
         }
-        for raw_d in dirty_paths {
-            let d = raw_d.trim().trim_start_matches("./").trim_end_matches('/');
-            if d == q
-                || d.strip_prefix(q).is_some_and(|rest| rest.starts_with('/'))
-                || q.strip_prefix(d).is_some_and(|rest| rest.starts_with('/'))
+        for d in &norm_dirty {
+            if *d == q
+                || d.strip_prefix(q.as_str()).is_some_and(|rest| rest.starts_with('/'))
+                || q.strip_prefix(d.as_str()).is_some_and(|rest| rest.starts_with('/'))
             {
                 return true;
             }
@@ -2968,35 +3129,44 @@ fn path_allowed(
     if !path_matches_str(raw_path, paths) {
         return false;
     }
-    match glob {
-        GlobFilter::None => true,
-        GlobFilter::Extension(suffix) => ends_with_ignore_ascii_case(raw_path, suffix),
-        GlobFilter::BraceExtensions(suffixes) => suffixes
-            .iter()
-            .any(|suffix| ends_with_ignore_ascii_case(raw_path, suffix.as_str())),
-        GlobFilter::ScopedExtensions {
-            dir_prefix,
-            suffixes,
-        } => {
-            raw_path.starts_with(*dir_prefix)
-                && raw_path.as_bytes().get(dir_prefix.len()) == Some(&b'/')
-                && suffixes.iter().any(|suffix| {
-                    ends_with_ignore_ascii_case(&raw_path[dir_prefix.len() + 1..], suffix.as_str())
-                })
-        }
-        GlobFilter::Compiled(set) => {
-            let path = Path::new(raw_path);
-            set.is_match(path) || path.file_name().is_some_and(|name| set.is_match(name))
-        }
-        GlobFilter::IncludeExclude { include, exclude } => {
-            let path = Path::new(raw_path);
-            let file_name = path.file_name();
-            if exclude.is_match(path) || file_name.is_some_and(|n| exclude.is_match(n)) {
-                return false;
+    glob.matches_path(raw_path)
+}
+
+impl GlobFilter<'_> {
+    fn matches_path(&self, raw_path: &str) -> bool {
+        match self {
+            GlobFilter::None => true,
+            GlobFilter::Extension(suffix) => ends_with_ignore_ascii_case(raw_path, suffix),
+            GlobFilter::BraceExtensions(suffixes) => suffixes
+                .iter()
+                .any(|suffix| ends_with_ignore_ascii_case(raw_path, suffix.as_str())),
+            GlobFilter::ScopedExtensions {
+                dir_prefix,
+                suffixes,
+            } => {
+                raw_path.starts_with(*dir_prefix)
+                    && raw_path.as_bytes().get(dir_prefix.len()) == Some(&b'/')
+                    && suffixes.iter().any(|suffix| {
+                        ends_with_ignore_ascii_case(
+                            &raw_path[dir_prefix.len() + 1..],
+                            suffix.as_str(),
+                        )
+                    })
             }
-            match include {
-                Some(inc) => inc.is_match(path) || file_name.is_some_and(|n| inc.is_match(n)),
-                None => true,
+            GlobFilter::Compiled(set) => {
+                let path = Path::new(raw_path);
+                set.is_match(path) || path.file_name().is_some_and(|name| set.is_match(name))
+            }
+            GlobFilter::IncludeExclude { include, exclude } => {
+                let path = Path::new(raw_path);
+                let file_name = path.file_name();
+                if exclude.is_match(path) || file_name.is_some_and(|n| exclude.is_match(n)) {
+                    return false;
+                }
+                match include {
+                    Some(inc) => inc.is_match(path) || file_name.is_some_and(|n| inc.is_match(n)),
+                    None => true,
+                }
             }
         }
     }
@@ -3299,6 +3469,28 @@ mod tests {
             cache.get_context(4, &q_multi, 8).is_none(),
             "multi-pattern context entry must invalidate when a sub-pattern appears in a dirty file"
         );
+
+        // per_line (`\A`-anchored) regex MUST invalidate when line 2 of a dirty file matches.
+        let q_per_line = Query {
+            pattern: r"\Afn new_target".into(),
+            regex: true,
+            ignore_case: false,
+            paths: vec![],
+            glob: None,
+            limit: 20,
+            max_matches_per_file: None,
+        };
+        let r4_res = search_fast(&r4, &q_per_line, &mut cache).unwrap();
+        assert_eq!(r4_res.total_matches, 0);
+        std::fs::write(dir.path().join("b.rs"), "// header\nfn new_target() {}\n").unwrap();
+        let r5 = Resident::load(&ws, true, 5).unwrap();
+        cache.retain_generation_incremental(5, &dirty, &r5);
+        assert!(
+            cache.get_result(5, &q_per_line).is_none(),
+            "per_line \\A regex must evict when line 2 of dirty file matches"
+        );
+        let r5_res = search_fast(&r5, &q_per_line, &mut cache).unwrap();
+        assert_eq!(r5_res.total_matches, 1);
     }
 
     #[test]
@@ -3450,5 +3642,463 @@ mod tests {
             cache.get_context(9, &q_clamp, 2).is_none(),
             "merged span 18..=26 across split snippets must not silently drop match at line 24"
         );
+    }
+
+    #[test]
+    fn query_cache_hits_on_canonical_paths_and_glob_superset() {
+        let mut cache = QueryCache::default();
+        let q_global = Query {
+            pattern: "target_sym".into(),
+            regex: false,
+            ignore_case: false,
+            paths: vec![],
+            glob: None,
+            limit: 20,
+            max_matches_per_file: None,
+        };
+        let res = Arc::new(SearchResult {
+            matches: vec![
+                Hit { path: "src/a.rs".into(), line: 10, text: "fn target_sym()".into() },
+                Hit { path: "docs/b.md".into(), line: 3, text: "target_sym docs".into() },
+            ],
+            total_matches: 2,
+            truncated: false,
+            consistency: "snap".into(),
+        });
+        cache.put_result(1, q_global.clone(), res);
+
+        let q_rs = Query {
+            glob: Some("*.rs".into()),
+            ..q_global.clone()
+        };
+        let hit = cache.get_result(1, &q_rs).expect("glob: None must project to *.rs");
+        assert_eq!(hit.matches.len(), 1);
+        assert_eq!(hit.matches[0].path, "src/a.rs");
+
+        let q_paths_a = Query {
+            paths: vec!["src/b.rs".into(), "./src/a.rs/".into()],
+            ..q_global.clone()
+        };
+        cache.put_result(
+            1,
+            q_paths_a,
+            Arc::new(SearchResult {
+                matches: vec![Hit { path: "src/a.rs".into(), line: 10, text: "fn target_sym()".into() }],
+                total_matches: 1,
+                truncated: false,
+                consistency: "snap".into(),
+            }),
+        );
+        let q_paths_b = Query {
+            paths: vec!["src/a.rs".into(), "src/b.rs".into()],
+            ..q_global
+        };
+        let hit2 = cache
+            .get_result(1, &q_paths_b)
+            .expect("reordered/normalized paths must hit exact cache");
+        assert_eq!(hit2.matches.len(), 1);
+        assert_eq!(cache.active_entries(), 2);
+
+        // "." in paths means whole-repo union and must never alias narrowed ["src/a.rs"].
+        assert!(!paths_semantically_equal(
+            &[".".into(), "src/a.rs".into()],
+            &["src/a.rs".into()]
+        ));
+        assert!(paths_semantically_equal(&[".".into(), "src/a.rs".into()], &[]));
+
+        // max_matches_per_file cap crossing in superset projection must fall back cleanly.
+        let q_multi = Query {
+            pattern: "dup_sym".into(),
+            regex: false,
+            ignore_case: false,
+            paths: vec![],
+            glob: None,
+            limit: 20,
+            max_matches_per_file: None,
+        };
+        cache.put_result(
+            2,
+            q_multi.clone(),
+            Arc::new(SearchResult {
+                matches: vec![
+                    Hit { path: "src/a.rs".into(), line: 1, text: "// dup_sym comment".into() },
+                    Hit { path: "src/a.rs".into(), line: 20, text: "fn dup_sym()".into() },
+                ],
+                total_matches: 2,
+                truncated: false,
+                consistency: "snap".into(),
+            }),
+        );
+        let q_capped = Query {
+            glob: Some("*.rs".into()),
+            max_matches_per_file: Some(1),
+            ..q_multi
+        };
+        assert!(
+            cache.get_result(2, &q_capped).is_none(),
+            "per-file cap crossing must fall back so definition-priority ranking is preserved"
+        );
+
+        // Case-insensitive cached literal result projects cleanly to case-sensitive literal query.
+        let q_ci = Query {
+            pattern: "AlphaToken".into(),
+            regex: false,
+            ignore_case: true,
+            paths: vec![],
+            glob: None,
+            limit: 20,
+            max_matches_per_file: None,
+        };
+        cache.put_result(
+            3,
+            q_ci.clone(),
+            Arc::new(SearchResult {
+                matches: vec![
+                    Hit { path: "src/a.rs".into(), line: 1, text: "let x = AlphaToken;".into() },
+                    Hit { path: "src/b.rs".into(), line: 2, text: "let y = alphatoken;".into() },
+                ],
+                total_matches: 2,
+                truncated: false,
+                consistency: "snap".into(),
+            }),
+        );
+        let q_cs = Query { ignore_case: false, ..q_ci };
+        let cs_hit = cache
+            .get_result(3, &q_cs)
+            .expect("case-insensitive cache entry must project to case-sensitive literal");
+        assert_eq!(cs_hit.matches.len(), 1);
+        assert_eq!(cs_hit.matches[0].path, "src/a.rs");
+        assert_eq!(cs_hit.total_matches, 1);
+
+        // get_context must also fall back when max_matches_per_file narrows and caps hits.
+        let q_ctx = Query {
+            pattern: "dup_ctx".into(),
+            regex: false,
+            ignore_case: false,
+            paths: vec![],
+            glob: None,
+            limit: 20,
+            max_matches_per_file: None,
+        };
+        cache.put_context(
+            4,
+            q_ctx.clone(),
+            3,
+            Arc::new(ContextResult {
+                search: SearchResult {
+                    matches: vec![
+                        Hit { path: "src/a.rs".into(), line: 1, text: "// dup_ctx".into() },
+                        Hit { path: "src/a.rs".into(), line: 10, text: "fn dup_ctx()".into() },
+                    ],
+                    total_matches: 2,
+                    truncated: false,
+                    consistency: "snap".into(),
+                },
+                snippets: vec![],
+                consistency: "snap".into(),
+            }),
+        );
+        let q_ctx_capped = Query {
+            glob: Some("*.rs".into()),
+            max_matches_per_file: Some(1),
+            ..q_ctx
+        };
+        assert!(
+            cache.get_context(4, &q_ctx_capped, 3).is_none(),
+            "get_context per-file cap crossing must fall back to preserve definition priority"
+        );
+
+        // get_context case_superset (ignore_case: true -> false) projects only matching snippets.
+        let q_ci = Query {
+            pattern: "alpha".into(),
+            regex: false,
+            ignore_case: true,
+            paths: Vec::new(),
+            glob: None,
+            limit: 20,
+            max_matches_per_file: None,
+        };
+        cache.put_context(
+            5,
+            q_ci,
+            2,
+            Arc::new(ContextResult {
+                search: SearchResult {
+                    matches: vec![
+                        Hit { path: "src/a.rs".into(), line: 3, text: "fn Alpha() {}".into() },
+                        Hit { path: "src/b.rs".into(), line: 3, text: "fn alpha() {}".into() },
+                    ],
+                    total_matches: 2,
+                    truncated: false,
+                    consistency: "snap".into(),
+                },
+                snippets: vec![
+                    Snippet {
+                        path: "src/a.rs".into(),
+                        start: 1,
+                        end: 5,
+                        sha256: "aaa".into(),
+                        lines: vec!["l1".into(), "l2".into(), "fn Alpha() {}".into(), "l4".into(), "l5".into()],
+                    },
+                    Snippet {
+                        path: "src/b.rs".into(),
+                        start: 1,
+                        end: 5,
+                        sha256: "bbb".into(),
+                        lines: vec!["l1".into(), "l2".into(), "fn alpha() {}".into(), "l4".into(), "l5".into()],
+                    },
+                ],
+                consistency: "snap".into(),
+            }),
+        );
+        let q_cs = Query {
+            pattern: "Alpha".into(),
+            regex: false,
+            ignore_case: false,
+            paths: Vec::new(),
+            glob: None,
+            limit: 20,
+            max_matches_per_file: None,
+        };
+        let cs_hit = cache
+            .get_context(5, &q_cs, 2)
+            .expect("case_superset must project context from ignore_case=true entry");
+        assert_eq!(cs_hit.search.total_matches, 1);
+        assert_eq!(cs_hit.search.matches[0].path, "src/a.rs");
+        assert_eq!(cs_hit.snippets.len(), 1);
+        assert_eq!(cs_hit.snippets[0].path, "src/a.rs");
+
+        // Multi-pattern (\x1f-joined) context keys must NEVER match case_superset (would drop hits).
+        let q_multi_ci = Query {
+            pattern: "Alpha\x1fBeta".into(),
+            regex: false,
+            ignore_case: true,
+            paths: Vec::new(),
+            glob: None,
+            limit: 20,
+            max_matches_per_file: None,
+        };
+        cache.put_context(
+            6,
+            q_multi_ci,
+            2,
+            Arc::new(ContextResult {
+                search: SearchResult {
+                    matches: vec![Hit {
+                        path: "src/a.rs".into(),
+                        line: 3,
+                        text: "fn Alpha() {}".into(),
+                    }],
+                    total_matches: 1,
+                    truncated: false,
+                    consistency: "snap".into(),
+                },
+                snippets: vec![],
+                consistency: "snap".into(),
+            }),
+        );
+        let q_multi_cs = Query {
+            pattern: "Alpha\x1fBeta".into(),
+            regex: false,
+            ignore_case: false,
+            paths: Vec::new(),
+            glob: None,
+            limit: 20,
+            max_matches_per_file: None,
+        };
+        assert!(
+            cache.get_context(6, &q_multi_cs, 2).is_none(),
+            "multi-pattern \\x1f key must fall back instead of dropping matches via case_superset"
+        );
+    }
+
+    #[test]
+    fn query_cache_monorepo_limits_stay_within_byte_budgets() {
+        let mut cache = QueryCache::default();
+        for i in 0..160 {
+            let q = Query {
+                pattern: format!("sym_{i}"),
+                regex: false,
+                ignore_case: false,
+                paths: Vec::new(),
+                glob: None,
+                limit: 10,
+                max_matches_per_file: None,
+            };
+            cache.put_result(
+                1,
+                q,
+                Arc::new(SearchResult {
+                    matches: Vec::new(),
+                    total_matches: 0,
+                    truncated: false,
+                    consistency: "snap".into(),
+                }),
+            );
+        }
+        let stats = cache.stats();
+        assert_eq!(stats["entry_limit"], 8);
+        assert_eq!(stats["result_entry_limit"], 128);
+        assert_eq!(stats["context_entry_limit"], 256);
+        assert_eq!(stats["result_entries"], 128);
+        assert!(
+            stats["result_bytes"].as_u64().unwrap() <= stats["result_byte_limit"].as_u64().unwrap()
+        );
+    }
+
+    #[test]
+    fn line_or_anchor_suffixed_query_paths_invalidate_on_dirty_file_edit() {
+        let mut cache = QueryCache::default();
+        let q_suffixed = Query {
+            pattern: "target_fn".into(),
+            regex: false,
+            ignore_case: false,
+            paths: vec!["src/foo.rs:10".into()],
+            glob: None,
+            limit: 20,
+            max_matches_per_file: None,
+        };
+        cache.put_result(
+            1,
+            q_suffixed,
+            Arc::new(SearchResult {
+                matches: vec![Hit {
+                    path: "src/foo.rs".into(),
+                    line: 10,
+                    text: "fn target_fn() {}".into(),
+                }],
+                total_matches: 1,
+                truncated: false,
+                consistency: "snap".into(),
+            }),
+        );
+        let mut dirty = std::collections::BTreeSet::new();
+        dirty.insert("src/foo.rs".to_owned());
+        cache.retain_generation_for_dirty_paths(2, &dirty);
+
+        let q_clean = Query {
+            pattern: "target_fn".into(),
+            regex: false,
+            ignore_case: false,
+            paths: vec!["src/foo.rs".into()],
+            glob: None,
+            limit: 20,
+            max_matches_per_file: None,
+        };
+        assert!(
+            cache.get_result(2, &q_clean).is_none(),
+            "dirty edit to src/foo.rs must evict cached entry keyed by src/foo.rs:10"
+        );
+
+        // Interior `/./` and `//` query paths must also normalize and invalidate on dirty edit.
+        let mut cache2 = QueryCache::default();
+        let q_dot = Query {
+            pattern: "target_fn".into(),
+            regex: false,
+            ignore_case: false,
+            paths: vec!["src/./foo.rs".into(), "src//bar.rs".into()],
+            glob: None,
+            limit: 20,
+            max_matches_per_file: None,
+        };
+        cache2.put_result(
+            1,
+            q_dot.clone(),
+            Arc::new(SearchResult {
+                matches: vec![Hit {
+                    path: "src/foo.rs".into(),
+                    line: 1,
+                    text: "fn target_fn() {}".into(),
+                }],
+                total_matches: 1,
+                truncated: false,
+                consistency: "snap".into(),
+            }),
+        );
+        let dirty2: std::collections::BTreeSet<String> =
+            ["src/foo.rs".to_string()].into_iter().collect();
+        cache2.retain_generation_for_dirty_paths(2, &dirty2);
+        assert!(
+            cache2.get_result(2, &q_dot).is_none(),
+            "dirty edit to src/foo.rs must evict interior /./ and // cached path queries"
+        );
+
+        // Superset cache lookup must never bypass limit or safe_relative path validation.
+        let mut cache3 = QueryCache::default();
+        let q_global = Query {
+            pattern: "target_fn".into(),
+            regex: false,
+            ignore_case: false,
+            paths: vec![],
+            glob: None,
+            limit: 20,
+            max_matches_per_file: None,
+        };
+        cache3.put_result(
+            1,
+            q_global.clone(),
+            Arc::new(SearchResult {
+                matches: vec![],
+                total_matches: 0,
+                truncated: false,
+                consistency: "snap".into(),
+            }),
+        );
+        let q_bad_path = Query {
+            paths: vec!["../etc/passwd".into()],
+            ..q_global.clone()
+        };
+        let q_zero_limit = Query {
+            limit: 0,
+            ..q_global.clone()
+        };
+        assert!(cache3.get_result(1, &q_bad_path).is_none());
+        assert!(cache3.get_result(1, &q_zero_limit).is_none());
+
+        // Invalid max_matches_per_file (0 or >1000) must also never bypass validate(query).
+        let q_zero_cap = Query {
+            max_matches_per_file: Some(0),
+            ..q_global.clone()
+        };
+        let q_over_cap = Query {
+            max_matches_per_file: Some(1001),
+            ..q_global.clone()
+        };
+        assert!(cache3.get_result(1, &q_zero_cap).is_none());
+        assert!(cache3.get_result(1, &q_over_cap).is_none());
+
+        // per_line (\A...\r$) regex invalidation must preserve CRLF line slices just like scan_lines.
+        let dir_nl = tempfile::tempdir().unwrap();
+        std::fs::write(dir_nl.path().join("b.rs"), "// header\r\nfn other()\r\n").unwrap();
+        let ws_nl = crate::workspace::Workspace::new(
+            dir_nl.path(),
+            vec![".".into()],
+            vec!["*.rs".into()],
+        )
+        .unwrap();
+        let r_nl_1 = Resident::load(&ws_nl, true, 1).unwrap();
+        let mut cache_nl = QueryCache::default();
+        let q_nl = Query {
+            pattern: r"\Afn new_target\(\)\r$".into(),
+            regex: true,
+            ignore_case: false,
+            paths: vec![],
+            glob: None,
+            limit: 10,
+            max_matches_per_file: None,
+        };
+        let res_nl_1 = search_fast(&r_nl_1, &q_nl, &mut cache_nl).unwrap();
+        assert_eq!(res_nl_1.total_matches, 0);
+        std::fs::write(dir_nl.path().join("b.rs"), "// header\r\nfn new_target()\r\n").unwrap();
+        let r_nl_2 = Resident::load(&ws_nl, true, 2).unwrap();
+        let mut dirty_nl = BTreeSet::new();
+        dirty_nl.insert("b.rs".to_owned());
+        cache_nl.retain_generation_incremental(2, &dirty_nl, &r_nl_2);
+        assert!(
+            cache_nl.get_result(2, &q_nl).is_none(),
+            "per_line CRLF regex must invalidate when dirty file gains matching line"
+        );
+        let res_nl_2 = search_fast(&r_nl_2, &q_nl, &mut cache_nl).unwrap();
+        assert_eq!(res_nl_2.total_matches, 1);
     }
 }

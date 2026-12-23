@@ -706,16 +706,22 @@ pub fn run_self_audit(repo_root: Option<&Path>) -> SelfAuditReport {
         }
     }
 
-    // RT-25 [High]: PromptTarget::ClaudeMd must use <=2-name parallel tool_search_tool pairs, ban bash sed/grep bypass, and cite 5m cache_write economics.
+    // RT-25 [High]: PromptTarget::ClaudeMd must use one Claude Code ToolSearch `select:` fallback (no Copilot/native names), ban bash sed/grep bypass, and cite cache_write economics.
     rules_evaluated += 1;
     {
         let formula = render(PromptStyle::Formula, PromptTarget::ClaudeMd, Some(Path::new("/repo")));
         let prose = render(PromptStyle::Prose, PromptTarget::ClaudeMd, Some(Path::new("/repo")));
+        let claude_copilot = render(PromptStyle::Formula, PromptTarget::ClaudeCopilot, Some(Path::new("/repo")));
         let ok = !formula.contains("cctxNative|code-context|tctxNative")
             && !prose.contains("cctxNative|code-context|tctxNative")
-            && formula.contains("code-context-code_context code-context-code_grep")
+            && formula.contains("select:mcp__code-context__code_context,")
+            && !formula.contains("cctxNative")
             && formula.contains("sed -n")
             && formula.contains("cache_write")
+            && claude_copilot.contains("Turn-0 gate")
+            && claude_copilot.contains("code-context-code_read code-context-code_files")
+            && claude_copilot.contains("sed -n")
+            && !claude_copilot.to_ascii_lowercase().contains("gemini")
             && estimate_bpe_tokens_for(&formula, TokenizerProfile::Claude47)
                 < estimate_bpe_tokens_for(&prose, TokenizerProfile::Claude47);
         if !ok {
@@ -723,8 +729,8 @@ pub fn run_self_audit(repo_root: Option<&Path>) -> SelfAuditReport {
                 "RT25_CLAUDE_MD_DEFERRED_AND_SHELL_CONTRACT",
                 AuditSeverity::High,
                 "claude_adoption",
-                "PromptTarget::ClaudeMd still uses legacy 4-family tool_search query or misses bash sed/grep swap & 5m cache_write guidance.".into(),
-                "Update PromptTarget::ClaudeMd in src/prompt_formula.rs with 2-name parallel tool_search pairs, shell swap, and Claude cache_write economics.",
+                "PromptTarget::ClaudeMd still uses Copilot tool_search pairs/native names or misses bash sed/grep swap & cache_write guidance.".into(),
+                "Update PromptTarget::ClaudeMd in src/prompt_formula.rs with a single ToolSearch select: fallback, shell swap, and Claude cache_write economics.",
             );
         }
     }

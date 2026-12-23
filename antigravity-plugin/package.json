@@ -1,0 +1,12 @@
+{
+  "name": "code-context-antigravity",
+  "version": "0.5.4",
+  "private": true,
+  "type": "module",
+  "engines": {"node": ">=20"},
+  "scripts": {
+    "build": "npm run check && npm test",
+    "check": "node --check scripts/mcp.mjs && node --check scripts/usage.mjs && node --check scripts/format.mjs && node --check scripts/hooks.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

@@ -1162,7 +1162,38 @@ def build_report(paths: list[Path], hours: float, now: float | None = None,
             call for call in m_lookup
             if not call.get("non_source_host_only") and not call.get("pre_edit_view")
         ]
+        m_turns = len(m_records)
+        m_ctx_total = sum(rec["input_tokens"] for rec in m_records)  # inputTokens already includes cache read/write
+        m_cw_cost = sum(rec["cache_write_tokens"] * rec["token_rates"][2] for rec in m_records)
+        m_cr_cost = sum(rec["cache_read_tokens"] * rec["token_rates"][1] for rec in m_records)
+        m_out_cost = sum(rec["output_tokens"] * rec["token_rates"][3] for rec in m_records)
+        m_big_cw = sum(1 for rec in m_records if rec["cache_write_tokens"] >= 40_000)
+        def _is_wait_poll(call):
+            args = call.get("arguments", {})
+            if call["tool"] in {"list_sessions", "get_session_context"}:
+                return True
+            if call["tool"] == "read_bash":
+                return float(args.get("delay") or 0) > 0
+            return call["tool"] in {"bash", "run_in_terminal"} and args.get("mode") != "async" and bool(
+                re.search(r"(?:^|[;&|\n]\s*)sleep\s+\d{2,}", str(args.get("command", "")))
+            )
+
+        m_wait_poll = sum(1 for call in m_calls if _is_wait_poll(call))
         model_usage[model_id] = {
+            "cost_efficiency": {
+                "aic_per_turn": round(used_aic / m_turns, 2) if m_turns else None,
+                "avg_context_tokens": round(m_ctx_total / m_turns) if m_turns else None,
+                "avg_cache_write_tokens": round(cache_write / m_turns) if m_turns else None,
+                "cache_write_aic": round(m_cw_cost, 2),
+                "cache_write_percent": round(100 * m_cw_cost / used_aic, 1) if used_aic else None,
+                "cache_read_percent": round(100 * m_cr_cost / used_aic, 1) if used_aic else None,
+                "output_percent": round(100 * m_out_cost / used_aic, 1) if used_aic else None,
+                "large_cache_write_events": m_big_cw,
+                "tool_calls_per_turn": round(len(m_calls) / m_turns, 2) if m_turns else None,
+                "output_tokens_per_turn": round((out_tok + rsn_tok) / m_turns) if m_turns else None,
+                "wait_poll_calls": m_wait_poll,
+                "wait_poll_percent": round(100 * m_wait_poll / len(m_calls), 1) if m_calls else None,
+            },
             "model": model_id,
             "display_name": display_name,
             "primary_effort": efforts.most_common(1)[0][0] if efforts else "-",
@@ -1522,6 +1553,33 @@ def format_pretty_report(report: dict) -> str:
         )
     )
     lines.append("")
+
+    eff_rows = []
+    for info in report.get("model_usage", {}).values():
+        ce = info.get("cost_efficiency") or {}
+        if not ce.get("aic_per_turn") and ce.get("aic_per_turn") != 0:
+            continue
+        eff_rows.append([
+            f"{info['display_name']} ({info['primary_effort']})",
+            f"{ce['aic_per_turn']:,.2f}",
+            _fmt_tok(ce.get("avg_context_tokens") or 0),
+            f"{_fmt_tok(ce.get('avg_cache_write_tokens') or 0)} ({_fmt_pct(ce.get('cache_write_percent'))})",
+            f"{ce.get('large_cache_write_events', 0):,}",
+            f"{_fmt_pct(ce.get('cache_read_percent'))} / {_fmt_pct(ce.get('cache_write_percent'))} / {_fmt_pct(ce.get('output_percent'))}",
+            f"{ce.get('wait_poll_calls', 0):,} ({_fmt_pct(ce.get('wait_poll_percent'))})",
+            f"{ce.get('tool_calls_per_turn') or 0:.2f}",
+            _fmt_tok(ce.get("output_tokens_per_turn") or 0),
+        ])
+    if eff_rows:
+        lines.append(
+            _box_table(
+                "1b. COST EFFICIENCY (lower AIC/turn, context, waits = better)",
+                ["Model (Effort)", "AIC/Turn", "Avg Context", "CacheWrite/Turn (Cost%)", "Cache Breaks >=40K", "Spend Read/Write/Out", "Wait/Poll Calls", "Tool Calls/Turn", "Out+Rsn/Turn"],
+                eff_rows,
+                ["<", ">", ">", ">", ">", ">", ">", ">", ">"],
+            )
+        )
+        lines.append("")
 
     group_labels = {
         "native": "Native (#cctxNative*)",

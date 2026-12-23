@@ -60,6 +60,7 @@ type WireResult = std::result::Result<Value, String>;
 pub(crate) const TRACE_ARGUMENT: &str = "_cctx_trace";
 pub(crate) const PREV_TRACE_ARGUMENT: &str = "_cctx_prev_trace";
 pub(crate) const CALLER_ARGUMENT: &str = "_cctx_caller";
+pub(crate) const INLINE_BUDGET_ARGUMENT: &str = "_cctx_inline_budget";
 
 #[cfg(unix)]
 fn current_cgroup_dir()->Result<PathBuf> {
@@ -420,6 +421,7 @@ struct Envelope {
     queued_at: Instant,
     id: u64,
     caller_id: u64,
+    inline_budget: u32,
     trace_id: Option<String>,
     prev_trace: Option<Value>,
     first_dispatch: bool,
@@ -632,6 +634,7 @@ pub struct Client {
     reader: BufReader<RpcStream>,
     tracing: bool,
     caller_session: bool,
+    inline_budget_hint: bool,
     write_buf: Vec<u8>,
     args_buf: Vec<u8>,
     read_buf: Vec<u8>,
@@ -650,6 +653,7 @@ impl Client {
             reader,
             tracing: false,
             caller_session: false,
+            inline_budget_hint: false,
             write_buf: Vec::with_capacity(512),
             args_buf: Vec::with_capacity(256),
             read_buf: Vec::with_capacity(4096),
@@ -667,6 +671,7 @@ impl Client {
         client.tracing = ping["capabilities"]["request_tracing"] == true
             && ping["capabilities"]["trace_clock"] == "unix_ms";
         client.caller_session = ping["capabilities"]["caller_session_token"] == true;
+        client.inline_budget_hint = ping["capabilities"]["inline_budget_hint"] == true;
         Ok(client)
     }
 
@@ -698,6 +703,10 @@ impl Client {
 
     pub(crate) fn supports_caller_session(&self) -> bool {
         self.caller_session
+    }
+
+    pub(crate) fn supports_inline_budget_hint(&self) -> bool {
+        self.inline_budget_hint
     }
 
     fn call_into_read_buf(&mut self, request: &Request) -> Result<()> {
@@ -1163,10 +1172,15 @@ impl Server {
     }
 
     fn call_wire(&mut self, request: Request) -> Result<WirePayload> {
-        self.call_wire_for_caller(request, 0)
+        self.call_wire_for_caller(request, 0, None)
     }
 
-    fn call_wire_for_caller(&mut self, request: Request, caller_id: u64) -> Result<WirePayload> {
+    fn call_wire_for_caller(
+        &mut self,
+        request: Request,
+        caller_id: u64,
+        inline_budget: Option<usize>,
+    ) -> Result<WirePayload> {
         if request.name == "code_trace" {
             if request.root.is_some() {
                 return Err(invalid("code_trace takes no root").into());
@@ -1213,10 +1227,15 @@ impl Server {
                 };
                 let estimated_bytes: usize =
                     self.roots.values().map(Watched::estimated_bytes).sum();
-                let (qc_hits, qc_misses, qc_retained) =
-                    self.roots.values().fold((0u64, 0u64, 0u64), |(h, m, r), w| {
+                let (qc_hits, qc_misses, qc_retained, qc_active) =
+                    self.roots.values().fold((0u64, 0u64, 0u64, 0u64), |(h, m, r, a), w| {
                         let (wh, wm, wr) = w.query_cache_totals();
-                        (h.saturating_add(wh), m.saturating_add(wm), r.saturating_add(wr))
+                        (
+                            h.saturating_add(wh),
+                            m.saturating_add(wm),
+                            r.saturating_add(wr),
+                            a.saturating_add(w.query_cache_active_entries()),
+                        )
                     });
                 let pressure_level = crate::perf_scheduler::backpressure_level(
                     estimated_bytes,
@@ -1244,6 +1263,7 @@ impl Server {
                         "query_cache_totals": {
                             "hits": qc_hits,
                             "misses": qc_misses,
+                            "active_entries": qc_active,
                             "partial_retains": qc_retained,
                         },
                     },
@@ -1554,6 +1574,7 @@ impl Server {
             .get_mut(&root)
             .ok_or_else(|| invalid("missing registered root"))?;
         entry.set_caller_id(caller_id);
+        entry.set_inline_budget(inline_budget);
         let spec_snapshot = entry.spec.clone();
         let read_recovery_args =
             (is_fast_lookup && request.name == "code_read").then(|| request.arguments.clone());
@@ -1697,10 +1718,27 @@ impl Server {
             })),
             "timing_contract":"queue_ms includes initialization/barrier wait; execute_ms is main-thread processing; serialize_ms and socket_write_ms split response_ms. Background duration is separate; numeric request IDs are daemon-local; recent history is bounded.",
         }));
-        let (qc_hits, qc_misses, qc_retained) =
-            self.roots.values().fold((0u64, 0u64, 0u64), |(h, m, r), w| {
+        let root_files = object
+            .get("stats")
+            .and_then(|s| s.get("files"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let root_source_bytes = object
+            .get("stats")
+            .and_then(|s| s.get("source_bytes"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let monorepo_scoping_recommended =
+            crate::cold_start_planner::needs_monorepo_scoping(root_files, root_source_bytes);
+        let (qc_hits, qc_misses, qc_retained, qc_active) =
+            self.roots.values().fold((0u64, 0u64, 0u64, 0u64), |(h, m, r, a), w| {
                 let (wh, wm, wr) = w.query_cache_totals();
-                (h.saturating_add(wh), m.saturating_add(wm), r.saturating_add(wr))
+                (
+                    h.saturating_add(wh),
+                    m.saturating_add(wm),
+                    r.saturating_add(wr),
+                    a.saturating_add(w.query_cache_active_entries()),
+                )
             });
         object.insert(
             "daemon_admission".into(),
@@ -1709,9 +1747,11 @@ impl Server {
                 "estimated_bytes":self.roots.values().map(Watched::estimated_bytes).sum::<usize>(),
                 "target_bytes":self.memory.limits.target,
                 "resident_root_limit":self.memory.limits.root_limit(), "root_loads":self.root_loads,
+                "monorepo_scoping_recommended": monorepo_scoping_recommended,
                 "query_cache_totals": {
                     "hits": qc_hits,
                     "misses": qc_misses,
+                    "active_entries": qc_active,
                     "partial_retains": qc_retained,
                 },
             }),
@@ -1888,7 +1928,15 @@ impl Server {
             }
         }
         let previous_failure = self.cache_failures.remove(&requested).map(|(_, error)| error);
-        let eta_ms = expected_load_ms(&self.background_timings, &requested);
+        let eta_ms = if self.background_timings.is_empty()
+            && let Some((_, hinted_bytes)) = self.root_size_hints.get(&requested)
+        {
+            let est_files = (*hinted_bytes / 4_096).max(1);
+            crate::cold_start_planner::estimate_cold_load_ms(est_files, *hinted_bytes as u64, 4)
+                .clamp(1_000, 30_000)
+        } else {
+            expected_load_ms(&self.background_timings, &requested)
+        };
         let state = if let Some(job) = self
             .background
             .as_ref()
@@ -3754,6 +3802,13 @@ fn handle_connection(
             .and_then(|args| args.remove(CALLER_ARGUMENT))
             .and_then(|v| v.as_u64())
             .filter(|&id| id != 0);
+        let inline_budget = request
+            .arguments
+            .as_object_mut()
+            .and_then(|args| args.remove(INLINE_BUDGET_ARGUMENT))
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
         let trace_id = match request
             .arguments
             .as_object_mut()
@@ -3819,6 +3874,7 @@ fn handle_connection(
                     reply: summary_tx,
                     queued_at: Instant::now(),
                     caller_id: explicit_caller.unwrap_or(caller_id),
+                    inline_budget: 0,
                     trace_id: None,
                     prev_trace,
                     first_dispatch: true,
@@ -3922,6 +3978,7 @@ fn handle_connection(
                 reply: reply_tx.clone(),
                 queued_at: Instant::now(),
                 caller_id: explicit_caller.unwrap_or(caller_id),
+                inline_budget,
                 trace_id,
                 prev_trace,
                 first_dispatch: true,
@@ -4208,7 +4265,11 @@ fn dispatch_envelope(
         Ok(true) => match server.background_results.remove(&envelope.id) {
             Some(result) => result.map(WirePayload::Json),
             None => server
-                .call_wire_for_caller(envelope.request, envelope.caller_id)
+                .call_wire_for_caller(
+                    envelope.request,
+                    envelope.caller_id,
+                    (envelope.inline_budget > 0).then_some(envelope.inline_budget as usize),
+                )
                 .map_err(|error| error.to_string()),
         },
     };
@@ -4282,6 +4343,7 @@ mod tests {
             queued_at: Instant::now() - Duration::from_secs(29),
             id,
             caller_id: 0,
+            inline_budget: 0,
             trace_id: None,
             prev_trace: None,
             first_dispatch: false,
@@ -4312,6 +4374,7 @@ mod tests {
             queued_at: Instant::now() - Duration::from_secs(29),
             id,
             caller_id: 0,
+            inline_budget: 0,
             trace_id: None,
             prev_trace: None,
             first_dispatch: false,
@@ -4342,6 +4405,7 @@ mod tests {
                 queued_at: Instant::now() - Duration::from_secs(29),
                 id,
                 caller_id: 0,
+                inline_budget: 0,
                 trace_id: None,
                 prev_trace: None,
                 first_dispatch: false,

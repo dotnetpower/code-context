@@ -49,14 +49,17 @@ pub fn detect_prefix_cache_break(prev_fp: u64, cur_fp: u64) -> bool {
 #[must_use]
 pub fn detect_volatile_prefix_pollution(prefix_text: &str) -> bool {
     let bytes = prefix_text.as_bytes();
-    // ISO-8601 date-time pattern `YYYY-MM-DDT`
-    for win in bytes.windows(11) {
+    // ISO-8601 date-time pattern `YYYY-MM-DD[T ]HH:MM` (avoids false positives on static `YYYY-MM-DD ` changelog dates)
+    for win in bytes.windows(16) {
         if win[0..4].iter().all(u8::is_ascii_digit)
             && win[4] == b'-'
             && win[5..7].iter().all(u8::is_ascii_digit)
             && win[7] == b'-'
             && win[8..10].iter().all(u8::is_ascii_digit)
             && (win[10] == b'T' || win[10] == b' ')
+            && win[11..13].iter().all(u8::is_ascii_digit)
+            && win[13] == b':'
+            && win[14..16].iter().all(u8::is_ascii_digit)
         {
             return true;
         }
@@ -193,6 +196,8 @@ mod tests {
         assert!(detect_volatile_prefix_pollution("now=2026-12-02T00:15:00Z"));
         assert!(detect_volatile_prefix_pollution("id=550e8400-e29b-41d4-a716-446655440000"));
         assert!(!detect_volatile_prefix_pollution("static system instructions only"));
+        assert!(!detect_volatile_prefix_pollution("2026-12-15 release changelog note"));
+        assert!(detect_volatile_prefix_pollution("rendered 2026-12-15 09:30 UTC"));
         assert_eq!(recommend_cache_ttl_tier(500, 10, 10), CacheTtlTier::None);
         assert_eq!(recommend_cache_ttl_tier(8_000, 10, 60), CacheTtlTier::Short5m);
         assert_eq!(recommend_cache_ttl_tier(8_000, 10, 400), CacheTtlTier::Long1h);

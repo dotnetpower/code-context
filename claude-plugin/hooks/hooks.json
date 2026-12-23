@@ -1,0 +1,59 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "CCTX_CLAUDE_MCP_PREFIX=mcp__plugin_code-context_code-context__ CCTX_CLAUDE_RULES_FILE=\"${CLAUDE_PLUGIN_ROOT}/rules/code-context.md\" cctx hook session-start",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "cctx journal hook --agent claude-code",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cctx hook user-prompt-submit",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "cctx journal hook --agent claude-code",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Read|Bash|mcp__.*code_read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "CCTX_CLAUDE_MCP_PREFIX=mcp__plugin_code-context_code-context__ cctx hook pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cctx journal hook --agent claude-code",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -59,6 +59,7 @@ class BenchmarkTests(unittest.TestCase):
         documents += [ROOT / "vscode-extension/README.md"]
         documents += [ROOT / "vscode-extension/CHANGELOG.md"]
         documents += list((ROOT / "vscode-extension/docs").rglob("*.md"))
+        documents += list((ROOT / "antigravity-plugin").rglob("*.md"))
         for path in documents:
             text = path.read_text()
             self.assertNotRegex(text, r"(?:/home/|/Users/|[A-Z]:\\Users\\)[^<\s/\\]+")
@@ -90,6 +91,7 @@ class BenchmarkTests(unittest.TestCase):
         documents = list(ROOT.glob("*.md")) + list((ROOT / "docs").rglob("*.md"))
         documents += [ROOT / "vscode-extension/README.md"]
         documents += list((ROOT / "vscode-extension/docs").rglob("*.md"))
+        documents += list((ROOT / "antigravity-plugin").rglob("*.md"))
         for path in documents:
             for raw_target in re.findall(r"\]\(([^)\s]+)\)", path.read_text()):
                 if "://" in raw_target or raw_target.startswith("#"):

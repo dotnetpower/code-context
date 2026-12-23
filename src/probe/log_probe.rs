@@ -479,6 +479,31 @@ fn format_spool_response(
             out.push_str(&format!("    - {hl}\n"));
         }
     }
+    if query_results.is_empty() && !all_chunks.is_empty() {
+        let mut combined_sample = String::new();
+        for ch in all_chunks.iter().take(8) {
+            if combined_sample.len() >= 32_768 {
+                break;
+            }
+            combined_sample.push_str(&ch.body);
+            if !ch.body.ends_with('\n') {
+                combined_sample.push('\n');
+            }
+        }
+        let repeated: Vec<_> = crate::log_cluster::cluster_log_lines(&combined_sample, 5)
+            .into_iter()
+            .filter(|c| c.count >= 2)
+            .collect();
+        if !repeated.is_empty() {
+            let formatted = crate::log_cluster::format_log_clusters(&repeated, 600);
+            if !formatted.is_empty() {
+                out.push_str("  clusters:\n");
+                for ln in formatted.lines() {
+                    out.push_str(&format!("    {ln}\n"));
+                }
+            }
+        }
+    }
 
     if !query_results.is_empty() {
         // Reserve inline budget equitably across queries
@@ -578,6 +603,66 @@ fn format_spool_response(
     Ok(clamp_utf8_bytes(&out, INLINE_BUDGET))
 }
 
+fn cluster_already_represented(existing: &[String], template: &str) -> bool {
+    let sig_tokens: Vec<&str> = template
+        .split_whitespace()
+        .filter(|tok| {
+            tok.len() >= 4
+                && !tok.starts_with('<')
+                && !matches!(tok.to_ascii_lowercase().as_str(), "error" | "warn" | "warning" | "fatal")
+        })
+        .take(4)
+        .collect();
+    if sig_tokens.is_empty() {
+        let non_placeholder: Vec<&str> = template
+            .split_whitespace()
+            .filter(|tok| !tok.starts_with('<') && !tok.is_empty())
+            .collect();
+        if non_placeholder.is_empty() {
+            return existing.iter().any(|h| h.contains(template));
+        }
+        return existing.iter().any(|h| {
+            let h_low = h.to_ascii_lowercase();
+            non_placeholder
+                .iter()
+                .all(|t| h_low.contains(&t.to_ascii_lowercase()))
+        });
+    }
+    existing.iter().any(|h| {
+        let h_low = h.to_ascii_lowercase();
+        let matched = sig_tokens
+            .iter()
+            .filter(|t| h_low.contains(&t.to_ascii_lowercase()))
+            .count();
+        matched * 2 >= sig_tokens.len() && matched >= 2.min(sig_tokens.len())
+    })
+}
+
+fn enrich_anomalies_with_log_clusters(text: &str, anomalies: &mut AnomalyDigest) {
+    let clusters = crate::log_cluster::cluster_log_lines(text, 6);
+    for cluster in clusters.into_iter().filter(|c| c.severity >= 1 && c.count >= 2) {
+        if anomalies.highlights.len() >= 6 {
+            break;
+        }
+        let label = format!("[x{}] {}", cluster.count, cluster.template);
+        if !anomalies.highlights.iter().any(|h| h == &label)
+            && !cluster_already_represented(&anomalies.highlights, &cluster.template)
+        {
+            anomalies.highlights.push(label);
+        }
+    }
+    if anomalies.highlights.is_empty() {
+        for cluster in crate::log_cluster::cluster_log_lines(text, 4)
+            .into_iter()
+            .filter(|c| c.severity >= 1)
+        {
+            anomalies
+                .highlights
+                .push(format!("[x{}] {}", cluster.count, cluster.template));
+        }
+    }
+}
+
 pub fn run_log(args: &LogProbeArgs) -> Result<String> {
     let trimmed_src = args.source.trim();
     if trimmed_src.starts_with('@') {
@@ -609,17 +694,8 @@ pub fn run_log(args: &LogProbeArgs) -> Result<String> {
         scrubbed.lines().count()
     };
     let collapsed = crate::token_compressor::collapse_consecutive_duplicate_lines(&scrubbed);
-    let mut anomalies = summarize_anomalies(&collapsed, 6);
-    if anomalies.highlights.is_empty() {
-        for cluster in crate::log_cluster::cluster_log_lines(&collapsed, 4)
-            .into_iter()
-            .filter(|c| c.severity >= 1)
-        {
-            anomalies
-                .highlights
-                .push(format!("[x{}] {}", cluster.count, cluster.template));
-        }
-    }
+    let mut anomalies = summarize_anomalies(&collapsed, 4);
+    enrich_anomalies_with_log_clusters(&collapsed, &mut anomalies);
     let chunks = chunk_structured_text(&label, &collapsed, DEFAULT_MAX_CHUNK_BYTES);
 
     let spool_id = if args.save {
@@ -892,7 +968,8 @@ pub fn run_batch(args: &BatchProbeArgs) -> Result<String> {
         });
     }
 
-    let anomalies = summarize_anomalies(&combined_scrubbed, 6);
+    let mut anomalies = summarize_anomalies(&combined_scrubbed, 4);
+    enrich_anomalies_with_log_clusters(&combined_scrubbed, &mut anomalies);
     let spool_id = save_spool(SpoolRecord {
         spool_id: String::new(),
         created_unix: now_unix(),
@@ -918,4 +995,47 @@ pub fn run_batch(args: &BatchProbeArgs) -> Result<String> {
         args.limit,
         args.json,
     )
+}
+
+#[cfg(test)]
+mod cluster_tests {
+    use super::*;
+
+    #[test]
+    fn enrich_anomalies_surfaces_repeated_error_templates() {
+        let log = (1..=6)
+            .map(|i| format!("2026-12-15T09:00:0{i}Z ERROR connection timeout on node {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut digest = AnomalyDigest {
+            fatal_count: 0,
+            error_count: 6,
+            warn_count: 0,
+            highlights: vec!["single initial error".into()],
+        };
+        enrich_anomalies_with_log_clusters(&log, &mut digest);
+        assert!(
+            digest.highlights.iter().any(|h| h.starts_with("[x6]")),
+            "expected repeated cluster highlight, got {:?}",
+            digest.highlights
+        );
+
+        // Integration with summarize_anomalies(text, 4): noisy log with 6 distinct errors + 5 repeated warnings
+        // still reserves highlight slots for repeated clusters without double-listing existing signatures.
+        let mut noisy = String::new();
+        for name in ["alpha_disk", "beta_tls", "gamma_quota", "delta_dns", "epsilon_auth"] {
+            noisy.push_str(&format!("ERROR {name}_failure detected\n"));
+        }
+        for i in 1..=5 {
+            noisy.push_str(&format!("WARN retry_backoff_exceeded on shard {i} attempt {i}\n"));
+        }
+        let mut integrated = summarize_anomalies(&noisy, 4);
+        enrich_anomalies_with_log_clusters(&noisy, &mut integrated);
+        assert!(integrated.highlights.len() <= 6);
+        assert!(
+            integrated.highlights.iter().any(|h| h.starts_with("[x5]") && h.contains("retry_backoff_exceeded")),
+            "expected repeated warning cluster alongside top 4 anomalies, got {:?}",
+            integrated.highlights
+        );
+    }
 }

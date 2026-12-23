@@ -1,0 +1,34 @@
+{
+  "cctx-prewarm": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "cctx hook session-start",
+        "timeout": 5
+      }
+    ]
+  },
+  "cctx-context-handoff": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "cctx hook pre-invocation",
+        "timeout": 5
+      }
+    ]
+  },
+  "cctx-adoption-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "read_file|run_command|mcp_code-context_cctx_code_read",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cctx hook pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

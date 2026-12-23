@@ -35,8 +35,8 @@ const MAX_BPE_VOCAB_WORDS: usize = 4_096;
 const MAX_TOKENS_PER_MSG: usize = 160;
 const MAX_NGRAM_ENTRIES: usize = 65_536;
 const MAX_MERGES_LIMIT: usize = 512;
-const MAX_LEARNED_FILLERS: usize = 32;
-const MAX_LEARNED_REPLACEMENTS: usize = 64;
+const MAX_LEARNED_FILLERS: usize = 48;
+const MAX_LEARNED_REPLACEMENTS: usize = 96;
 const MAX_DIR_ENTRIES: usize = 2_048;
 const MAX_CONCURRENT_WAITERS: usize = 16;
 const ERROR_BACKOFF_SECS: u64 = 3_600;
@@ -2088,6 +2088,10 @@ pub fn measure_bpe_drift(profile: &BpeProfile, recent_messages: &[String]) -> Op
 const PROTECTED_KEYWORDS: &[&str] = &[
     "하지 마",
     "하지마",
+    "안하고",
+    "못하고",
+    "안해",
+    "못해",
     "수정하지",
     "삭제하지",
     "변경하지",
@@ -2175,6 +2179,7 @@ fn mine_formula_rules(
     min_sessions: usize,
     min_savings_tokens: usize,
     tokenizer: TokenizerProfile,
+    merges: &[BpeMergeRule],
 ) -> (Vec<String>, Vec<LearnedReplacement>) {
     let req_freq = min_freq.max(2);
     let req_sessions = min_sessions.max(1);
@@ -2230,6 +2235,15 @@ fn mine_formula_rules(
         "could you please ",
         "would you please ",
         "please help me ",
+        "혹시나 ",
+        "한 번만 ",
+        "부탁드려요",
+        "부탁합니다",
+        "해주실 수 있나요",
+        "해줄 수 있나요",
+        "알려주실 수 있나요",
+        "확인해주실 수 있나요",
+        "봐주실 수 있나요",
     ];
     let mut learned_fillers: Vec<String> = Vec::new();
     for filler in candidate_fillers {
@@ -2268,13 +2282,16 @@ fn mine_formula_rules(
             .map(|w| w.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | '.' | '?' | '!')))
             .filter(|w| !w.is_empty())
             .collect();
-        if words.len() < 2 {
+        if words.is_empty() {
             continue;
         }
         let mut seen_in_msg: BTreeSet<(String, String)> = BTreeSet::new();
-        for n in 2..=6.min(words.len()) {
+        for n in 1..=6.min(words.len()) {
             for win in words.windows(n) {
                 let phrase = win.join(" ");
+                if n == 1 && (phrase.chars().count() < 3 || !contains_hangul(&phrase)) {
+                    continue;
+                }
                 if !is_safe_phrase(&phrase) || contains_protected_keyword(&phrase) {
                     continue;
                 }
@@ -2311,7 +2328,8 @@ fn mine_formula_rules(
         }
     }
 
-    let mut candidates: Vec<LearnedReplacement> = Vec::new();
+    let bpe_encoder = (!merges.is_empty()).then(|| BpeEncoder::new(merges));
+    let mut candidates: Vec<(LearnedReplacement, usize)> = Vec::new();
     for ((min_from, min_to), (freq, sessions)) in minimal_rules {
         if freq < req_freq || sessions.len() < req_sessions {
             continue;
@@ -2332,25 +2350,35 @@ fn mine_formula_rules(
         if min_to.chars().count() * 4 < min_from.chars().count() {
             continue;
         }
-        candidates.push(LearnedReplacement {
-            from: min_from,
-            to: min_to,
-            frequency: freq,
-            session_count: sessions.len(),
-            tokens_saved: saved,
-        });
+        // Score how heavily the source phrase fragments under the corpus-trained BPE merges
+        // so high-fragmentation phrases rank ahead on impact ties without rejecting valid
+        // synthesized formula operators (e.g. `->`, `&`) absent from raw prose merges.
+        let bpe_source_tokens = bpe_encoder
+            .as_ref()
+            .map_or(0, |enc| enc.token_count(&min_from));
+        candidates.push((
+            LearnedReplacement {
+                from: min_from,
+                to: min_to,
+                frequency: freq,
+                session_count: sessions.len(),
+                tokens_saved: saved,
+            },
+            bpe_source_tokens,
+        ));
     }
 
-    // Rank by total impact (`frequency * tokens_saved`), then deduplicate overlapping sub-phrases.
-    candidates.sort_by(|a, b| {
+    // Rank by total impact (`frequency * tokens_saved`), breaking ties by corpus BPE source fragmentation.
+    candidates.sort_by(|(a, a_bpe), (b, b_bpe)| {
         (b.frequency * b.tokens_saved)
             .cmp(&(a.frequency * a.tokens_saved))
+            .then_with(|| b_bpe.cmp(a_bpe))
             .then_with(|| a.from.len().cmp(&b.from.len()))
             .then_with(|| a.from.cmp(&b.from))
     });
 
     let mut selected: Vec<LearnedReplacement> = Vec::new();
-    for cand in candidates {
+    for (cand, _) in candidates {
         if selected.len() >= MAX_LEARNED_REPLACEMENTS {
             break;
         }
@@ -2361,7 +2389,7 @@ fn mine_formula_rules(
                 || cand.from.contains(&existing.from)
                 || existing.to.contains(&cand.from)
                 || cand.to.contains(&existing.from)
-                || word_jaccard_overlap(&existing.from, &cand.from) >= 0.5
+                || word_jaccard_overlap(&existing.from, &cand.from) >= 0.75
         });
         if !overlaps {
             selected.push(cand);
@@ -2419,6 +2447,8 @@ fn synthesize_compact_formula(phrase: &str) -> Option<String> {
             ("확인하고 ", "확인 -> "),
             ("검토해서 ", "검토 -> "),
             ("검토하고 ", "검토 -> "),
+            ("심층 분석해서 ", "심층분석 -> "),
+            ("심층분석해서 ", "심층분석 -> "),
             ("분석해서 ", "분석 -> "),
             ("분석하고 ", "분석 -> "),
             ("조사해서 ", "조사 -> "),
@@ -2477,9 +2507,17 @@ fn synthesize_compact_formula(phrase: &str) -> Option<String> {
             ("테스트해줘", "테스트"),
             ("알려줄래", "보고"),
             ("알려줘", "보고"),
+            ("진행해 주세요", "진행"),
+            ("진행해주세요", "진행"),
+            ("진행해 보자", "진행"),
+            ("진행해보자", "진행"),
+            ("진행해 볼래", "진행"),
+            ("진행해볼래", "진행"),
+            ("진행해 줘", "진행"),
             ("진행해줘", "진행"),
+            ("진행해 봐", "진행"),
+            ("진행해봐", "진행"),
             ("진행하자", "진행"),
-            ("진행해", "진행"),
             ("해줄 수 있어", ""),
             ("할 수 있을까", ""),
             ("할수 있을까", ""),
@@ -2495,11 +2533,234 @@ fn synthesize_compact_formula(phrase: &str) -> Option<String> {
             ("을 기준으로 ", " 기준 "),
             ("위주로 ", "중심 "),
             ("전반적으로 ", ""),
+            ("원인을 파악해서 ", "원인파악 -> "),
+            ("원인을 분석해서 ", "원인분석 -> "),
+            ("문제점을 찾아서 ", "문제탐색 -> "),
+            ("문제가 있는지 ", "문제여부 "),
+            ("이상 없는지 ", "정상여부 "),
+            ("문제가 없는지 ", "정상여부 "),
+            ("제대로 동작하는지 ", "동작 "),
+            ("잘 동작하는지 ", "동작 "),
+            ("있는지 확인해줘", "여부 확인"),
+            ("있는지 확인해봐", "여부 확인"),
+            ("다시 확인해줘", "재확인"),
+            ("다시 확인해봐", "재확인"),
+            ("한 번 확인해봐", "확인"),
+            ("한번 확인해봐", "확인"),
+            ("끝까지 진행해줘", "완료"),
+            ("계속 진행해줘", "계속 진행"),
+            ("모두 조치해줘", "일괄 조치"),
+            ("뭐가 문제인지 ", "원인 "),
+            ("무엇이 문제인지 ", "원인 "),
+            ("뭐가 문제일까", "원인?"),
+            ("어떻게 되어있는지 ", "현황 "),
+            ("남은 작업이 있으면 ", "잔여시 "),
+            ("필요한 작업이 있으면 ", "필요시 "),
+            ("계획을 세워서 ", "계획 -> "),
+            ("구현할수 있도록 ", "구현 가능하게 "),
+            ("최소 개입으로 ", "최소개입 "),
+            ("확인한 뒤 ", "확인 -> "),
+            ("최종적으로 ", "최종 "),
+            ("전체적으로 ", "전체 "),
+            ("구체적으로 ", "상세 "),
+            ("우선적으로 ", "우선 "),
+            ("자동으로 ", "자동 "),
+            ("설명해 줘", "설명"),
+            ("설명해줘", "설명"),
+            ("점검해 줘", "점검"),
+            ("점검해줘", "점검"),
+            ("점검해봐", "점검"),
+            ("검증해 줘", "검증"),
+            ("검증해줘", "검증"),
+            ("검증해봐", "검증"),
+            ("비교해 줘", "비교"),
+            ("비교해줘", "비교"),
+            ("작성해 줘", "작성"),
+            ("작성해줘", "작성"),
+            ("생성해 줘", "생성"),
+            ("생성해줘", "생성"),
+            ("추가해 줘", "추가"),
+            ("추가해줘", "추가"),
+            ("변경해 줘", "변경"),
+            ("변경해줘", "변경"),
+            ("실행해 줘", "실행"),
+            ("실행해줘", "실행"),
+            ("실행해봐", "실행"),
+            ("적용해 줘", "적용"),
+            ("적용해줘", "적용"),
+            ("최적화해 줘", "최적화"),
+            ("최적화해줘", "최적화"),
+            ("해결해 줘", "해결"),
+            ("해결해줘", "해결"),
+            ("파악해 줘", "파악"),
+            ("파악해줘", "파악"),
+            ("파악해봐", "파악"),
+            ("보여 줘", "출력"),
+            ("보여줘", "출력"),
+            ("찾아줘", "탐색"),
+            ("찾아봐", "탐색"),
+            ("고쳐줘", "수정"),
+            ("바꿔줘", "변경"),
+            ("프로파일링해서 ", "프로파일링 -> "),
+            ("벤치마크해서 ", "벤치마크 -> "),
+            ("배포해서 ", "배포 -> "),
+            ("동기화해서 ", "동기화 -> "),
+            ("점검해서 ", "점검 -> "),
+            ("비교해서 ", "비교 -> "),
+            ("최적화해서 ", "최적화 -> "),
+            ("분리해서 ", "분리 -> "),
+            ("통합해서 ", "통합 -> "),
+            ("추적해서 ", "추적 -> "),
+            ("설계해서 ", "설계 -> "),
+            ("실행해서 ", "실행 -> "),
+            ("파악해서 ", "파악 -> "),
+            ("논의해서 ", "논의 -> "),
+            ("논의 해서 ", "논의 -> "),
+            ("확인해서 보고해줘", "확인->보고"),
+            ("확인해서 알려줘", "확인->보고"),
+            ("수정해서 테스트해줘", "수정->테스트"),
+            ("구현해서 테스트해줘", "구현->테스트"),
+            ("심층 분석해서 개선계획을 세워봐", "심층분석->개선계획"),
+            ("심층 분석해서 개선 계획을 세워봐", "심층분석->개선계획"),
+            ("개선 계획을 세워봐", "개선계획"),
+            ("개선계획을 세워봐", "개선계획"),
+            ("계획을 세워봐", "계획수립"),
+            ("계획을 세워서", "계획->"),
+            ("최소 개입으로 도와주고", "최소개입 지원 &"),
+            ("완료되면 비평 하드닝 후 ", "완료->비평하드닝->"),
+            ("비평 하드닝 후 ", "비평하드닝->"),
+            ("잘 동작하는지 확인해서", "동작확인->"),
+            ("제대로 동작하는지 확인해서", "동작확인->"),
+            ("제대로 동작하고 있는건가", "정상동작?"),
+            ("제대로 동작하고 있는지", "정상동작?"),
+            ("구멍이 없는지 ", "누락여부 "),
+            ("남은 작업이 없으면 ", "잔여없으면 "),
+            ("지금이 최선인지 ", "최선여부 "),
+            ("더 개선할 수 있는지 ", "추가개선? "),
+            ("더 개선할수 있는지 ", "추가개선? "),
+            ("최근 24시간 로그를 ", "24h 로그 "),
+            ("최근 24시간 ", "24h "),
+            ("히트율과 절감율", "히트·절감율"),
+            ("조치/구현할수 있도록 ", "구현가능하게 "),
+            ("조치/구현할 수 있도록 ", "구현가능하게 "),
+            ("만족할 때까지 ", "충족시까지 "),
+            ("만족할때 까지 ", "충족시까지 "),
+            ("확인해 줘", "확인"),
+            ("확인해줘", "확인"),
+            ("도와주고 ", "지원 & "),
+            ("도와줘", "지원"),
+            ("조치해 줘", "조치"),
+            ("조치해줘", "조치"),
+            ("처리해 줘", "처리"),
+            ("처리해줘", "처리"),
+            ("반영해 줘", "반영"),
+            ("반영해줘", "반영"),
+            ("만들어 줘", "생성"),
+            ("만들어줘", "생성"),
+            ("올려줘", "반영"),
+            ("야망을 가지고 진행", "공격적 진행"),
         ];
-        for (from, to) in ko_transforms {
-            if s.contains(from) {
-                s = s.replace(from, to);
+        // Sort longest-first so compound phrases are never shadowed by shorter substrings.
+        let mut ordered_ko: Vec<(&str, &str)> = ko_transforms.to_vec();
+        ordered_ko.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        let is_hangul_syllable = |c: char| ('\u{AC00}'..='\u{D7A3}').contains(&c);
+        let allows_hangul_lhs = |from: &str| -> bool {
+            matches!(
+                from,
+                "에 대해서 "
+                    | "에 대한 "
+                    | "를 기준으로 "
+                    | "을 기준으로 "
+                    | "할 수 있을까"
+                    | "할수 있을까"
+                    | "하도록 하자"
+                    | "하도록 해"
+            )
+        };
+        let replace_ko_boundary = |input: &str, from: &str, to: &str| -> String {
+            let needs_lhs_guard = !allows_hangul_lhs(from)
+                && from.chars().next().is_some_and(is_hangul_syllable);
+            let needs_rhs_guard = from.chars().last().is_some_and(is_hangul_syllable);
+            if !needs_lhs_guard && !needs_rhs_guard {
+                return input.replace(from, to);
             }
+            let mut out = String::with_capacity(input.len());
+            let mut rest = input;
+            while let Some(pos) = rest.find(from) {
+                let prefix = &rest[..pos];
+                let prev_char = prefix.chars().next_back().or_else(|| out.chars().next_back());
+                out.push_str(prefix);
+                let after = &rest[pos + from.len()..];
+                let blocked_lhs = needs_lhs_guard && prev_char.is_some_and(is_hangul_syllable);
+                let blocked_rhs = needs_rhs_guard
+                    && after.chars().next().is_some_and(is_hangul_syllable);
+                if blocked_lhs || blocked_rhs {
+                    out.push_str(from);
+                } else {
+                    out.push_str(to);
+                }
+                rest = after;
+            }
+            out.push_str(rest);
+            out
+        };
+        for (from, to) in ordered_ko {
+            if s.contains(from) {
+                s = replace_ko_boundary(&s, from, to);
+            }
+        }
+        // Generalized morphological compression for 2+ syllable Sino-Korean action nouns with
+        // unambiguous polite request endings only (avoids noun/particle collisions like `서버하고`/`품질하자`).
+        let is_safe_ko_stem = |stem: &str| -> bool {
+            stem.chars().count() >= 2
+                && stem.chars().all(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
+                && !stem.ends_with('안')
+                && !stem.ends_with('못')
+                && !matches!(
+                    stem,
+                    "관련"
+                        | "기반"
+                        | "기준"
+                        | "대비"
+                        | "포함"
+                        | "비롯"
+                        | "불구"
+                        | "제외"
+                        | "금지"
+                        | "차단"
+                        | "무시"
+                )
+        };
+        let words: Vec<&str> = s.split_whitespace().collect();
+        let mut rebuilt: Vec<String> = Vec::with_capacity(words.len());
+        for w in words {
+            let trimmed_core = w.trim_end_matches(['.', '?', '!', ',']);
+            let punct = &w[trimmed_core.len()..];
+            let mut mapped: Option<String> = None;
+            for tail in [
+                "해줄수있을까",
+                "해볼수있을까",
+                "해줄래",
+                "해볼래",
+                "해보자",
+                "해줘",
+                "해봐",
+            ] {
+                if let Some(stem) = trimmed_core.strip_suffix(tail)
+                    && is_safe_ko_stem(stem)
+                {
+                    let keep_punct = if punct == "." { "" } else { punct };
+                    mapped = Some(format!("{stem}{keep_punct}"));
+                    break;
+                }
+            }
+            rebuilt.push(mapped.unwrap_or_else(|| w.to_string()));
+        }
+        s = rebuilt.join(" ");
+        if s == "진행해" {
+            s = "진행".to_string();
+        } else if let Some(prefix) = s.strip_suffix(" 진행해") {
+            s = format!("{prefix} 진행");
         }
     } else {
         let en_transforms = [
@@ -2520,6 +2781,8 @@ fn synthesize_compact_formula(phrase: &str) -> Option<String> {
             (" please ", " "),
             (" could you ", " "),
             (" can you ", " "),
+            (" and verify that ", " -> verify "),
+            (" and report back", " -> report"),
         ];
         let mut lower = s.to_ascii_lowercase();
         let mut matched_any = false;
@@ -2777,6 +3040,7 @@ pub fn build_bpe_profile(config: &BpeBuildConfig) -> Result<BpeBuildReport> {
             config.min_sessions,
             config.min_savings_tokens,
             recommended_tokenizer,
+            &merges,
         );
 
         let latest_mtime = files.iter().map(|f| f.mtime_secs).max().unwrap_or(0);
@@ -3695,5 +3959,128 @@ mod tests {
         profile.stats.bpe_chars_per_token = 3.0;
         let high_drift = measure_bpe_drift(&profile, &shifted).unwrap();
         assert!(high_drift > 0.30);
+    }
+
+    #[test]
+    fn synthesize_compact_formula_preserves_korean_verb_endings() {
+        assert_eq!(synthesize_compact_formula("진행해보자").as_deref(), Some("진행"));
+        assert_eq!(synthesize_compact_formula("계속 진행해").as_deref(), Some("계속 진행"));
+        assert_eq!(synthesize_compact_formula("계속 진행해 줘").as_deref(), Some("계속 진행"));
+        assert_eq!(synthesize_compact_formula("같이 진행해 보자").as_deref(), Some("같이 진행"));
+        assert!(
+            synthesize_compact_formula("진행해 본 결과")
+                .is_none_or(|out| !out.contains("진행 본")),
+            "must not corrupt spaced auxiliary verb 진행해 본 into 진행 본"
+        );
+        assert!(
+            synthesize_compact_formula("계속 진행해도 될까")
+                .is_none_or(|out| !out.contains("진행도")),
+            "must not corrupt 진행해도 into 진행도"
+        );
+        assert!(
+            synthesize_compact_formula("먼저 진행해야 한다")
+                .is_none_or(|out| !out.contains("진행야")),
+            "must not corrupt 진행해야 into 진행야"
+        );
+        assert_eq!(
+            synthesize_compact_formula("배포해줘").as_deref(),
+            Some("배포")
+        );
+        assert_eq!(
+            synthesize_compact_formula("프로파일링해서 보고해줘").as_deref(),
+            Some("프로파일링 -> 보고")
+        );
+        assert!(
+            synthesize_compact_formula("안해줘").is_none(),
+            "negated 1-char stem must never be compressed"
+        );
+        assert!(
+            synthesize_compact_formula("관련해서 확인").is_none_or(|out| !out.contains("관련 ->")),
+            "stop-stem connector must not be mangled"
+        );
+        // Longest-first ordering prevents shadowing of compound Korean transforms.
+        assert_eq!(synthesize_compact_formula("다시 확인해봐").as_deref(), Some("재확인"));
+        assert_eq!(synthesize_compact_formula("끝까지 진행해줘").as_deref(), Some("완료"));
+        assert_eq!(
+            synthesize_compact_formula("원인을 분석해서 보고해줘").as_deref(),
+            Some("원인분석 -> 보고")
+        );
+        // Negations, conjunctive particles, nouns ending in `하자`, and adjectives must stay intact.
+        assert!(synthesize_compact_formula("수정안하고 확인").is_none());
+        assert!(synthesize_compact_formula("서버하고 클라이언트 비교").is_none());
+        assert!(synthesize_compact_formula("품질하자 수정").is_none());
+        assert!(synthesize_compact_formula("중요해서 먼저 확인").is_none());
+        // Sentence-final punctuation attached to Korean polite request verbs is handled cleanly.
+        assert_eq!(synthesize_compact_formula("리팩토링해줄래?").as_deref(), Some("리팩토링?"));
+        assert_eq!(synthesize_compact_formula("배포해줘.").as_deref(), Some("배포"));
+
+        // Conjugated Korean verb forms (followed by Hangul syllables) must never be corrupted.
+        assert!(
+            synthesize_compact_formula("계속 진행해 봐도 될까")
+                .is_none_or(|out| !out.contains("진행도")),
+            "must not corrupt 진행해 봐도 into 진행도"
+        );
+        assert!(
+            synthesize_compact_formula("먼저 진행해 줘야 한다")
+                .is_none_or(|out| !out.contains("진행야")),
+            "must not corrupt 진행해 줘야 into 진행야"
+        );
+        assert!(
+            synthesize_compact_formula("먼저 확인해봐야 한다")
+                .is_none_or(|out| !out.contains("확인야")),
+            "must not corrupt 확인해봐야 into 확인야"
+        );
+        assert!(
+            synthesize_compact_formula("로그를 찾아봐도 없다")
+                .is_none_or(|out| !out.contains("탐색도")),
+            "must not corrupt 찾아봐도 into 탐색도"
+        );
+        assert_eq!(
+            synthesize_compact_formula("로그를 확인해봐").as_deref(),
+            Some("로그를 확인")
+        );
+        assert_eq!(
+            synthesize_compact_formula("최근 24시간 로그를 확인해서 보고해줘").as_deref(),
+            Some("24h 로그 확인->보고")
+        );
+        assert!(
+            synthesize_compact_formula("확인해줘도 괜찮아")
+                .is_none_or(|out| !out.contains("확인도")),
+            "conjugated 확인해줘도 must not be corrupted into 확인도"
+        );
+        assert!(
+            synthesize_compact_formula("되어있는지 확인해줘")
+                .is_none_or(|out| !out.contains("되어여부")),
+            "must not corrupt 되어있는지 확인해줘 into 되어여부"
+        );
+        assert!(
+            synthesize_compact_formula("안보여줘")
+                .is_none_or(|out| !out.contains("안출력")),
+            "must not corrupt negated 안보여줘 into 안출력"
+        );
+        assert!(
+            synthesize_compact_formula("성능을 끌어올려줘")
+                .is_none_or(|out| !out.contains("끌어반영")),
+            "must not corrupt compound 끌어올려줘 into 끌어반영"
+        );
+        let msgs = vec![
+            ExtractedMessage {
+                session_id: "s1".to_string(),
+                text: "로그 확인해봐".to_string(),
+            },
+            ExtractedMessage {
+                session_id: "s2".to_string(),
+                text: "캐시 확인해봐".to_string(),
+            },
+            ExtractedMessage {
+                session_id: "s3".to_string(),
+                text: "메트릭 확인해봐".to_string(),
+            },
+        ];
+        let (_, rules) = mine_formula_rules(&msgs, 3, 2, 1, TokenizerProfile::Gemini4, &[]);
+        assert!(
+            rules.iter().any(|r| r.from == "확인해봐" && r.to == "확인"),
+            "expected 1-word Korean verb rule to be mined across varied contexts: {rules:?}"
+        );
     }
 }
