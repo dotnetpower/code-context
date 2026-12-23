@@ -200,6 +200,10 @@ impl Advisory {
                 (11, "Reduce output offloads; narrow queries and response sizes.")
             }
             "long_session" => (12, "Compact long sessions to reduce repeated context costs."),
+            "claude_autocompact_window" => (
+                1,
+                "Claude turns run past 200K context; set `/autocompact 200k` so cache re-reads stay small.",
+            ),
             "spend_concentration" => (13, "Review the highest-spend session for repeated work."),
             "reasoning_share" => (14, "Review reasoning effort for routine tasks."),
             "model_efficiency" => (15, "Review per-model efficiency and warm-cache costs in --details."),
@@ -411,6 +415,9 @@ pub fn analyze_with_lifecycle(
     insights
 }
 
+const CLAUDE_GT200K_MIN_TURNS: usize = 20;
+const CLAUDE_GT200K_SHARE: f64 = 0.25;
+
 fn advisories(
     insights: &Insights,
     calls: &[CallFacts],
@@ -568,6 +575,26 @@ fn advisories(
                     model.read_bash_calls,
                     model.turns,
                     100.0 * ratio(model.read_bash_calls, model.turns),
+                ),
+            });
+        }
+        // Claude Code on 1M models defaults to `auto` (~367K compaction), so every turn re-reads a
+        // 200K-400K prefix; cache reads then dominate spend and tool-output savings look small.
+        let lower_name = model.name.to_ascii_lowercase();
+        let is_claude = ["claude", "opus", "sonnet", "fable", "haiku"].iter().any(|k| lower_name.contains(k));
+        if is_claude
+            && model.gt200k_turns >= CLAUDE_GT200K_MIN_TURNS
+            && ratio(model.gt200k_turns, model.turns) >= CLAUDE_GT200K_SHARE
+        {
+            let model_id = model.name.split_whitespace().next().unwrap_or(&model.name);
+            out.push(Advisory {
+                code: "claude_autocompact_window",
+                message: format!(
+                    "{} ran {}/{} turns ({:.0}%) above 200K context, so cached-prefix re-reads dominate its spend: run `/autocompact 200k` (or set `modelSettings.\"{model_id}\".autoCompactWindow = 200000` in ~/.claude/settings.json); `cctx journal` hooks carry decisions across the extra compactions.",
+                    model.name,
+                    model.gt200k_turns,
+                    model.turns,
+                    100.0 * ratio(model.gt200k_turns, model.turns),
                 ),
             });
         }
@@ -1401,6 +1428,26 @@ mod tests {
             .find(|a| a.code == "cold_cache_spike")
             .expect("cold_cache_spike advisory");
         assert!(spike.message.contains("~2m implicit-cache TTL cliff"), "{}", spike.message);
+    }
+
+    #[test]
+    fn claude_long_context_suggests_autocompact_window_only_for_claude() {
+        let claude = ModelFacts {
+            name: "claude-opus-5-5 (claude-agent)".into(),
+            turns: 150,
+            gt200k_turns: 90,
+            used_aic: 500.0,
+            ..ModelFacts::default()
+        };
+        let gemini = ModelFacts { name: "gemini-4-neon-high (antigravity)".into(), ..claude.clone() };
+        let short = ModelFacts { gt200k_turns: 10, ..claude.clone() };
+        let run = |m: ModelFacts| analyze_with_lifecycle(&[], &[], &[m], 0, 0, &CacheLifecycleFacts::default());
+        let hit = run(claude);
+        let adv = hit.advisories.iter().find(|a| a.code == "claude_autocompact_window").expect("advisory");
+        assert!(adv.message.contains("90/150") && adv.message.contains("/autocompact 200k"), "{}", adv.message);
+        assert!(adv.message.contains("modelSettings.\"claude-opus-5-5\".autoCompactWindow"), "{}", adv.message);
+        assert!(!run(gemini).advisories.iter().any(|a| a.code == "claude_autocompact_window"));
+        assert!(!run(short).advisories.iter().any(|a| a.code == "claude_autocompact_window"));
     }
 
     #[test]
