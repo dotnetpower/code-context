@@ -4,7 +4,12 @@ import { randomBytes } from 'node:crypto';
 import * as vscode from 'vscode';
 
 import { TracedRequestError, type ClientTrace, type DaemonClient } from './daemonClient.js';
-import { formatToolResult } from './resultFormatter.js';
+import {
+  buildNativeSessionBudgetNudge,
+  dynamicNativeInlineBudget,
+  formatToolResult,
+  utf8ByteLength,
+} from './resultFormatter.js';
 import { formatTrace, outcomeLevel, singleLine, slowCallNotice } from './logFormatter.js';
 import {
   agentHostPartsToPath,
@@ -123,6 +128,10 @@ export class NativeToolBridge implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
   private lastResolvedRoot: { root: string; at: number } | undefined;
   private readonly invocationCallers = new WeakMap<object, number>();
+  private readonly callerSessions = new Map<
+    number,
+    { deliveredBytes: number; toolCalls: number; lastActivity: number; lastNudgeCall: number }
+  >();
   private nextCallerId = Math.floor(Math.random() * 1_000_000) * 1024 + 1;
 
   public constructor(
@@ -149,6 +158,77 @@ export class NativeToolBridge implements vscode.Disposable {
     const ephemeral = this.nextCallerId;
     this.nextCallerId += 1;
     return ephemeral;
+  }
+
+  public isPersistentCallerToken(invocationToken: unknown): boolean {
+    return typeof invocationToken === 'object' && invocationToken !== null;
+  }
+
+  public currentSessionBudget(callerId: number, trackSession = true): number {
+    if (!trackSession) {
+      return dynamicNativeInlineBudget(0, 1);
+    }
+    const state = this.touchCallerSession(callerId);
+    return dynamicNativeInlineBudget(state.deliveredBytes, state.toolCalls + 1);
+  }
+
+  public recordCallerDelivery(
+    callerId: number,
+    deliveredBytes: number,
+    trackSession = true,
+  ): string | undefined {
+    if (!trackSession) {
+      return undefined;
+    }
+    const state = this.touchCallerSession(callerId);
+    state.toolCalls += 1;
+    state.deliveredBytes += Math.max(0, deliveredBytes);
+    const nudge = buildNativeSessionBudgetNudge(
+      state.deliveredBytes,
+      state.toolCalls,
+      state.lastNudgeCall,
+    );
+    if (nudge) {
+      state.lastNudgeCall = state.toolCalls;
+    }
+    return nudge;
+  }
+
+  private touchCallerSession(callerId: number): {
+    deliveredBytes: number;
+    toolCalls: number;
+    lastActivity: number;
+    lastNudgeCall: number;
+  } {
+    const now = Date.now();
+    const existing = this.callerSessions.get(callerId);
+    if (existing) {
+      if (now - existing.lastActivity >= 300_000) {
+        existing.deliveredBytes = 0;
+        existing.toolCalls = 0;
+        existing.lastNudgeCall = 0;
+      }
+      existing.lastActivity = now;
+      this.callerSessions.delete(callerId);
+      this.callerSessions.set(callerId, existing);
+      return existing;
+    }
+    if (this.callerSessions.size >= 64) {
+      for (const [key, entry] of this.callerSessions.entries()) {
+        if (now - entry.lastActivity >= 300_000) {
+          this.callerSessions.delete(key);
+        }
+      }
+      if (this.callerSessions.size >= 64) {
+        const oldestKey = this.callerSessions.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.callerSessions.delete(oldestKey);
+        }
+      }
+    }
+    const created = { deliveredBytes: 0, toolCalls: 0, lastActivity: now, lastNudgeCall: 0 };
+    this.callerSessions.set(callerId, created);
+    return created;
   }
 
   public register(): void {
@@ -184,7 +264,7 @@ export class NativeToolBridge implements vscode.Disposable {
     definition: ToolDefinition<T>,
     input: T,
     token: vscode.CancellationToken,
-    options?: { skipPayloadMeasure?: boolean; callerId?: number },
+    options?: { skipPayloadMeasure?: boolean; callerId?: number; inlineBudget?: number },
   ): Promise<{ value: JsonValue; trace: ClientTrace }> {
     ensureTrustedWorkspace();
     const started = performance.now();
@@ -220,6 +300,7 @@ export class NativeToolBridge implements vscode.Disposable {
         traceId,
         performance.now() - started,
         options?.callerId,
+        options?.inlineBudget,
       );
       if (definition.operation === 'code_workspaces' && Array.isArray(result.value)) {
         try {
@@ -412,17 +493,26 @@ class NativeTool<T> implements vscode.LanguageModelTool<T> {
     options: vscode.LanguageModelToolInvocationOptions<T>,
     token: vscode.CancellationToken,
   ): Promise<vscode.LanguageModelToolResult> {
+    const trackSession = this.bridge.isPersistentCallerToken(options.toolInvocationToken);
+    const callerId = this.bridge.callerIdForToken(options.toolInvocationToken);
+    const inlineBudget = this.bridge.currentSessionBudget(callerId, trackSession);
     const result = await this.bridge.invokeTraced(
       this.definition,
       options.input,
       token,
       {
         skipPayloadMeasure: true,
-        callerId: this.bridge.callerIdForToken(options.toolInvocationToken),
+        callerId,
+        inlineBudget,
       },
     );
     const started = performance.now();
-    const text = formatToolResult(this.definition.operation, result.value);
+    const text = formatToolResult(this.definition.operation, result.value, inlineBudget);
+    const sessionNudge = this.bridge.recordCallerDelivery(
+      callerId,
+      utf8ByteLength(text),
+      trackSession,
+    );
     result.trace.serialize_ms = performance.now() - started;
     result.trace.total_ms += result.trace.serialize_ms;
     result.trace.completed_unix_ms = Date.now();
@@ -440,6 +530,9 @@ class NativeTool<T> implements vscode.LanguageModelTool<T> {
       new vscode.LanguageModelTextPart(text),
       new vscode.LanguageModelTextPart(`CCTX_TRACE ${JSON.stringify(compactTrace)}`),
     ];
+    if (sessionNudge) {
+      parts.push(new vscode.LanguageModelTextPart(`NOTICE ${sessionNudge}`));
+    }
     const slow = slowCallNotice(result.trace);
     if (slow) {
       parts.push(new vscode.LanguageModelTextPart(slow));

@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "code-context": {
+      "command": "cctx",
+      "args": [
+        "shared-mcp"
+      ],
+      "env": {
+        "CCTX_CLIENT_PROFILE": "claude-code",
+        "CCTX_INLINE_BUDGET_BYTES": "20480",
+        "CCTX_MCP_ALWAYS_LOAD_CORE": "1"
+      }
+    }
+  }
+}

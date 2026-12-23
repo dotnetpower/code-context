@@ -212,7 +212,9 @@ fn result_cache_is_bounded_and_generation_aware() {
     search_fast(&next_generation, &input, &mut cache).unwrap();
     assert_eq!(cache.stats()["result_entries"], 2);
 
-    for index in 0..40 {
+    let limit = cache.stats()["result_entry_limit"].as_u64().unwrap() as usize;
+    assert_eq!(limit, 128);
+    for index in 0..(limit + 16) {
         search_fast(
             &resident,
             &query(&format!("noise_{index}"), false, false),
@@ -220,7 +222,7 @@ fn result_cache_is_bounded_and_generation_aware() {
         )
         .unwrap();
     }
-    assert!(cache.stats()["result_entries"].as_u64().unwrap() <= 32);
+    assert!(cache.stats()["result_entries"].as_u64().unwrap() <= limit as u64);
 }
 
 #[test]
@@ -463,8 +465,8 @@ fn polyglot_definitions_block_clamping_comment_demotion_and_utf8_ci_planner_work
             "\n",
             "/// FFI entrypoint doc\n",
             "pub(in crate::ffi) unsafe extern \"C\" fn ffi_bridge_symbol() -> i32 {\n",
-            "    let 보리_kernel_flag = 42;\n",
-            "    보리_kernel_flag\n",
+            "    let 한글_kernel_flag = 42;\n",
+            "    한글_kernel_flag\n",
             "}\n",
         ),
     )
@@ -564,7 +566,7 @@ fn polyglot_definitions_block_clamping_comment_demotion_and_utf8_ci_planner_work
     let mut cache = QueryCache::default();
 
     // Verify UTF-8 + ASCII case-insensitive regex uses trigram index
-    let utf8_ci = query(r"보리_KERNEL_flag", true, true);
+    let utf8_ci = query(r"한글_KERNEL_flag", true, true);
     let utf8_profiled = search_profiled(&resident, &utf8_ci, &mut cache).unwrap();
     assert!(
         utf8_profiled.profile.used_index,

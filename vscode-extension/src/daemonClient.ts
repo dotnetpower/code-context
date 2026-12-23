@@ -78,6 +78,7 @@ export class DaemonClient {
   private traceOutcomesAvailable = false;
   private hostMemoryReportingAvailable = false;
   private callerSessionAvailable = false;
+  private inlineBudgetHintAvailable = false;
   private startingService: Promise<void> | undefined;
   private lastServiceStartAt = 0;
   private pendingWslTraces: Array<Record<string, JsonValue>> = [];
@@ -97,6 +98,7 @@ export class DaemonClient {
       outcomes: boolean;
       hostMemory: boolean;
       callerSession: boolean;
+      inlineBudgetHint: boolean;
     }) => void,
   ) {}
 
@@ -112,6 +114,7 @@ export class DaemonClient {
           this.traceOutcomesAvailable = caps.outcomes;
           this.hostMemoryReportingAvailable = caps.hostMemory;
           this.callerSessionAvailable = caps.callerSession;
+          this.inlineBudgetHintAvailable = caps.inlineBudgetHint;
         }
       },
     );
@@ -130,6 +133,7 @@ export class DaemonClient {
           this.traceOutcomesAvailable = caps.outcomes;
           this.hostMemoryReportingAvailable = caps.hostMemory;
           this.callerSessionAvailable = caps.callerSession;
+          this.inlineBudgetHintAvailable = caps.inlineBudgetHint;
         }
       },
     );
@@ -299,6 +303,7 @@ export class DaemonClient {
     traceId: string,
     prepareMs = 0,
     callerId?: number,
+    inlineBudget?: number,
   ): Promise<{ value: T; trace: ClientTrace }> {
     if (!this.isBarrierLane && request.name === 'code_sync') {
       return this.getBarrierLane().requestTraced<T>(
@@ -307,6 +312,7 @@ export class DaemonClient {
         traceId,
         prepareMs,
         callerId,
+        inlineBudget,
       );
     }
     const started = performance.now();
@@ -317,7 +323,7 @@ export class DaemonClient {
       started_unix_ms: Date.now(), completed_unix_ms: 0,
     };
     try {
-      const value = await this.enqueue<T>(request, cancellation, trace, callerId);
+      const value = await this.enqueue<T>(request, cancellation, trace, callerId, inlineBudget);
       trace.total_ms = performance.now() - started + prepareMs;
       trace.success = true;
       trace.completed_unix_ms = Date.now();
@@ -334,13 +340,14 @@ export class DaemonClient {
     cancellation: CancellationLike,
     trace?: ClientTrace,
     callerId?: number,
+    inlineBudget?: number,
   ): Promise<T> {
     const queuedAt = performance.now();
     const execute = (): Promise<T> => {
       if (trace) {
         trace.queue_ms = performance.now() - queuedAt;
       }
-      return this.requestWithRetry<T>(request, cancellation, trace, callerId);
+      return this.requestWithRetry<T>(request, cancellation, trace, callerId, inlineBudget);
     };
     const run = this.queue.then(execute, execute);
     this.queue = run.then(
@@ -377,6 +384,7 @@ export class DaemonClient {
     cancellation: CancellationLike,
     trace?: ClientTrace,
     callerId?: number,
+    inlineBudget?: number,
   ): Promise<T> {
     if (this.disposed) {
       throw new Error('Code Context native client is disposed.');
@@ -403,11 +411,14 @@ export class DaemonClient {
             && ping.capabilities.host_memory_reporting === true;
           this.callerSessionAvailable = isRecord(ping) && isRecord(ping.capabilities)
             && ping.capabilities.caller_session_token === true;
+          this.inlineBudgetHintAvailable = isRecord(ping) && isRecord(ping.capabilities)
+            && ping.capabilities.inline_budget_hint === true;
           this.onCapabilities?.({
             tracing: this.tracingAvailable,
             outcomes: this.traceOutcomesAvailable,
             hostMemory: this.hostMemoryReportingAvailable,
             callerSession: this.callerSessionAvailable,
+            inlineBudgetHint: this.inlineBudgetHintAvailable,
           });
         }
         if (trace) {
@@ -433,14 +444,24 @@ export class DaemonClient {
             request.name === 'code_grep' ||
             request.name === 'code_context' ||
             request.name === 'code_read');
+        const includeInlineBudget =
+          typeof inlineBudget === 'number' &&
+          Number.isFinite(inlineBudget) &&
+          inlineBudget > 0 &&
+          this.inlineBudgetHintAvailable &&
+          (request.name === 'code_read' || request.name === 'code_context');
         const needsArgMutation =
           request.name === 'code_trace' ||
           Boolean(trace && this.tracingAvailable) ||
           hasPiggybackTraces ||
-          includeCallerToken;
+          includeCallerToken ||
+          includeInlineBudget;
         const argumentsForDaemon = needsArgMutation ? { ...request.arguments } : request.arguments;
         if (includeCallerToken) {
           argumentsForDaemon._cctx_caller = callerId;
+        }
+        if (includeInlineBudget) {
+          argumentsForDaemon._cctx_inline_budget = Math.floor(inlineBudget);
         }
         let sentHostMemory = false;
         if (request.name === 'code_trace') {
@@ -852,6 +873,7 @@ export class DaemonClient {
     this.traceOutcomesAvailable = false;
     this.hostMemoryReportingAvailable = false;
     this.callerSessionAvailable = false;
+    this.inlineBudgetHintAvailable = false;
     this.lastHostMemorySentAt = 0;
     this.receiveBuffer = EMPTY_BUFFER;
     this.receiveChunks = [];

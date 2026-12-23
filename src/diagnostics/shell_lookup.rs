@@ -50,7 +50,7 @@ pub(crate) fn inspect_shell_call(tool_name: &str, args: &Value) -> ShellLookupIn
 }
 
 fn extract_command_string(args: &Value) -> Option<String> {
-    for key in ["command", "cmd", "script"] {
+    for key in ["command", "cmd", "script", "CommandLine"] {
         if let Some(val) = args.get(key) {
             if let Some(s) = val.as_str() {
                 if !s.trim().is_empty() {
@@ -653,6 +653,11 @@ pub(crate) fn is_non_source_target(arg: &str) -> bool {
                     | ".copilot"
                     | ".claude"
                     | ".codex"
+                    | ".gemini"
+                    | ".agents"
+                    | ".user_uploaded"
+                    | "browser_sandbox"
+                    | "browser_evidence"
                     | ".git"
                     | "node_modules"
                     | "target"

@@ -7,6 +7,7 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod antigravity;
 pub(crate) mod codex;
 pub(crate) mod rates;
 pub(crate) mod shell_lookup;
@@ -63,7 +64,7 @@ pub fn capabilities() -> Result<Value> {
                 "registration_migration":true,"read_pages":true,"background_workers":1,"request_tracing":true,
                 "cache_peak_admission":"minimum_lru","prewarm_priority":"disabled","trace_clock":"unix_ms",
                 "source_cache":"nonblocking_root_cache","cache_pending_roots":8,"cache_miss":"CACHE_MISS",
-                "cold_direct_read":true,"session_warm_hint":true,"caller_session_token":true,
+                "cold_direct_read":true,"session_warm_hint":true,"caller_session_token":true,"inline_budget_hint":true,
                 "code_usage":true,
                 "read_policy_cache":true,"adaptive_memory":true,
                 "client_trace_outcomes":true,"host_memory_reporting":true,
@@ -474,7 +475,10 @@ fn event_unix_ts(event: &Value) -> Option<f64> {
 }
 
 fn classify_tool_group(name: &str) -> &'static str {
-    if matches!(name, "tool_search_tool" | "web_search" | "web_fetch" | "doSearch") {
+    if matches!(
+        name,
+        "tool_search_tool" | "web_search" | "search_web" | "search_marketplace" | "web_fetch" | "doSearch"
+    ) {
         return "other";
     }
     if matches!(
@@ -483,6 +487,8 @@ fn classify_tool_group(name: &str) -> &'static str {
             | "tool_search"
             | "ToolSearch"
             | "web_search"
+            | "search_web"
+            | "search_marketplace"
             | "web_fetch"
             | "WebSearch"
             | "WebFetch"
@@ -502,6 +508,7 @@ fn classify_tool_group(name: &str) -> &'static str {
     if name.starts_with("code-context-")
         || name.starts_with("mcp__code-context__")
         || name.starts_with("mcp_code_context")
+        || name.starts_with("mcp_code-context_")
         || matches!(
             name,
             "code_files"
@@ -935,7 +942,13 @@ pub fn usage_with_window(
 }
 
 fn first_target_path_str(args: &Value) -> Option<&str> {
-    if let Some(s) = args.get("path").or_else(|| args.get("filePath")).and_then(Value::as_str) {
+    if let Some(s) = args
+        .get("path")
+        .or_else(|| args.get("Path"))
+        .or_else(|| args.get("filePath"))
+        .or_else(|| args.get("file_path"))
+        .and_then(Value::as_str)
+    {
         return Some(s);
     }
     if let Some(p) = args.get("paths") {
@@ -1159,6 +1172,10 @@ struct TurnRec {
     rates: TokenRates,
     bpe_saved_aic: f64,
     after_system_notification: bool,
+    after_instruction_update: bool,
+    after_model_change_event: bool,
+    after_tool_search: bool,
+    volatile_prefix_update: bool,
 }
 
 impl TurnRec {
@@ -1205,6 +1222,7 @@ struct CallRec {
     is_shell_lookup: bool,
     non_source_host_only: bool,
     pre_edit_view: bool,
+    hook_denied: bool,
     saved_tokens: u64,
     compounded_tokens: u64,
     payload_saved_aic: f64,
@@ -1388,6 +1406,14 @@ fn usage_from_homes_with_label(
                 std::collections::BTreeMap::new();
             let mut pending_sys_notif_by_agent: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
+            let mut pending_instr_update_by_agent: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut pending_model_change_by_agent: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut pending_tool_search_by_agent: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut pending_volatile_prefix_by_agent: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
             let mut local_seq: usize = 0;
             let mut line = String::with_capacity(4096);
             while let Ok(Some(valid_line)) =
@@ -1405,6 +1431,8 @@ fn usage_from_homes_with_label(
                     && !line.contains("\"session.start\"")
                     && !line.contains("\"subagent.started\"")
                     && !line.contains("\"system.notification\"")
+                    && !line.contains("\"instruction.update\"")
+                    && !line.contains("\"session.model_change\"")
                 {
                     continue;
                 }
@@ -1457,6 +1485,22 @@ fn usage_from_homes_with_label(
                     pending_sys_notif_by_agent.insert(agent_id);
                     continue;
                 }
+                if event_type == "instruction.update" {
+                    if event
+                        .get("data")
+                        .and_then(|d| d.get("content"))
+                        .and_then(Value::as_str)
+                        .is_some_and(crate::prompt_cache_plan::detect_volatile_prefix_pollution)
+                    {
+                        pending_volatile_prefix_by_agent.insert(agent_id.clone());
+                    }
+                    pending_instr_update_by_agent.insert(agent_id);
+                    continue;
+                }
+                if event_type == "session.model_change" {
+                    pending_model_change_by_agent.insert(agent_id);
+                    continue;
+                }
                 if event_type == "session.usage_record" || event_type == "assistant.usage" {
                     let usage_obj = event.get("data").and_then(|d| {
                         if event_type == "session.usage_record" {
@@ -1504,6 +1548,10 @@ fn usage_from_homes_with_label(
                                 (event_type.to_owned(), ts, model.clone(), in_tok, out_tok),
                             );
                             let after_notif = pending_sys_notif_by_agent.remove(&agent_id);
+                            let after_instr = pending_instr_update_by_agent.remove(&agent_id);
+                            let after_mc = pending_model_change_by_agent.remove(&agent_id);
+                            let after_ts = pending_tool_search_by_agent.remove(&agent_id);
+                            let volatile_pfx = pending_volatile_prefix_by_agent.remove(&agent_id);
                             local_turns.push(TurnRec {
                                 ts,
                                 harness: "copilot",
@@ -1531,6 +1579,10 @@ fn usage_from_homes_with_label(
                                 rates,
                                 bpe_saved_aic: 0.0,
                                 after_system_notification: after_notif,
+                                after_instruction_update: after_instr,
+                                after_model_change_event: after_mc,
+                                after_tool_search: after_ts,
+                                volatile_prefix_update: volatile_pfx,
                             });
                         }
                     }
@@ -1546,6 +1598,9 @@ fn usage_from_homes_with_label(
                         .and_then(Value::as_str)
                         .unwrap_or("unknown")
                         .to_owned();
+                    if matches!(tool.as_str(), "tool_search_tool" | "tool_search") {
+                        pending_tool_search_by_agent.insert(agent_id.clone());
+                    }
                     let args = data.get("arguments").cloned().unwrap_or_else(|| json!({}));
                     let shell_info = shell_lookup::inspect_shell_call(&tool, &args);
                     let target = shell_info
@@ -2025,6 +2080,10 @@ fn usage_from_homes_with_label(
                             rates,
                             bpe_saved_aic: 0.0,
                             after_system_notification: false,
+                            after_instruction_update: false,
+                            after_model_change_event: false,
+                            after_tool_search: false,
+                            volatile_prefix_update: false,
                         });
                     }
                     if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
@@ -2232,6 +2291,10 @@ fn usage_from_homes_with_label(
                 rates: ct.rates,
                 bpe_saved_aic: 0.0,
                 after_system_notification: false,
+                after_instruction_update: false,
+                after_model_change_event: false,
+                after_tool_search: false,
+                volatile_prefix_update: false,
             });
         }
         for cc in codex_ingest.calls {
@@ -2308,6 +2371,130 @@ fn usage_from_homes_with_label(
         }
     }
 
+    // Google Antigravity (`~/.gemini/antigravity*/brain/<id>/.system_generated/logs/transcript.jsonl`)
+    let mut seen_agy_sessions: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for home_candidate in state_homes {
+        let agy_ingest =
+            antigravity::ingest_antigravity_home(home_candidate, cutoff, now, event_unix_ts);
+        let mut accepted_sessions: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for sid in agy_ingest.active_sessions {
+            if seen_agy_sessions.insert(sid.clone()) {
+                accepted_sessions.insert(sid.clone());
+                active_sessions.insert(sid);
+            }
+        }
+        for (sid, cwd) in agy_ingest.session_cwds {
+            if accepted_sessions.contains(&sid) {
+                session_cwds.insert(sid, cwd);
+            }
+        }
+        for at in agy_ingest.turns {
+            if !accepted_sessions.contains(&at.session) {
+                continue;
+            }
+            turns.push(TurnRec {
+                ts: at.ts,
+                harness: "antigravity",
+                session: at.session,
+                agent_id: at.agent_id,
+                display_name: at.model.clone(),
+                model: at.model,
+                effort: "antigravity".into(),
+                input_tokens: at.input_tokens,
+                cache_read_tokens: at.cache_read_tokens,
+                cache_write_tokens: 0,
+                output_tokens: at.output_tokens,
+                reasoning_tokens: 0,
+                duration_ms: at.duration_ms,
+                nano_aiu: at.est_nano_aiu,
+                rates: at.rates,
+                bpe_saved_aic: 0.0,
+                after_system_notification: false,
+                after_instruction_update: false,
+                after_model_change_event: false,
+                after_tool_search: false,
+                volatile_prefix_update: false,
+            });
+        }
+        for ac in agy_ingest.calls {
+            if !accepted_sessions.contains(&ac.session) {
+                continue;
+            }
+            let shell_info = shell_lookup::inspect_shell_call(&ac.tool, &ac.args);
+            let target = shell_info
+                .inferred_target
+                .clone()
+                .or_else(|| {
+                    ac.args
+                        .get("path")
+                        .or_else(|| ac.args.get("Path"))
+                        .or_else(|| ac.args.get("paths"))
+                        .or_else(|| ac.args.get("filePath"))
+                        .or_else(|| ac.args.get("file_path"))
+                        .map(Value::to_string)
+                })
+                .unwrap_or_default();
+            let effective_session_cwd = shell_info.inferred_cwd.as_deref().or(ac.cwd.as_deref());
+            let (effective_cwd, unregistered_root, host_only) = infer_call_workspace(
+                &ac.tool,
+                &ac.args,
+                shell_info
+                    .is_source_lookup
+                    .then_some(shell_info.inferred_target.as_deref())
+                    .flatten(),
+                effective_session_cwd,
+                registered_specs,
+                &mut git_root_cache,
+                &mut spec_filter_cache,
+            );
+            let non_source_host_only = host_only
+                || shell_info.non_source_host_only
+                || (ac.agent_id == "subagent:browser"
+                    && classify_tool_group(&ac.tool) == "builtin_search_read")
+                || (classify_tool_group(&ac.tool) == "builtin_search_read"
+                    && shell_lookup::is_non_source_target(&target));
+            let (batch_ranges, has_anchor, around_line) = read_call_shape(&ac.args);
+            seq_counter += 1;
+            let entry = calls.entry((ac.session.clone(), ac.call_id)).or_default();
+            entry.session = ac.session;
+            entry.agent_id = ac.agent_id;
+            entry.seq = seq_counter;
+            entry.cwd = effective_cwd;
+            entry.unregistered_root = unregistered_root;
+            entry.tool = ac.tool.clone();
+            entry.target = target;
+            entry.model = ac.model;
+            entry.started_at = Some(ac.started_at);
+            entry.completed_at = ac.completed_at;
+            entry.success = ac.success;
+            entry.batch_ranges = batch_ranges;
+            entry.has_anchor = has_anchor;
+            entry.around_line = around_line;
+            entry.turn_compressed = is_turn_compressed(&ac.tool, &ac.args);
+            entry.is_shell_lookup = shell_info.is_source_lookup;
+            entry.non_source_host_only = non_source_host_only;
+            if let Some(ref out_str) = ac.output_text {
+                let val = Value::String(out_str.clone());
+                let (chars, offloaded, seq_slice) = extract_result_chars(&val, 0);
+                entry.payload_tokens = chars.div_ceil(4) as u64;
+                entry.offloaded = offloaded;
+                entry.sequential_slice = seq_slice;
+                entry.trace_total_ms = extract_trace_total_ms(&val, 0);
+                if out_str.contains("tool call denied by pre-tool hook") {
+                    entry.hook_denied = true;
+                    entry.success = Some(false);
+                }
+                if entry.success == Some(false) {
+                    entry.error_detail = outcome::detail(Some(out_str));
+                    entry.cache_miss = out_str.contains("CACHE_MISS root=");
+                    entry.cache_load_failed = out_str.contains("CACHE_LOAD_FAILED root=");
+                }
+            }
+        }
+    }
+
     turns.sort_by(|a, b| {
         a.session
             .cmp(&b.session)
@@ -2333,7 +2520,18 @@ fn usage_from_homes_with_label(
         mean_warm_in: f64,
     }
 
-    let mut lifecycle = CacheLifecycleFacts::default();
+    let root_refs: Vec<&Path> = registered_specs
+        .iter()
+        .map(|s| s.root.as_path())
+        .collect();
+    let instr_audit =
+        crate::instruction_optimizer::audit_instruction_surfaces(state_homes, &root_refs);
+    let mut lifecycle = CacheLifecycleFacts {
+        volatile_prefix_updates: turns.iter().filter(|t| t.volatile_prefix_update).count(),
+        instruction_savable_tokens: instr_audit.savable_tokens,
+        instruction_volatile_files: instr_audit.volatile_files,
+        ..CacheLifecycleFacts::default()
+    };
     let mut stream_idxs: std::collections::BTreeMap<(String, String), Vec<usize>> =
         std::collections::BTreeMap::new();
     for (idx, t) in turns.iter().enumerate() {
@@ -2342,11 +2540,32 @@ fn usage_from_homes_with_label(
             .or_default()
             .push(idx);
     }
+    let mut async_wake_cold_by_model: std::collections::BTreeMap<String, (usize, f64)> =
+        std::collections::BTreeMap::new();
     let streams: std::collections::BTreeMap<(String, String), StreamMeta> = stream_idxs
         .into_iter()
         .map(|(key, idxs)| {
             let is_subagent = key.1 != "main";
             let mut resets = Vec::new();
+            if let Some(&first_idx) = idxs.first() {
+                let first = &turns[first_idx];
+                if first.after_system_notification
+                    && first.input_tokens >= 50_000
+                    && (first.cache_read_tokens as f64) < (first.input_tokens as f64) * 0.50
+                    && first.rates.input > first.rates.cache_read
+                {
+                    let warm_est = (first.input_tokens as f64)
+                        * (0.95 * first.rates.cache_read
+                            + 0.05 * cold_prefix_rate(first.cache_write_tokens, first.rates))
+                        + (first.output_tokens as f64) * first.rates.output;
+                    let excess = (first.effective_turn_aic() - warm_est).max(0.0);
+                    let entry = async_wake_cold_by_model
+                        .entry(first.model.clone())
+                        .or_insert((0, 0.0));
+                    entry.0 += 1;
+                    entry.1 += excess;
+                }
+            }
             for k in 1..idxs.len() {
                 let prev = &turns[idxs[k - 1]];
                 let cur = &turns[idxs[k]];
@@ -2376,9 +2595,9 @@ fn usage_from_homes_with_label(
                     && (cur.cache_read_tokens as f64) < (cur_in as f64) * 0.50
                     && cur.rates.input > cur.rates.cache_read)
                     || claude_heavy_write_rebuild;
+                let config_switched = prev.model != cur.model
+                    || (prev.effort != cur.effort && prev.effort != "-" && cur.effort != "-");
                 if low_cache_hit && !is_reset {
-                    let config_switched = prev.model != cur.model
-                        || (prev.effort != cur.effort && prev.effort != "-" && cur.effort != "-");
                     let dt = (cur.ts - prev.ts).max(0.0);
                     if config_switched {
                         lifecycle.config_bust_turns += 1;
@@ -2387,6 +2606,50 @@ fn usage_from_homes_with_label(
                                 + 0.05 * cold_prefix_rate(cur.cache_write_tokens, cur.rates))
                             + (cur.output_tokens as f64) * cur.rates.output;
                         lifecycle.config_bust_aic += (cur.effective_turn_aic() - warm_est).max(0.0);
+                    } else if cur.after_system_notification
+                        && cur_in >= 50_000
+                        && (cur.cache_read_tokens as f64) < (cur_in as f64) * 0.50
+                        && cur.rates.input > cur.rates.cache_read
+                    {
+                        // Single mutually-exclusive attribution for >=50K cold turns after `system.notification`
+                        // (excluding resets & config switches so double-counting and TTL misattribution cannot occur).
+                        let warm_est = (cur_in as f64)
+                            * (0.95 * cur.rates.cache_read
+                                + 0.05 * cold_prefix_rate(cur.cache_write_tokens, cur.rates))
+                            + (cur.output_tokens as f64) * cur.rates.output;
+                        let excess = (cur.effective_turn_aic() - warm_est).max(0.0);
+                        let entry = async_wake_cold_by_model
+                            .entry(cur.model.clone())
+                            .or_insert((0, 0.0));
+                        entry.0 += 1;
+                        entry.1 += excess;
+                    } else if cur.after_tool_search {
+                        lifecycle.tool_search_bust_turns += 1;
+                        let warm_est = (cur_in as f64)
+                            * (0.95 * cur.rates.cache_read
+                                + 0.05 * cold_prefix_rate(cur.cache_write_tokens, cur.rates))
+                            + (cur.output_tokens as f64) * cur.rates.output;
+                        lifecycle.tool_search_bust_aic +=
+                            (cur.effective_turn_aic() - warm_est).max(0.0);
+                    } else if cur.after_model_change_event
+                        && prev.model == cur.model
+                        && prev.effort == cur.effort
+                    {
+                        lifecycle.same_model_reapply_bust_turns += 1;
+                        let warm_est = (cur_in as f64)
+                            * (0.95 * cur.rates.cache_read
+                                + 0.05 * cold_prefix_rate(cur.cache_write_tokens, cur.rates))
+                            + (cur.output_tokens as f64) * cur.rates.output;
+                        lifecycle.same_model_reapply_bust_aic +=
+                            (cur.effective_turn_aic() - warm_est).max(0.0);
+                    } else if cur.after_instruction_update {
+                        lifecycle.instruction_update_bust_turns += 1;
+                        let warm_est = (cur_in as f64)
+                            * (0.95 * cur.rates.cache_read
+                                + 0.05 * cold_prefix_rate(cur.cache_write_tokens, cur.rates))
+                            + (cur.output_tokens as f64) * cur.rates.output;
+                        lifecycle.instruction_update_bust_aic +=
+                            (cur.effective_turn_aic() - warm_est).max(0.0);
                     } else if is_gemini && (120.0..1800.0).contains(&dt) {
                         lifecycle.ttl_gemini_short_turns += 1;
                         let warm_est = (cur_in as f64)
@@ -2412,6 +2675,22 @@ fn usage_from_homes_with_label(
                     } else if !is_subagent && dt >= 1800.0 {
                         lifecycle.ttl_long_main_turns += 1;
                     }
+                } else if !is_reset
+                    && !config_switched
+                    && cur.after_instruction_update
+                    && cur_in >= 30_000
+                    && (cur.cache_read_tokens as f64) < (cur_in as f64) * 0.70
+                    && cur.rates.input > cur.rates.cache_read
+                {
+                    // Capture mid-context (30K..50K) or partial (50%..70% hit) prefix rebuilds caused
+                    // by `instruction.update` when the `low_cache_hit` branch above did not fire.
+                    lifecycle.instruction_update_bust_turns += 1;
+                    let warm_est = (cur_in as f64)
+                        * (0.95 * cur.rates.cache_read
+                            + 0.05 * cold_prefix_rate(cur.cache_write_tokens, cur.rates))
+                        + (cur.output_tokens as f64) * cur.rates.output;
+                    lifecycle.instruction_update_bust_aic +=
+                        (cur.effective_turn_aic() - warm_est).max(0.0);
                 }
             }
             // Detect premature or excessive compactions in this stream.
@@ -2500,7 +2779,10 @@ fn usage_from_homes_with_label(
         .collect();
     valid_calls.sort_by(|a, b| a.session.cmp(&b.session).then_with(|| a.seq.cmp(&b.seq)));
     for i in 0..valid_calls.len() {
-        if matches!(valid_calls[i].tool.as_str(), "view" | "Read") && !valid_calls[i].non_source_host_only {
+        if matches!(valid_calls[i].tool.as_str(), "view" | "Read" | "read_file")
+            && !valid_calls[i].non_source_host_only
+            && !valid_calls[i].hook_denied
+        {
             let sess = &valid_calls[i].session;
             let raw_view_path = valid_calls[i]
                 .target
@@ -2520,7 +2802,10 @@ fn usage_from_homes_with_label(
                 .take(4)
                 .any(|next| {
                     &next.session == sess
-                        && matches!(next.tool.as_str(), "edit" | "Edit" | "MultiEdit" | "apply_patch")
+                        && matches!(
+                            next.tool.as_str(),
+                            "edit" | "Edit" | "MultiEdit" | "apply_patch" | "edit_file" | "write_file"
+                        )
                 });
             let same_file_batched_edit = !raw_view_path.is_empty()
                 && valid_calls
@@ -2529,9 +2814,11 @@ fn usage_from_homes_with_label(
                     .take(28)
                     .take_while(|next| &next.session == sess)
                     .any(|next| {
-                        matches!(next.tool.as_str(), "edit" | "Edit" | "MultiEdit" | "apply_patch")
-                            && (next.target.contains(&raw_view_path)
-                                || (!view_basename.is_empty() && next.target.contains(view_basename)))
+                        matches!(
+                            next.tool.as_str(),
+                            "edit" | "Edit" | "MultiEdit" | "apply_patch" | "edit_file" | "write_file"
+                        ) && (next.target.contains(&raw_view_path)
+                            || (!view_basename.is_empty() && next.target.contains(view_basename)))
                     });
             valid_calls[i].pre_edit_view = immediate_edit || same_file_batched_edit;
         }
@@ -2692,7 +2979,10 @@ fn usage_from_homes_with_label(
     }
 
     let is_eligible_lookup = |c: &&CallRec| -> bool {
-        (is_lookup_tool_name(&c.tool) || c.is_shell_lookup) && !c.non_source_host_only && !c.pre_edit_view
+        (is_lookup_tool_name(&c.tool) || c.is_shell_lookup)
+            && !c.non_source_host_only
+            && !c.pre_edit_view
+            && !c.hook_denied
     };
     let lookup_calls: Vec<&CallRec> = valid_calls.iter().filter(is_eligible_lookup).collect();
     let cctx_calls: Vec<&CallRec> = lookup_calls
@@ -2700,8 +2990,13 @@ fn usage_from_homes_with_label(
         .copied()
         .filter(|c| matches!(classify_tool_group(&c.tool), "native" | "mcp"))
         .collect();
+    let builtin_source_cnt = lookup_calls
+        .iter()
+        .filter(|c| classify_tool_group(&c.tool) == "builtin_search_read")
+        .count();
     let non_source_cnt = valid_calls.iter().filter(|c| c.non_source_host_only).count();
     let pre_edit_cnt = valid_calls.iter().filter(|c| c.pre_edit_view).count();
+    let hook_denied_cnt = valid_calls.iter().filter(|c| c.hook_denied).count();
     let seq_slice_cnt = cctx_calls.iter().filter(|c| c.sequential_slice).count();
     let cctx_misses = cctx_calls.iter().filter(|c| c.cache_miss || c.cache_load_failed).count();
     let cctx_warm = cctx_calls.len().saturating_sub(cctx_misses);
@@ -2877,8 +3172,8 @@ fn usage_from_homes_with_label(
         let mut m_fast_break_turns = 0usize;
         let mut m_fast_break_aic = 0.0_f64;
         let mut m_async_wake_turns = 0usize;
-        let mut m_async_wake_cold_turns = 0usize;
-        let mut m_async_wake_cold_aic = 0.0_f64;
+        let (m_async_wake_cold_turns, m_async_wake_cold_aic) =
+            async_wake_cold_by_model.get(&m_id).copied().unwrap_or((0, 0.0));
         let mut prev_turn_by_agent: std::collections::BTreeMap<(&str, &str), (f64, u64, &str)> =
             std::collections::BTreeMap::new();
         for t in &m_turns {
@@ -2899,10 +3194,6 @@ fn usage_from_homes_with_label(
                     + (t.output_tokens as f64) * t.rates.output;
                 let excess = (t.effective_turn_aic() - warm_est).max(0.0);
                 m_cold_excess_aic += excess;
-                if t.after_system_notification {
-                    m_async_wake_cold_turns += 1;
-                    m_async_wake_cold_aic += excess;
-                }
             }
             let agent_key = (t.session.as_str(), t.agent_id.as_str());
             if let Some(&(prev_ts, prev_in, prev_eff)) = prev_turn_by_agent.get(&agent_key) {
@@ -3056,6 +3347,7 @@ fn usage_from_homes_with_label(
             api_endpoint: m["api_endpoint"].as_str().map(str::to_owned),
         })
         .collect();
+    lifecycle.subagents_bpe_unpatched = !bpe_status.subagents_bpe;
     let insights = usage_insights::analyze_with_lifecycle(
         &call_facts,
         &session_facts,
@@ -3144,9 +3436,12 @@ fn usage_from_homes_with_label(
             "used_usd_api_001": total_used_aic * 0.01,
             "cctx_selection_percent": cctx_select_pct,
             "cctx_warm_cache_hit_percent": cctx_warm_pct,
+            "cctx_lookup_calls": cctx_calls.len(),
+            "builtin_source_calls": builtin_source_cnt,
             "shell_lookup_bypass_calls": shell_lookup_cnt,
             "excluded_non_source_calls": non_source_cnt,
             "excluded_pre_edit_views": pre_edit_cnt,
+            "hook_blocked_fallbacks": hook_denied_cnt,
             "direct_tokens_saved": direct_saved,
             "compounded_history_tokens_saved": compounded_saved,
             "effective_cache_reread_multiplier": (effective_reread_mult * 100.0).round() / 100.0,
@@ -3192,6 +3487,16 @@ fn usage_from_homes_with_label(
             "cache_lifecycle": {
                 "mid_session_config_cache_bust_turns": lifecycle.config_bust_turns,
                 "mid_session_config_cache_bust_aic": lifecycle.config_bust_aic,
+                "tool_search_cache_bust_turns": lifecycle.tool_search_bust_turns,
+                "tool_search_cache_bust_aic": lifecycle.tool_search_bust_aic,
+                "volatile_prefix_updates": lifecycle.volatile_prefix_updates,
+                "same_model_reapply_cache_bust_turns": lifecycle.same_model_reapply_bust_turns,
+                "same_model_reapply_cache_bust_aic": lifecycle.same_model_reapply_bust_aic,
+                "instruction_update_cache_bust_turns": lifecycle.instruction_update_bust_turns,
+                "instruction_update_cache_bust_aic": lifecycle.instruction_update_bust_aic,
+                "subagents_bpe_unpatched": lifecycle.subagents_bpe_unpatched,
+                "instruction_savable_tokens": lifecycle.instruction_savable_tokens,
+                "instruction_volatile_files": lifecycle.instruction_volatile_files,
                 "ttl_5m_subagent_expirations": lifecycle.ttl_5m_subagent_turns,
                 "ttl_claude_5m_main_expirations": lifecycle.ttl_claude_5m_main_turns,
                 "ttl_claude_5m_main_write_tokens": lifecycle.ttl_claude_5m_main_write_tokens,
@@ -3282,10 +3587,14 @@ fn usage_from_homes_with_label(
             .and_then(|q| q.get("partial_retains"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        let qc_active = qc
+            .and_then(|q| q.get("active_entries"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let qc_note = if qc_hits + qc_misses > 0 {
             let qc_pct = 100.0 * qc_hits as f64 / (qc_hits + qc_misses) as f64;
             format!(
-                " · QueryCache {qc_pct:.1}% ({qc_hits}/{}, retained {qc_retained})",
+                " · QueryCache {qc_pct:.1}% ({qc_hits}/{}, active {qc_active}, retained {qc_retained})",
                 qc_hits + qc_misses
             )
         } else {
@@ -3334,7 +3643,14 @@ fn usage_from_homes_with_label(
         display.field("Warm cache hits", &fmt_pct(cctx_warm_pct), Style::Normal),
         display.text(&format!("  {cctx_warm} / {} CCTX lookups", cctx_calls.len()), Style::Muted),
         display.field("Source adoption", &fmt_pct(cctx_select_pct), Style::Normal),
-        display.text(&format!("  {} / {} eligible; excludes {non_source_cnt} /tmp and {pre_edit_cnt} pre-edit calls", cctx_calls.len(), lookup_calls.len()), Style::Muted),
+        display.text(
+            &format!(
+                "  {} / {} eligible; excludes {non_source_cnt} /tmp, {pre_edit_cnt} pre-edit, {hook_denied_cnt} hook-blocked",
+                cctx_calls.len(),
+                lookup_calls.len()
+            ),
+            Style::Muted,
+        ),
         display.field("Formula coverage", &fmt_pct(bpe_surface_pct), Style::Normal),
         display.text(&format!("  {}/{} surfaces: ext, mcp, subagent, global; ~{bpe_turn_tok} tokens/turn", bpe_status.active_surfaces, bpe_status.total_surfaces), Style::Muted),
         String::new(),
@@ -3478,8 +3794,9 @@ fn usage_from_homes_with_label(
                     classify_tool_group(&c.tool) == "builtin_search_read"
                         && !c.non_source_host_only
                         && !c.pre_edit_view
+                        && !c.hook_denied
                 }
-                "shell_source" => c.is_shell_lookup && !c.non_source_host_only,
+                "shell_source" => c.is_shell_lookup && !c.non_source_host_only && !c.hook_denied,
                 "builtin_pre_edit" => c.pre_edit_view,
                 "host_only" => c.non_source_host_only,
                 _ => classify_tool_group(&c.tool) == "other" && !c.is_shell_lookup,
@@ -3830,6 +4147,8 @@ mod trace_timing_tests {
     fn cross_model_classifiers_exclude_tool_search_batch_pre_edit_and_track_claude_opus() {
         assert_eq!(super::classify_tool_group("tool_search_tool"), "other");
         assert_eq!(super::classify_tool_group("web_search"), "other");
+        assert_eq!(super::classify_tool_group("search_web"), "other");
+        assert_eq!(super::classify_tool_group("search_marketplace"), "other");
         assert_eq!(super::classify_tool_group("github-mcp-server-search_code"), "other");
         assert_eq!(super::classify_tool_group("mcp__code-context__code_context"), "mcp");
         assert_eq!(super::classify_tool_group("mcp__code-context__code_grep"), "mcp");
@@ -4303,5 +4622,194 @@ mod trace_timing_tests {
         let raw_live = super::usage_from_home(active_home.path(), 1.0, now, None, &[], true, false).unwrap();
         let parsed_live: serde_json::Value = serde_json::from_str(&raw_live).unwrap();
         assert_eq!(parsed_live["cache_lifecycle"]["premature_compactions"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn instruction_update_mid_context_cold_rebuild_is_attributed_without_double_counting() {
+        let home = tempfile::tempdir().unwrap();
+        let sess_dir = home.path().join(".copilot/session-state/instr-bust-1");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let events = [
+            json!({
+                "type": "session.start",
+                "timestamp": "2026-11-18T06:40:00Z",
+                "data": { "context": { "cwd": "/tmp/ws" } }
+            }),
+            json!({
+                "type": "session.usage_record",
+                "timestamp": "2026-11-18T06:41:00Z",
+                "data": {
+                    "usage": {
+                        "model": "gemini-4-neon",
+                        "reasoningEffort": "high",
+                        "inputTokens": 38_000,
+                        "cacheReadTokens": 36_000,
+                        "cacheWriteTokens": 0,
+                        "outputTokens": 200
+                    }
+                }
+            }),
+            json!({
+                "type": "instruction.update",
+                "timestamp": "2026-11-18T06:41:10Z",
+                "data": { "content": "<mode_changed_notice>autopilot</mode_changed_notice>" }
+            }),
+            json!({
+                "type": "session.usage_record",
+                "timestamp": "2026-11-18T06:41:15Z",
+                "data": {
+                    "usage": {
+                        "model": "gemini-4-neon",
+                        "reasoningEffort": "high",
+                        "inputTokens": 42_000,
+                        "cacheReadTokens": 24_000,
+                        "cacheWriteTokens": 0,
+                        "outputTokens": 200
+                    }
+                }
+            }),
+            json!({
+                "type": "tool.execution_start",
+                "timestamp": "2026-11-18T06:41:20Z",
+                "data": { "toolCallId": "tc-1", "toolName": "tool_search_tool", "arguments": { "query": "code_read" } }
+            }),
+            json!({
+                "type": "instruction.update",
+                "timestamp": "2026-11-18T06:41:21Z",
+                "data": { "content": "<system_reminder>deferred tools</system_reminder>" }
+            }),
+            json!({
+                "type": "session.usage_record",
+                "timestamp": "2026-11-18T06:41:25Z",
+                "data": {
+                    "usage": {
+                        "model": "gemini-4-neon",
+                        "reasoningEffort": "high",
+                        "inputTokens": 60_000,
+                        "cacheReadTokens": 10_000,
+                        "cacheWriteTokens": 0,
+                        "outputTokens": 200
+                    }
+                }
+            }),
+        ];
+        std::fs::write(
+            sess_dir.join("events.jsonl"),
+            events.iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+        let now = super::event_unix_ts(&json!({"timestamp": "2026-11-18T07:00:00Z"})).unwrap();
+        let raw = super::usage_from_home(home.path(), 2.0, now, None, &[], true, false).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed["cache_lifecycle"]["instruction_update_cache_bust_turns"].as_u64(),
+            Some(1),
+            "standalone mid-context instruction.update partial miss must be counted once"
+        );
+        assert!(
+            parsed["cache_lifecycle"]["instruction_update_cache_bust_aic"].as_f64().unwrap_or(0.0) > 0.0,
+            "instruction_update_cache_bust_aic must reflect excess cold-rebuild cost"
+        );
+        assert_eq!(
+            parsed["cache_lifecycle"]["tool_search_cache_bust_turns"].as_u64(),
+            Some(1),
+            "tool_search + instruction.update turn stays attributed to tool_search without double-counting"
+        );
+
+        // Model/effort switch coinciding with instruction.update at 30K..50K must NOT misattribute to instruction_update.
+        let switch_home = tempfile::tempdir().unwrap();
+        let sw_dir = switch_home.path().join(".copilot/session-state/instr-switch-1");
+        std::fs::create_dir_all(&sw_dir).unwrap();
+        let sw_events = [
+            json!({
+                "type": "session.usage_record",
+                "timestamp": "2026-11-18T06:41:00Z",
+                "data": { "usage": { "model": "gemini-4-neon", "reasoningEffort": "medium", "inputTokens": 38_000, "cacheReadTokens": 36_000, "cacheWriteTokens": 0, "outputTokens": 200 } }
+            }),
+            json!({
+                "type": "instruction.update",
+                "timestamp": "2026-11-18T06:41:10Z",
+                "data": { "content": "<mode_changed_notice>effort</mode_changed_notice>" }
+            }),
+            json!({
+                "type": "session.usage_record",
+                "timestamp": "2026-11-18T06:41:15Z",
+                "data": { "usage": { "model": "gemini-4-neon", "reasoningEffort": "high", "inputTokens": 42_000, "cacheReadTokens": 0, "cacheWriteTokens": 0, "outputTokens": 200 } }
+            }),
+        ];
+        std::fs::write(
+            sw_dir.join("events.jsonl"),
+            sw_events.iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+        let raw_sw = super::usage_from_home(switch_home.path(), 2.0, now, None, &[], true, false).unwrap();
+        let parsed_sw: serde_json::Value = serde_json::from_str(&raw_sw).unwrap();
+        assert_eq!(
+            parsed_sw["cache_lifecycle"]["instruction_update_cache_bust_turns"].as_u64(),
+            Some(0),
+            "config/effort switch must not be misattributed to instruction_update"
+        );
+
+        // 1) 75K turn after system.notification must attribute to async_wake_cold_turns (NOT ttl_gemini_short).
+        // 2) 110K turn with BOTH effort switch AND system.notification attributes exclusively to config_bust (0 double-count).
+        // 3) Real effort transition from missing ("-") -> "high" on session.model_change must NOT blame same_model_reapply.
+        let notif_home = tempfile::tempdir().unwrap();
+        let n_dir = notif_home.path().join(".copilot/session-state/notif-align-1");
+        std::fs::create_dir_all(&n_dir).unwrap();
+        let n_events = [
+            json!({
+                "type": "session.usage_record",
+                "timestamp": "2026-11-18T06:40:00Z",
+                "data": { "usage": { "model": "gemini-4-neon", "reasoningEffort": "medium", "inputTokens": 70_000, "cacheReadTokens": 65_000, "cacheWriteTokens": 0, "outputTokens": 200 } }
+            }),
+            json!({
+                "type": "system.notification",
+                "timestamp": "2026-11-18T06:44:50Z",
+                "data": { "message": "background task finished" }
+            }),
+            json!({
+                "type": "session.usage_record",
+                "timestamp": "2026-11-18T06:45:00Z",
+                "data": { "usage": { "model": "gemini-4-neon", "reasoningEffort": "medium", "inputTokens": 75_000, "cacheReadTokens": 10_000, "cacheWriteTokens": 0, "outputTokens": 200 } }
+            }),
+            json!({
+                "type": "system.notification",
+                "timestamp": "2026-11-18T06:45:20Z",
+                "data": { "message": "second wake" }
+            }),
+            json!({
+                "type": "session.usage_record",
+                "timestamp": "2026-11-18T06:45:30Z",
+                "data": { "usage": { "model": "gemini-4-neon", "reasoningEffort": "high", "inputTokens": 110_000, "cacheReadTokens": 0, "cacheWriteTokens": 0, "outputTokens": 200 } }
+            }),
+            json!({
+                "type": "session.usage_record",
+                "timestamp": "2026-11-18T06:46:00Z",
+                "data": { "usage": { "model": "gemini-4-neon", "inputTokens": 80_000, "cacheReadTokens": 75_000, "cacheWriteTokens": 0, "outputTokens": 200 } }
+            }),
+            json!({
+                "type": "session.model_change",
+                "timestamp": "2026-11-18T06:46:10Z",
+                "data": { "newModel": "gemini-4-neon", "reasoningEffort": "high" }
+            }),
+            json!({
+                "type": "session.usage_record",
+                "timestamp": "2026-11-18T06:46:20Z",
+                "data": { "usage": { "model": "gemini-4-neon", "reasoningEffort": "high", "inputTokens": 85_000, "cacheReadTokens": 5_000, "cacheWriteTokens": 0, "outputTokens": 200 } }
+            }),
+        ];
+        std::fs::write(
+            n_dir.join("events.jsonl"),
+            n_events.iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join("\n"),
+        )
+        .unwrap();
+        let raw_n = super::usage_from_home(notif_home.path(), 2.0, now, None, &[], true, false).unwrap();
+        let parsed_n: serde_json::Value = serde_json::from_str(&raw_n).unwrap();
+        let models = parsed_n["model_usage"].as_array().unwrap();
+        let gem = models.iter().find(|m| m["model"].as_str() == Some("gemini-4-neon")).unwrap();
+        assert_eq!(gem["async_wake_cold_turns"].as_u64(), Some(1), "only 75K non-config-switch wake counts");
+        assert_eq!(parsed_n["cache_lifecycle"]["ttl_gemini_short_expirations"].as_u64(), Some(0));
+        assert_eq!(parsed_n["cache_lifecycle"]["mid_session_config_cache_bust_turns"].as_u64(), Some(1));
+        assert_eq!(parsed_n["cache_lifecycle"]["same_model_reapply_cache_bust_turns"].as_u64(), Some(0));
     }
 }

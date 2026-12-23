@@ -53,6 +53,9 @@ pub enum PromptTarget {
     SubagentMd,
     /// Claude Code / Claude Agent Host instructions (`CLAUDE.md`).
     ClaudeMd,
+    /// Claude (Sonnet/Opus) running inside Copilot SDK / AgentHost: Turn-0 tool-load gate, shell-swap table & 5m-TTL economics.
+    #[value(alias = "sonnet", alias = "claude-sdk")]
+    ClaudeCopilot,
     /// OpenAI Codex project/user instructions (`AGENTS.md`, `<=32 KiB` doc cap).
     #[value(alias = "agents-md", alias = "codex")]
     CodexAgentsMd,
@@ -66,6 +69,7 @@ impl PromptTarget {
             Self::SubagentYaml => "subagent-yaml",
             Self::SubagentMd => "subagent-md",
             Self::ClaudeMd => "claude-md",
+            Self::ClaudeCopilot => "claude-copilot",
             Self::CodexAgentsMd => "codex-agents-md",
         }
     }
@@ -461,13 +465,14 @@ CCTX & TCTX Formula Rules (root={root_binding}):\n\
 - On `CACHE_MISS`, use a permitted host search/read for that single lookup only, then resume using Code Context on subsequent turns.\n"
         ),
         (PromptTarget::ClaudeMd, PromptStyle::Formula | PromptStyle::Hybrid) => format!(
-            "# CCTX, TCTX & PCTX Formula — Claude/Opus/Sonnet (root={root_binding})\n\
-- Source: mcp__code-context__code_context/code_read/code_grep/code_files | code-context-code_* | #cctxNative* > cctx --backend shared --root {root_binding} > Host(Read,Grep,Glob,view,rg)\n\
-- Shell NOT exempt: !(bash `cd ... && sed -n|grep|rg|cat|head|tail|ls|find` on saved source) => code_context (1 turn > grep+read) | code_read(ranges) | code_files ; bash only for build/test/git/process.\n\
-- Tests & Probes: mcp__test-context__test_run/test_affected/test_graph | test-context-test_* | #tctxNative* > tctx --root {root_binding} run > Bash ; pctx {{http|json|table|image|log|batch|journal}} > python3 -c/sqlite3/jq/curl.\n\
-- Dispatch: symbol+context => code_context(radius:25..50,limit<=64,!1..150 slicing); glob => code_files; a|b(regex:true) => code_grep(max_matches_per_file:1..64); multi-hunk => 1 code_read(ranges,<=150L,<8KiB).\n\
-- Deferred (turn 0 even if Bash/view/Grep visible): ToolSearch/tool_search_tool <=2 exact names/call in 2 parallel calls (4 names drop code_read/code_files at 5-tool cap): \"code-context-code_context code-context-code_grep\" + \"code-context-code_read code-context-code_files\" (Claude Code: \"mcp__code-context__code_context mcp__code-context__code_grep\" + \"mcp__code-context__code_read mcp__code-context__code_files\"); Task/Agent => pass root={root_binding} & require CCTX/TCTX.\n\
-- Claude Cache Economics: cache_write = 1.25x (25x cache_read) with 5m ephemeral TTL even in main sessions -> prefer 1-turn code_context & batched code_read, avoid >4m idle waits, record state with `cctx journal` near 200K-250K tok or before breaks.\n\
+            "# CCTX, TCTX & PCTX Formula — Claude Code (root={root_binding})\n\
+- Source: mcp__code-context__code_context | code_read | code_grep | code_files (plugin: mcp__plugin_code-context_code-context__*) > cctx --backend shared --root {root_binding} > Host(Read,Grep,Glob).\n\
+- Shell NOT exempt: !(bash `sed -n|grep|rg|cat|head|tail|ls|find` on saved source) => code_context (1 turn > grep+read) | code_read(ranges) | code_files ; bash only for build/test/git/process.\n\
+- Tests & Probes: mcp__test-context__test_run/test_affected > Bash runners ; pctx {{http|json|table|image|log|batch|journal}} > python3 -c/sqlite3/jq/curl.\n\
+- Dispatch: symbol+context => code_context(radius:25..50,limit<=64,patterns<=8); glob => code_files; a|b => code_grep(regex:true,max_matches_per_file:1..64); multi-hunk => 1 code_read(ranges batched, budget in its description); big file => outline=true -> symbol.\n\
+- Load: core tools load upfront (alwaysLoad); only if listed as deferred => 1 ToolSearch \"select:mcp__code-context__code_context,mcp__code-context__code_grep,mcp__code-context__code_read,mcp__code-context__code_files\" before the first lookup, never Grep/Read first.\n\
+- Turns: all independent calls in 1 message; never re-read text a result already shows; pass root={root_binding}.\n\
+- Cache: cache_write 1.25x, cache_read 0.1x, TTL 5m or 1h (see cctx usage) -> an idle gap past TTL rewrites the whole prefix; `cctx journal` near 200K tok or before breaks.\n\
 - Guards: CACHE_MISS => 1 Host Read -> resume CCTX ; .github/*,.vscode/*,ignored,/tmp/*,/dev/shm/* => Host only.\n"
         ),
         (PromptTarget::ClaudeMd, PromptStyle::Prose) => format!(
@@ -476,9 +481,27 @@ CCTX & TCTX Formula Rules (root={root_binding}):\n\
 - Shell commands are NOT exempt: never run `bash` `cd <repo> && sed -n`, `grep`, `rg`, `cat`, `head`, `tail`, `ls`, or `find` to inspect saved source files; replace them with a single `code_context` call (preferred over `code_grep` -> `code_read` chains), batched `code_read(ranges=[...])`, or `code_files`. Keep `bash` strictly for builds, tests, git, and process inspection.\n\
 - For running or inspecting tests and lints (`pytest`, `cargo test`, `vitest`, `jest`), always use `mcp__test-context__test_run`, `mcp__test-context__test_affected`, and `mcp__test-context__test_graph` (or `test-context-test_*` / `#tctxNative*` / `tctx --root {root_binding} run`) FIRST before shell runners, and prefer `pctx {{http|json|table|image|log|batch|journal}}` over ad-hoc `python3 -c`, `sqlite3`, `curl`, or `jq` scripts.\n\
 - Pass the explicit absolute `root` (`{root_binding}`), prefer `code_context` (`radius: 25..50`, `limit <= 64`) over sequential `1..150` line slicing or `code_grep` + `code_read` pairs, use `code_files` for filename globs, set `regex: true` on `code_grep` (`max_matches_per_file: 1..64`) for alternation, and batch multiple ranges into one `code_read` call (`<= 150` lines, `<8KiB`).\n\
-- When tools are deferred behind tool search (`ToolSearch` / `tool_search_tool`), call it on turn 0 BEFORE `Bash`/`Read`/`Grep`/`Glob` using at most 2 exact names per call in two parallel calls (results cap at 5 and a 4-name query drops `code_read`/`code_files`): `\"code-context-code_context code-context-code_grep\"` and `\"code-context-code_read code-context-code_files\"` (or `mcp__code-context__*` equivalents). When spawning `Task`/`Agent` subagents, pass `root` (`{root_binding}`) and require `code-context` and `test-context` tools first.\n\
-- Claude prompt-cache economics: Claude `cache_write` costs `1.25x` (`25x` of `cache_read`) and uses a `5m` ephemeral TTL even in main sessions. Keep tool outputs compact (`code_context` + `pctx` instead of raw `bash sed/grep`), avoid `>4m` idle waits mid-task, and snapshot state with `cctx --root {root_binding} journal record` near 200K-250K tokens or before breaks.\n\
+- Claude Code loads the core Code Context tools upfront (`alwaysLoad`). Only if they are listed as deferred, call `ToolSearch` once on turn 0 BEFORE `Bash`/`Read`/`Grep`/`Glob` with `\"select:mcp__code-context__code_context,mcp__code-context__code_grep,mcp__code-context__code_read,mcp__code-context__code_files\"` (plugin installs use the `mcp__plugin_code-context_code-context__` prefix).\n\
+- Claude prompt-cache economics: `cache_write` costs `1.25x` input and `cache_read` `0.1x`; the cache TTL is `5m` or `1h` depending on the account (check `cctx usage`), and an idle gap longer than the TTL rewrites the whole prefix. Keep tool outputs compact (`code_context` + `pctx` instead of raw `bash sed/grep`), put independent calls in one message, and snapshot state with `cctx --root {root_binding} journal record -s \"<done; next>\"` near 200K-250K tokens or before breaks.\n\
 - On `CACHE_MISS`, use a permitted host read/search for that single lookup only and resume Code Context next turn; keep `.github/*`, `.vscode/*`, ignored files, `/tmp/*`, and `/dev/shm/*` on host tools only.\n"
+        ),
+        (PromptTarget::ClaudeCopilot, PromptStyle::Formula | PromptStyle::Hybrid) => format!(
+            "# CCTX for Claude (Copilot SDK/AgentHost, root={root_binding})\n\
+- Turn-0 gate: BEFORE any bash/view/grep/glob on source, if code-context-code_* tools are not declared, send 2 parallel tool_search_tool calls: \"code-context-code_context code-context-code_grep\" + \"code-context-code_read code-context-code_files\" (ignore unrelated deferred tools; load once, never mid-session: a changed tool list rewrites the cache at 1.25x).\n\
+- Swap (bash is NOT exempt): `grep|rg -n X f` + `sed -n a,bp f` | `cat|head|tail f` | `view f` => code_context(pattern|patterns<=8, paths=[f], radius=25..50) or code_read(ranges=[...]); big file => code_read(outline=true) then symbol=\"...\"; `find|ls` => code_files(glob); `grep -rn a|b dir` => code_grep(regex=true, max_matches_per_file=4..8).\n\
+- One call per question: 1 code_context > grep+read chain; N ranges => 1 batched code_read; independent lookups => parallel in one message; never re-read text a prior result already shows.\n\
+- Always pass root={root_binding}; results stay <8KiB inline; CACHE_MISS => 1 host read then resume CCTX. Bash only for build/test/git/process and non-indexed paths (session-state, .github, .vscode, ignored, /tmp).\n\
+- Turn economy (each LLM call re-reads the whole context): put ALL independent tool calls in ONE message (aim >=2 calls/turn: edit+edit, code_read+code_context, build+status); routine lookup/edit/run turns need no extended deliberation, think hard only for design/debug/root-cause; async builds/tests that may outlast 5m => end the turn (context >150K is auto-compacted first to cheapen the cold rebuild).\n\
+- Claude cache: write 1.25x, read 0.1x, TTL 5m => never `sleep N; check` or repeat read_bash/list_sessions polls (denied): run `bash(mode=async, timeout)` or test-context-test_run and END THE TURN (completion notification wakes you); no whole-file `view` of big source (denied: code_read outline/symbol); keep tool turns prose-free; context >200K auto-compacts mid-turn, `cctx --root {root_binding} journal record -s \"<done; next>\"` before breaks.\n"
+        ),
+        (PromptTarget::ClaudeCopilot, PromptStyle::Prose) => format!(
+            "# Code Context (`cctx`) for Claude in Copilot SDK / AgentHost\n\n\
+- Before the first `bash`, `view`, `grep`, or `glob` call on source in `{root_binding}`, check whether `code-context-code_context`, `code_grep`, `code_read`, and `code_files` are declared. If they are deferred, call `tool_search_tool` twice in parallel on turn 0 with `\"code-context-code_context code-context-code_grep\"` and `\"code-context-code_read code-context-code_files\"`; load them once and never mid-session, because a changed tool list rewrites the prompt cache at 1.25x.\n\
+- Shell is not exempt: replace `grep -n` + `sed -n a,bp`, `cat`, `head`, `tail`, and `view` with one `code_context` call (`patterns` up to 8, `paths`, `radius: 25..50`) or a batched `code_read(ranges=[...])`; use `outline: true` and then `symbol` for large files, `code_files` for `find`/`ls`, and `code_grep` with `regex: true` and `max_matches_per_file: 4..8` for recursive searches.\n\
+- Prefer one call per question, batch all known ranges into one `code_read`, issue independent lookups in parallel in one message, and never re-read text a previous result already contains.\n\
+- Always pass `root` (`{root_binding}`). On `CACHE_MISS`, do one host read and resume Code Context next turn. Keep `bash` for builds, tests, git, processes, and non-indexed paths (session-state, `.github`, `.vscode`, ignored files, `/tmp`).\n\
+- Turn economy: every LLM call re-reads the whole context, so put all independent tool calls in one message (aim for 2+ calls per turn, for example two edits, or `code_read` plus `code_context`, or a build plus a status check). Routine lookup, edit, and run turns need no extended deliberation; think hard only for design, debugging, and root-cause work. For async builds or tests that may outlast 5m, end the turn; the harness compacts contexts above 150K first to cheapen the cold rebuild.\n\
+- Claude cache economics: `cache_write` costs 1.25x and `cache_read` 0.1x with a 5m TTL. Never poll with `sleep N; check`, repeated `read_bash`, or repeated `list_sessions` (the harness denies them): run builds with `bash(mode=async, timeout)` or `test-context-test_run` and end the turn, because the completion notification wakes you. Do not `view` large source files whole (use `code_read` outline/symbol), keep intermediate tool turns free of prose, and expect automatic mid-turn compaction above 200K tokens; record state with `cctx --root {root_binding} journal record -s \"<done; next>\"` before breaks.\n"
         ),
         (PromptTarget::CodexAgentsMd, PromptStyle::Formula | PromptStyle::Hybrid) => format!(
             "# CCTX, TCTX & PCTX Formula — Codex AGENTS.md (root={root_binding})\n\
@@ -491,7 +514,7 @@ CCTX & TCTX Formula Rules (root={root_binding}):\n\
             "# Code Context (`cctx`), Test Context (`tctx`), and Probe (`pctx`) for OpenAI Codex\n\n\
 - For saved source in `{root_binding}`, always use `mcp__code-context__code_context`, `mcp__code-context__code_read`, `mcp__code-context__code_grep`, and `mcp__code-context__code_files` (or `cctx --backend shared --root {root_binding}`) FIRST before running `rg`, `grep`, `sed -n`, `nl`, `cat`, or `find` via `exec_command`/`shell`.\n\
 - Combine symbol search and block-clamped reading in one `code_context` call (`radius: 25..50`, `limit <= 64`) instead of sequential `sed -n` slicing, and batch known ranges into one `code_read` call (`<= 150` lines, `<8 KiB`).\n\
-- Run incremental tests via `mcp__test-context__test_run` or `tctx --root {root_binding} run`, filter large logs/JSON with `pctx batch` + `pctx log` instead of spawning cold-cache subagents, and record state via `cctx --root {root_binding} journal record` before `/compact` or switching tasks.\n\
+- Run incremental tests via `mcp__test-context__test_run` or `tctx --root {root_binding} run`, filter large logs/JSON with `pctx batch` + `pctx log` instead of spawning cold-cache subagents, and record state via `cctx --root {root_binding} journal record -s \"<done; next>\"` before `/compact` or switching tasks.\n\
 - Keep model and `reasoning_effort` stable within a thread to preserve prompt-cache prefixes (`5h`/`7d` Codex quota efficiency). On `CACHE_MISS`, perform one `rg`/`sed` read for that lookup only and resume Code Context next turn; keep `.github/*`, `.vscode/*`, `.codex/*`, ignored files, and `/tmp/*` on host commands.\n"
         ),
     };
@@ -801,20 +824,53 @@ pub fn compress_task_prompt_with_profile(
         _ => collapsed_norm,
     };
     let fallback_tok = estimate_bpe_tokens(&minimal_fallback);
-    if estimate_bpe_tokens(&candidate) < fallback_tok {
+    let cand_tok = estimate_bpe_tokens(&candidate);
+
+    // When `--root` is set without extra mode headers, compare a compact `[root=...] body`
+    // form against the multi-line `[ko] | root=...\n- ` wrapper so header overhead never
+    // inflates tokens over the root baseline while preserving `[ko]` when Hangul compressed to ASCII.
+    let compact_inline = if !wants_read_only && !wants_fn_loc && questions.is_empty() && !rules.is_empty() {
+        let joined_body = rules.join("; ");
+        let ko_prefix = if has_ko && !contains_hangul(&joined_body) {
+            "[ko] "
+        } else {
+            ""
+        };
+        Some(match root {
+            Some(p) if !joined_body.contains(&p.display().to_string()) => {
+                format!("{ko_prefix}[root={}] {joined_body}", p.display())
+            }
+            _ => format!("{ko_prefix}{joined_body}"),
+        })
+    } else {
+        None
+    };
+
+    if root.is_some() {
+        let mut best = minimal_fallback;
+        let mut best_tok = fallback_tok;
+        if let Some(compact) = compact_inline
+            && (!has_ko || contains_hangul(&compact) || compact.contains("[ko]"))
+        {
+            let ctok = estimate_bpe_tokens(&compact);
+            if ctok < best_tok {
+                best = compact;
+                best_tok = ctok;
+            }
+        }
+        if cand_tok < best_tok {
+            best = candidate;
+        }
+        best
+    } else if cand_tok < fallback_tok {
         candidate
-    } else if has_ko
-        && questions.is_empty()
-        && rules.len() == 1
-        && !wants_read_only
-        && root.is_none()
-        && !wants_fn_loc
-        && contains_hangul(&rules[0])
-        && estimate_bpe_tokens(&rules[0]) < fallback_tok
+    } else if let Some(compact) = compact_inline
+        && (!has_ko || contains_hangul(&compact) || compact.contains("[ko]"))
+        && estimate_bpe_tokens(&compact) < fallback_tok
     {
-        // For short Korean single-clause prompts that already contain Hangul, omitting the
-        // `[ko] :: ` wrapper preserves learned BPE/filler savings without breaking Korean replies.
-        rules.into_iter().next().unwrap_or(minimal_fallback)
+        // For short prompts where the `[ko] :: ` wrapper cancels out savings, omit the
+        // wrapper while preserving learned BPE/filler savings.
+        compact
     } else {
         minimal_fallback
     }
@@ -1017,34 +1073,41 @@ fn strip_filler_at_boundary(cleaned: &mut String, phrase: &str) -> bool {
     false
 }
 
+#[inline]
+fn is_hangul_syllable(c: char) -> bool {
+    ('\u{AC00}'..='\u{D7A3}').contains(&c)
+}
+
+#[inline]
+fn is_boundary_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || is_hangul_syllable(c)
+}
+
 fn replace_rule_at_boundary(input: &str, from: &str, to: &str) -> String {
     if from.is_empty() {
         return input.to_string();
     }
-    let ascii_word_start = from.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
-    let ascii_word_end = from
-        .chars()
-        .next_back()
-        .is_some_and(|c| c.is_ascii_alphanumeric());
-    if !ascii_word_start && !ascii_word_end {
+    let word_start = from.chars().next().is_some_and(is_boundary_word_char);
+    let word_end = from.chars().next_back().is_some_and(is_boundary_word_char);
+    if !word_start && !word_end {
         return input.replace(from, to);
     }
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(idx) = rest.find(from) {
         let end = idx + from.len();
-        let left_ok = !ascii_word_start
-            || (idx == 0 && out.chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric()))
+        let left_ok = !word_start
+            || (idx == 0 && out.chars().next_back().is_none_or(|c| !is_boundary_word_char(c)))
             || (idx > 0
                 && rest[..idx]
                     .chars()
                     .next_back()
-                    .is_none_or(|c| !c.is_ascii_alphanumeric()));
-        let right_ok = !ascii_word_end
+                    .is_none_or(|c| !is_boundary_word_char(c)));
+        let right_ok = !word_end
             || rest[end..]
                 .chars()
                 .next()
-                .is_none_or(|c| !c.is_ascii_alphanumeric());
+                .is_none_or(|c| !is_boundary_word_char(c));
         out.push_str(&rest[..idx]);
         if left_ok && right_ok {
             out.push_str(to);
@@ -1225,22 +1288,36 @@ fn clause_to_formula_with_profile(
         ("개선해보자", "-> 개선"),
         ("개선하자", "-> 개선"),
     ];
+    // Merge built-in and learned replacements into a single longest-first pass with
+    // Hangul/ASCII word-boundary checks so shorter built-in rules never tear compound words
+    // or preempt longer learned rules.
+    let mut unified_rules: Vec<(&str, &str, bool)> = Vec::with_capacity(
+        replacements.len() + profile.map_or(0, |p| p.learned_replacements.len()),
+    );
     for (from, to) in replacements {
-        s = s.replace(from, to);
+        unified_rules.push((from, to, false));
     }
     if let Some(prof) = profile {
-        let before_learned = s.clone();
         for rule in &prof.learned_replacements {
-            if !rule.from.is_empty() && s.contains(&rule.from) {
-                let candidate = replace_rule_at_boundary(&s, &rule.from, &rule.to);
-                if crate::bpe_builder::preserves_protected_keywords(&s, &candidate) {
-                    s = candidate;
-                }
+            if !rule.from.is_empty() {
+                unified_rules.push((rule.from.as_str(), rule.to.as_str(), true));
             }
         }
-        if !crate::bpe_builder::preserves_protected_keywords(&before_learned, &s) {
-            s = before_learned;
+    }
+    unified_rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| b.2.cmp(&a.2)));
+
+    let before_rules = s.clone();
+    for (from, to, is_learned) in unified_rules {
+        if !s.contains(from) {
+            continue;
         }
+        let candidate = replace_rule_at_boundary(&s, from, to);
+        if !is_learned || crate::bpe_builder::preserves_protected_keywords(&s, &candidate) {
+            s = candidate;
+        }
+    }
+    if profile.is_some() && !crate::bpe_builder::preserves_protected_keywords(&before_rules, &s) {
+        s = before_rules;
     }
     let mut collapsed = s
         .replace(", =>", " =>")
@@ -1279,7 +1356,13 @@ pub fn build_report_with_tokenizer(
         let active_profile = crate::bpe_builder::load_active_profile();
         let (_, unicode_replaced, backticks_removed) = normalize_bpe_operators(raw_task);
         let compressed = compress_task_prompt_with_profile(raw_task, root, active_profile.as_ref());
-        let prose_tokens = estimate_bpe_tokens_for(raw_task, tokenizer);
+        let baseline_task = match root {
+            Some(p) if !raw_task.contains(&p.display().to_string()) => {
+                format!("[root={}] {raw_task}", p.display())
+            }
+            _ => raw_task.to_string(),
+        };
+        let prose_tokens = estimate_bpe_tokens_for(&baseline_task, tokenizer);
         let formula_tokens = estimate_bpe_tokens_for(&compressed, tokenizer);
         let saved = prose_tokens.saturating_sub(formula_tokens);
         let pct = if prose_tokens > 0 {
@@ -1296,7 +1379,7 @@ pub fn build_report_with_tokenizer(
             "bpe_profile_applied": active_profile.is_some(),
             "bpe_profile_merges": active_profile.as_ref().map_or(0, |p| p.merges.len()),
             "bpe_profile_rules": active_profile.as_ref().map_or(0, |p| p.learned_fillers.len() + p.learned_replacements.len()),
-            "input_bytes": raw_task.len(),
+            "input_bytes": baseline_task.len(),
             "output_bytes": compressed.len(),
             "input_estimated_tokens": prose_tokens,
             "output_estimated_tokens": formula_tokens,
@@ -1304,19 +1387,19 @@ pub fn build_report_with_tokenizer(
             "savings_percent": pct,
             "tokenizer_comparison": {
                 "o200k": {
-                    "input": estimate_bpe_tokens_for(raw_task, TokenizerProfile::O200k),
+                    "input": estimate_bpe_tokens_for(&baseline_task, TokenizerProfile::O200k),
                     "output": estimate_bpe_tokens_for(&compressed, TokenizerProfile::O200k),
                 },
                 "claude_4_6": {
-                    "input": estimate_bpe_tokens_for(raw_task, TokenizerProfile::Claude46),
+                    "input": estimate_bpe_tokens_for(&baseline_task, TokenizerProfile::Claude46),
                     "output": estimate_bpe_tokens_for(&compressed, TokenizerProfile::Claude46),
                 },
                 "claude_4_7": {
-                    "input": estimate_bpe_tokens_for(raw_task, TokenizerProfile::Claude47),
+                    "input": estimate_bpe_tokens_for(&baseline_task, TokenizerProfile::Claude47),
                     "output": estimate_bpe_tokens_for(&compressed, TokenizerProfile::Claude47),
                 },
                 "gemini_4": {
-                    "input": estimate_bpe_tokens_for(raw_task, TokenizerProfile::Gemini4),
+                    "input": estimate_bpe_tokens_for(&baseline_task, TokenizerProfile::Gemini4),
                     "output": estimate_bpe_tokens_for(&compressed, TokenizerProfile::Gemini4),
                 },
             },
@@ -2753,10 +2836,33 @@ Q2. Which function calculates retry delay, what formula does it use, and what ca
     }
 
     #[test]
+    fn claude_copilot_profile_is_compact_gated_and_model_pure() {
+        let root = Path::new("/repo");
+        let formula = render(PromptStyle::Formula, PromptTarget::ClaudeCopilot, Some(root));
+        let prose = render(PromptStyle::Prose, PromptTarget::ClaudeCopilot, Some(root));
+        for text in [&formula, &prose] {
+            assert!(text.contains("code-context-code_context code-context-code_grep"));
+            assert!(text.contains("code-context-code_read code-context-code_files"));
+            assert!(text.contains("sed -n"));
+            assert!(text.contains("/repo"));
+            assert!(!text.to_ascii_lowercase().contains("gemini"));
+            assert!(!text.contains("{root_binding}"));
+        }
+        assert!(formula.contains("Turn-0 gate"));
+        assert!(formula.contains("1.25x"));
+        assert!(formula.contains("sleep N"));
+        assert!(formula.contains("Turn economy"));
+        assert!(estimate_bpe_tokens(&formula) < 640, "Claude block must stay compact");
+        assert!(estimate_bpe_tokens(&formula) <= estimate_bpe_tokens(&prose));
+        assert_eq!(PromptTarget::ClaudeCopilot.as_str(), "claude-copilot");
+    }
+
+    #[test]
     fn claude_md_and_cli_cache_subagents_support_all_model_surfaces() {
         let claude_formula = render(PromptStyle::Formula, PromptTarget::ClaudeMd, Some(Path::new("/repo")));
         assert!(claude_formula.contains("mcp__code-context__code_context"));
-        assert!(claude_formula.contains("tool_search_tool"));
+        assert!(claude_formula.contains("select:mcp__code-context__code_context,"));
+        assert!(!claude_formula.contains("cctxNative") && !claude_formula.contains("tool_search_tool"));
 
         let home = tempfile::tempdir().unwrap();
         let cli_defs = home.path().join(".cache/copilot/pkg/linux-x64/1.0.999/definitions");
@@ -2955,6 +3061,108 @@ Q2. Which function calculates retry delay, what formula does it use, and what ca
         assert!(
             estimate_bpe_tokens_for("123456", TokenizerProfile::Gemini4)
                 > estimate_bpe_tokens_for("123456", TokenizerProfile::O200k)
+        );
+    }
+
+    #[test]
+    fn ko_word_boundary_and_longest_first_bpe_prevent_mid_word_corruption_and_expansion() {
+        let raw = "최근 24시간 로그를 확인해서 히트율과 절감율이 더 낮아졌는지 심층 분석하고 개선계획을 세워서 알려줘. 잘 동작하는지 확인해서 보고해줘.";
+        let mut prof = crate::bpe_builder::BpeProfile {
+            schema_version: 1,
+            built_at_unix: 1,
+            platform: "linux".into(),
+            source: crate::bpe_builder::BpeSource::Copilot,
+            window_hours: 168.0,
+            tokenizer: "gemini-4".into(),
+            watermark: Default::default(),
+            stats: Default::default(),
+            calibration: Default::default(),
+            auto_policy: Default::default(),
+            merges: vec![],
+            learned_fillers: vec![],
+            learned_replacements: vec![
+                crate::bpe_builder::LearnedReplacement {
+                    from: "개선계획을 세워서".into(),
+                    to: "개선계획 ->".into(),
+                    frequency: 23,
+                    session_count: 7,
+                    tokens_saved: 2,
+                },
+                crate::bpe_builder::LearnedReplacement {
+                    from: "확인해서 보고해줘".into(),
+                    to: "확인 -> 보고".into(),
+                    frequency: 301,
+                    session_count: 72,
+                    tokens_saved: 2,
+                },
+                crate::bpe_builder::LearnedReplacement {
+                    from: "잘 동작하는지".into(),
+                    to: "동작".into(),
+                    frequency: 306,
+                    session_count: 75,
+                    tokens_saved: 4,
+                },
+            ],
+            profile_digest: None,
+        };
+        prof.learned_replacements.sort_by_key(|a| std::cmp::Reverse(a.from.len()));
+
+        let out_no_root = compress_task_prompt_with_profile(raw, None, Some(&prof));
+        assert!(
+            !out_no_root.contains("개선->"),
+            "compound Hangul word must never be split mid-word: {out_no_root}"
+        );
+        assert!(
+            out_no_root.contains("개선계획"),
+            "compound Hangul noun must stay intact: {out_no_root}"
+        );
+        assert!(
+            out_no_root.contains("확인 -> 보고"),
+            "longer learned rule must win over shorter built-in suffix: {out_no_root}"
+        );
+        assert!(
+            estimate_bpe_tokens(&out_no_root) < estimate_bpe_tokens(raw),
+            "compressed output must strictly beat raw tokens: {out_no_root}"
+        );
+
+        let root = Path::new("/repo");
+        let out_with_root = compress_task_prompt_with_profile(raw, Some(root), Some(&prof));
+        let root_baseline = format!("[root=/repo] {raw}");
+        assert!(
+            estimate_bpe_tokens(&out_with_root) < estimate_bpe_tokens(&root_baseline),
+            "root-qualified output must beat root baseline without wrapper bloat: {out_with_root}"
+        );
+        assert!(!out_with_root.contains("개선->"), "mid-word corruption with root: {out_with_root}");
+
+        // ASCII-only compressed Korean prompt with `--root` must preserve `[ko]` language tag.
+        let ascii_ko = compress_task_prompt_with_profile(
+            "git pull, 커밋 푸시 머지까지 완료해",
+            Some(root),
+            None,
+        );
+        assert!(
+            ascii_ko.contains("[ko]") || contains_hangul(&ascii_ko),
+            "Korean language signal must survive ASCII compression with root: {ascii_ko}"
+        );
+
+        // Right-boundary protection: never corrupt Korean verb conjugations or snake_case identifiers.
+        let conj = compress_task_prompt_with_profile("결과를 보고해야 한다. 모두 진행해야 한다.", None, None);
+        assert!(!conj.contains("보고야") && !conj.contains("진행야"), "verb conjugation corrupted: {conj}");
+        let ident = compress_task_prompt_with_profile("check is_represented_as in parser", None, None);
+        assert!(ident.contains("is_represented_as"), "snake_case identifier corrupted: {ident}");
+
+        // Report with `--root` compares against root-qualified baseline so real savings are non-zero.
+        let report = build_report_with_tokenizer(
+            PromptStyle::Formula,
+            PromptTarget::Instructions,
+            Some(root),
+            Some(raw),
+            TokenizerProfile::Gemini4,
+        );
+        assert!(
+            report["output_estimated_tokens"].as_u64().unwrap()
+                <= report["input_estimated_tokens"].as_u64().unwrap(),
+            "report with root must never over-report expansion: {report}"
         );
     }
 }

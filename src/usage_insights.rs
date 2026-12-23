@@ -79,6 +79,16 @@ pub struct ModelFacts {
 pub struct CacheLifecycleFacts {
     pub config_bust_turns: usize,
     pub config_bust_aic: f64,
+    pub tool_search_bust_turns: usize,
+    pub tool_search_bust_aic: f64,
+    pub volatile_prefix_updates: usize,
+    pub instruction_update_bust_turns: usize,
+    pub instruction_update_bust_aic: f64,
+    pub same_model_reapply_bust_turns: usize,
+    pub same_model_reapply_bust_aic: f64,
+    pub subagents_bpe_unpatched: bool,
+    pub instruction_savable_tokens: usize,
+    pub instruction_volatile_files: usize,
     pub ttl_5m_subagent_turns: usize,
     pub ttl_claude_5m_main_turns: usize,
     pub ttl_claude_5m_main_write_tokens: u64,
@@ -113,6 +123,30 @@ impl Advisory {
             "mid_session_config_cache_bust" => (
                 2,
                 "Avoid mid-session reasoningEffort or model switches; delegate or start a new session to preserve prompt cache.",
+            ),
+            "mid_session_tool_search_cache_bust" => (
+                1,
+                "Mid-session tool_search_tool calls mutated the declared tool schema and broke prompt cache; load deferred tools once on Turn 0-2 (<45K).",
+            ),
+            "volatile_prefix_pollution" => (
+                2,
+                "Volatile ISO timestamps or UUIDs detected in instruction.update prefix payloads; keep static instruction prefixes deterministic.",
+            ),
+            "instruction_update_cache_bust" => (
+                2,
+                "Mid-session instruction.update / deferred-tool schema mutations broke prompt cache; load deferred tools on Turn 0-2 (<50K) and keep instruction prefix stable.",
+            ),
+            "same_model_reapply_cache_bust" => (
+                2,
+                "Repeated same-model session.model_change events broke prompt cache; disable redundant model/effort re-selection hooks inside active threads.",
+            ),
+            "subagent_formula_unpatched" => (
+                4,
+                "Subagent YAML definitions are unpatched after VS Code update (Formula coverage <100%); run `python3 scripts/configure_subagents.py --style formula`.",
+            ),
+            "instruction_surface_drift" => (
+                4,
+                "Active instruction Markdown files have lossless prefix bloat or volatile timestamps/UUIDs; run `cctx prompt optimize-instructions <path>`.",
             ),
             "claude_5m_cache_write_cliff" => (
                 2,
@@ -432,10 +466,16 @@ fn advisories(
         });
     }
     for model in models.iter().filter(|m| m.turns >= MIN_MODEL_TURNS && m.cctx_calls == 0 && m.lookups > 0) {
+        let lower = model.name.to_ascii_lowercase();
+        let claude_fix = if lower.contains("claude") || lower.contains("sonnet") || lower.contains("opus") {
+            " Claude fix: run `python3 scripts/install_claude_profile.py` (installs the `cctx prompt --target claude-copilot` Turn-0 tool-load gate + shell-swap profile)."
+        } else {
+            ""
+        };
         out.push(Advisory {
             code: "model_without_cctx",
             message: format!(
-                "{} ran {} turns with {} built-in source lookups and 0 CCTX calls: if its sessions do find the tools via tool_search, this is instruction drift toward view/rg, otherwise check tool exposure and instruction loading.",
+                "{} ran {} turns with {} built-in source lookups and 0 CCTX calls: if its sessions do find the tools via tool_search, this is instruction drift toward view/rg, otherwise check tool exposure and instruction loading.{claude_fix}",
                 model.name, model.turns, model.lookups
             ),
         });
@@ -697,14 +737,17 @@ fn advisories(
             ),
         });
     }
+    let is_cctx_read = |tool: &str| {
+        tool.ends_with("code_read") || tool.ends_with("NativeRead") || tool.ends_with("codeRead")
+    };
+    let is_cctx_context = |tool: &str| {
+        tool.ends_with("code_context")
+            || tool.ends_with("NativeContext")
+            || tool.ends_with("codeContext")
+    };
     let read_calls = calls
         .iter()
-        .filter(|c| {
-            matches!(
-                c.tool.as_str(),
-                "cctxNativeRead" | "code-context-code_read" | "code_read" | "code-context-native_codeRead"
-            )
-        })
+        .filter(|c| is_cctx_read(c.tool.as_str()))
         .count();
     let seq_slices = calls.iter().filter(|c| c.sequential_slice).count();
     let read_denom = read_calls.max(seq_slices);
@@ -719,16 +762,7 @@ fn advisories(
     }
     let context_calls = calls
         .iter()
-        .filter(|c| {
-            matches!(
-                c.tool.as_str(),
-                "cctxNativeContext"
-                    | "code-context-code_context"
-                    | "code_context"
-                    | "code-context-native_codeContext"
-                    | "mcp__code-context__code_context"
-            )
-        })
+        .filter(|c| is_cctx_context(c.tool.as_str()))
         .count();
     if cctx_total >= 25 && context_calls * 20 < cctx_total {
         out.push(Advisory {
@@ -743,17 +777,7 @@ fn advisories(
             if stat.cctx >= 25 {
                 let ws_ctx = calls
                     .iter()
-                    .filter(|c| {
-                        &c.workspace == workspace
-                            && matches!(
-                                c.tool.as_str(),
-                                "cctxNativeContext"
-                                    | "code-context-code_context"
-                                    | "code_context"
-                                    | "code-context-native_codeContext"
-                                    | "mcp__code-context__code_context"
-                            )
-                    })
+                    .filter(|c| &c.workspace == workspace && is_cctx_context(c.tool.as_str()))
                     .count();
                 if ws_ctx * 20 < stat.cctx {
                     out.push(Advisory {
@@ -791,6 +815,64 @@ fn advisories(
                 lifecycle.config_bust_turns,
                 lifecycle.config_bust_aic,
                 lifecycle.config_bust_aic * 0.001,
+            ),
+        });
+    }
+    if lifecycle.tool_search_bust_turns >= 2 {
+        out.push(Advisory {
+            code: "mid_session_tool_search_cache_bust",
+            message: format!(
+                "{} large-context turns dropped prompt cache (<50% hit) immediately after mid-session `tool_search_tool` schema expansion (+~{:.1} AIC / ${:.2}): load all needed deferred tools once on Turn 0-2 (<45K) and avoid mid-session tool_search calls.",
+                lifecycle.tool_search_bust_turns,
+                lifecycle.tool_search_bust_aic,
+                lifecycle.tool_search_bust_aic * 0.001,
+            ),
+        });
+    }
+    if lifecycle.volatile_prefix_updates >= 2 {
+        out.push(Advisory {
+            code: "volatile_prefix_pollution",
+            message: format!(
+                "{} `instruction.update` payloads contained volatile ISO timestamps or UUIDs (via `prompt_cache_plan`): strip dynamic timestamps/IDs from persistent instruction updates to protect prompt cache stability.",
+                lifecycle.volatile_prefix_updates,
+            ),
+        });
+    }
+    if lifecycle.same_model_reapply_bust_turns >= 2 {
+        out.push(Advisory {
+            code: "same_model_reapply_cache_bust",
+            message: format!(
+                "{} large-context turns dropped prompt cache (<50% hit) right after a redundant same-model `session.model_change` event (+~{:.1} AIC / ${:.2}): prevent client/automation loops from re-applying the active model or effort mid-thread.",
+                lifecycle.same_model_reapply_bust_turns,
+                lifecycle.same_model_reapply_bust_aic,
+                lifecycle.same_model_reapply_bust_aic * 0.001,
+            ),
+        });
+    }
+    if lifecycle.instruction_update_bust_turns >= 2 {
+        out.push(Advisory {
+            code: "instruction_update_cache_bust",
+            message: format!(
+                "{} mid/large-context turns (>=30K tok, <70% hit) dropped prompt cache immediately after mid-session `instruction.update` / deferred-tool schema changes (+~{:.1} AIC / ${:.2}): load deferred tools on Turn 0-2 (<45K) and avoid mutating the system prefix mid-session.",
+                lifecycle.instruction_update_bust_turns,
+                lifecycle.instruction_update_bust_aic,
+                lifecycle.instruction_update_bust_aic * 0.001,
+            ),
+        });
+    }
+    if lifecycle.subagents_bpe_unpatched {
+        out.push(Advisory {
+            code: "subagent_formula_unpatched",
+            message: "Subagent YAML definitions are unpatched (Formula coverage <100%, likely reset by a VS Code server upgrade): run `python3 scripts/configure_subagents.py --style formula` to restore subagent CCTX adoption and token savings.".into(),
+        });
+    }
+    if lifecycle.instruction_savable_tokens >= 150 || lifecycle.instruction_volatile_files > 0 {
+        out.push(Advisory {
+            code: "instruction_surface_drift",
+            message: format!(
+                "Active instruction files have ~{} lossless savable tokens/turn ({} file(s) with volatile timestamps/UUIDs): run `cctx prompt optimize-instructions <path>` to trim standing prefix bloat and keep prompt cache stable.",
+                lifecycle.instruction_savable_tokens,
+                lifecycle.instruction_volatile_files,
             ),
         });
     }
@@ -1350,5 +1432,47 @@ mod tests {
             .advisories
             .iter()
             .any(|a| a.code == "async_notification_cache_break" && a.message.contains("8/40")));
+    }
+
+    #[test]
+    fn instruction_update_same_model_and_subagent_unpatched_advisories_fire() {
+        let lifecycle = CacheLifecycleFacts {
+            tool_search_bust_turns: 5,
+            tool_search_bust_aic: 120.0,
+            volatile_prefix_updates: 3,
+            instruction_update_bust_turns: 4,
+            instruction_update_bust_aic: 85.0,
+            same_model_reapply_bust_turns: 3,
+            same_model_reapply_bust_aic: 62.5,
+            subagents_bpe_unpatched: true,
+            instruction_savable_tokens: 210,
+            instruction_volatile_files: 1,
+            ..CacheLifecycleFacts::default()
+        };
+        let insights = analyze_with_lifecycle(&[], &[], &[], 0, 0, &lifecycle);
+        assert!(insights
+            .advisories
+            .iter()
+            .any(|a| a.code == "mid_session_tool_search_cache_bust" && a.message.contains("120.0 AIC")));
+        assert!(insights
+            .advisories
+            .iter()
+            .any(|a| a.code == "volatile_prefix_pollution" && a.message.contains("3 `instruction.update`")));
+        assert!(insights
+            .advisories
+            .iter()
+            .any(|a| a.code == "instruction_update_cache_bust" && a.message.contains("85.0 AIC")));
+        assert!(insights
+            .advisories
+            .iter()
+            .any(|a| a.code == "same_model_reapply_cache_bust" && a.message.contains("62.5 AIC")));
+        assert!(insights
+            .advisories
+            .iter()
+            .any(|a| a.code == "subagent_formula_unpatched" && a.message.contains("configure_subagents.py")));
+        assert!(insights
+            .advisories
+            .iter()
+            .any(|a| a.code == "instruction_surface_drift" && a.message.contains("210 lossless")));
     }
 }

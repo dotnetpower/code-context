@@ -83,6 +83,10 @@ git clone https://github.com/dotnetpower/code-context.git && cd code-context && 
 
 No proposed API flags are needed. Marketplace and GitHub VSIX use the same extension identity.
 
+**Google Antigravity:** install the [Antigravity plugin](antigravity-plugin/README.md) to reuse the backend through MCP, with eager core tools and a retrieval rule. No VS Code extension is required.
+
+**Claude Code:** install the [Claude Code plugin](claude-plugin/README.md) (`scripts/install-claude-plugin.sh`) for the MCP server plus fail-open hooks that guard wasteful `Read`/Bash lookups, auto-outline wide reads, and checkpoint long sessions.
+
 ## Learn more
 
 [Website & docs](https://dotnetpower.github.io/code-context/) · [Setup and troubleshooting](vscode-extension/docs/SETUP.md) · [CLI, MCP, `pctx` & `journal` reference](docs/REFERENCE.md) · [Benchmarks & cost analysis](docs/BENCHMARKS.md) · [Architecture](DESIGN.md) · [Packaging and publishing](vscode-extension/docs/PUBLISHING.md) · [Releases](https://github.com/dotnetpower/code-context/releases) · [Issues](https://github.com/dotnetpower/code-context/issues) · [MIT license](LICENSE)

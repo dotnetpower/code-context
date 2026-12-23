@@ -85,12 +85,33 @@ pub fn elide_license_header(lines: &[String]) -> Vec<String> {
     let mut saw_license_kw = false;
     for (idx, line) in lines.iter().enumerate().take(40) {
         let t = line.trim();
+        // Never consume shebangs (`#!`) or Rust doc comments (`//!`, `///`).
+        if t.starts_with("#!") || t.starts_with("//!") || t.starts_with("///") {
+            break;
+        }
+        if t.is_empty() {
+            if saw_license_kw {
+                break;
+            }
+            header_end = idx + 1;
+            continue;
+        }
+        let is_hash_comment = t.starts_with('#')
+            && !t.starts_with("#[")
+            && ![
+                "#include", "#define", "#pragma", "#if", "#ifdef", "#ifndef", "#elif", "#else",
+                "#endif", "#undef", "#error",
+            ]
+            .iter()
+            .any(|kw| {
+                t.strip_prefix(kw)
+                    .is_some_and(|rest| rest.is_empty() || !rest.as_bytes()[0].is_ascii_alphanumeric())
+            });
         let is_comment = t.starts_with("//")
-            || t.starts_with('#')
+            || is_hash_comment
             || t.starts_with("/*")
             || t.starts_with('*')
-            || t.starts_with("*/")
-            || t.is_empty();
+            || t.starts_with("*/");
         if !is_comment {
             break;
         }

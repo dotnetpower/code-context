@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "cctx": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/mcp.mjs"],
+      "env": {
+        "CCTX_CLIENT_PROFILE": "antigravity",
+        "CCTX_PLUGIN_VERSION": "0.5.4"
+      },
+      "tools": {
+        "code_context": {"eager": true},
+        "code_read": {"eager": true},
+        "code_files": {"eager": true}
+      }
+    }
+  }
+}

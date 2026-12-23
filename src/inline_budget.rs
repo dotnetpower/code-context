@@ -13,6 +13,15 @@ pub const INLINE_BUDGET: usize = 7_400;
 /// Reserves 1 byte (`INLINE_BUDGET - 1`) so MCP can append a trailing newline before `CCTX_TRACE`.
 pub const TARGET_BUDGET: usize = INLINE_BUDGET - 1;
 
+/// Upper bound for large-context MCP clients (e.g. Antigravity) that explicitly request a wider inline budget.
+pub const MAX_CLIENT_INLINE_BUDGET: usize = 24_576;
+
+/// Default JSON inline budget for Antigravity sessions (`12,800 B` raw JSON):
+/// `antigravity-plugin/scripts/format.mjs` compacts JSON into plain text (-20..35% smaller)
+/// and enforces a hard `9,600 B` wire ceiling safely below Antigravity's `10,240 B` offload wall,
+/// preventing premature JSON truncation while keeping host offloads at zero.
+pub const ANTIGRAVITY_INLINE_BUDGET: usize = 12_800;
+
 const NOTICE: &str = "inline budget (<8KiB): tail omitted; narrow paths/glob/limit or use next_ranges.";
 
 /// Zero-allocation byte counter implementing `fmt::Write` for float formatting lengths.
@@ -174,11 +183,11 @@ fn trim_snippets(data: &mut Value, excess: usize) -> usize {
         if let Some(lines) = last.get_mut("lines").and_then(Value::as_array_mut) {
             let mut need = excess - removed;
             while need > 0 && lines.len() > 1 {
-                // Never pop an interior elision marker; stop tail trimming before it so line numbers stay exact.
+                // Never pop an interior elision or run-collapse marker; stop tail trimming before it so line numbers stay exact.
                 if lines
                     .last()
                     .and_then(Value::as_str)
-                    .is_some_and(|s| s.starts_with("... ["))
+                    .is_some_and(|s| s.starts_with("... [") || (s.ends_with(']') && s.contains("  [x")))
                 {
                     break;
                 }
@@ -275,7 +284,7 @@ fn paged_from_snippets(snippets: Vec<Value>, root: Option<&str>) -> Value {
     Value::Object(object)
 }
 
-fn trim_status_value(data: &mut Value) -> bool {
+fn trim_status_value(data: &mut Value, budget: usize) -> bool {
     let Some(obj) = data.as_object_mut() else {
         return false;
     };
@@ -302,14 +311,14 @@ fn trim_status_value(data: &mut Value) -> bool {
             }
         }
     }
-    if json_value_len(data) > TARGET_BUDGET {
+    if json_value_len(data) > budget {
         for heavy in ["performance", "recent_requests", "recent_clients", "recent_background"] {
             let removed = data
                 .as_object_mut()
                 .is_some_and(|obj| obj.remove(heavy).is_some());
             if removed {
                 changed = true;
-                if json_value_len(data) <= TARGET_BUDGET {
+                if json_value_len(data) <= budget {
                     break;
                 }
             }
@@ -318,7 +327,7 @@ fn trim_status_value(data: &mut Value) -> bool {
     changed
 }
 
-fn trim_workspaces_value(data: &mut Value) -> bool {
+fn trim_workspaces_value(data: &mut Value, budget: usize) -> bool {
     let mut changed = false;
     if let Some(arr) = data.as_array_mut() {
         for item in arr.iter_mut() {
@@ -344,9 +353,9 @@ fn trim_workspaces_value(data: &mut Value) -> bool {
         } else {
             2 + (arr.len() - 1) + arr.iter().map(json_value_len).sum::<usize>()
         };
-        if total_len > TARGET_BUDGET {
+        if total_len > budget {
             let total = arr.len();
-            let cap = TARGET_BUDGET.saturating_sub(140);
+            let cap = budget.saturating_sub(140);
             while arr.len() > 1 && total_len > cap {
                 if let Some(popped) = arr.pop() {
                     total_len = total_len.saturating_sub(json_value_len(&popped) + 1);
@@ -396,18 +405,55 @@ pub(crate) fn fit_inline_value_owned(
     root: Option<&str>,
     parsed: Value,
 ) -> std::result::Result<String, Value> {
+    fit_inline_value_owned_with_budget(name, root, parsed, TARGET_BUDGET)
+}
+
+/// Trims an already-parsed `Value` in-place to fit a caller-selected `budget` (clamped to `2400..=MAX_CLIENT_INLINE_BUDGET`).
+pub(crate) fn fit_inline_value_owned_with_budget(
+    name: &str,
+    root: Option<&str>,
+    parsed: Value,
+    budget: usize,
+) -> std::result::Result<String, Value> {
     if !is_inline_managed_tool(name) {
         return Err(parsed);
     }
+    let effective_budget = budget.clamp(2_400, MAX_CLIENT_INLINE_BUDGET);
     let initial_len = json_value_len(&parsed);
-    if initial_len <= TARGET_BUDGET {
+    if initial_len <= effective_budget {
         return serde_json::to_string(&parsed).map_err(|_| parsed);
     }
+    let notice_text: std::borrow::Cow<'static, str> = if effective_budget <= TARGET_BUDGET {
+        std::borrow::Cow::Borrowed(NOTICE)
+    } else {
+        std::borrow::Cow::Owned(format!(
+            "inline budget (<{}KiB): tail omitted; narrow paths/glob/limit or use next_ranges.",
+            effective_budget.div_ceil(1024)
+        ))
+    };
+    let merge_inline_notice = |object: &mut serde_json::Map<String, Value>| {
+        match object
+            .get("inline_notice")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        {
+            Some(existing) if existing.contains(notice_text.as_ref()) => {}
+            Some(existing) => {
+                object.insert(
+                    "inline_notice".into(),
+                    json!(format!("{existing} | {notice_text}")),
+                );
+            }
+            None => {
+                object.insert("inline_notice".into(), json!(notice_text.as_ref()));
+            }
+        }
+    };
     if name == "code_status" {
         let mut value = parsed;
-        if trim_status_value(&mut value) {
+        if trim_status_value(&mut value, effective_budget) {
             if let Some(object) = value.as_object_mut() {
-                object.insert("inline_notice".into(), json!(NOTICE));
+                merge_inline_notice(object);
             }
             return serde_json::to_string(&value).map_err(|_| value);
         }
@@ -415,7 +461,7 @@ pub(crate) fn fit_inline_value_owned(
     }
     if name == "code_workspaces" {
         let mut value = parsed;
-        if trim_workspaces_value(&mut value) {
+        if trim_workspaces_value(&mut value, effective_budget) {
             return serde_json::to_string(&value).map_err(|_| value);
         }
         return Err(value);
@@ -425,7 +471,7 @@ pub(crate) fn fit_inline_value_owned(
         Value::Object(_) => parsed,
         other => return Err(other),
     };
-    let mut need = json_value_len(&value).saturating_sub(TARGET_BUDGET) + NOTICE.len() + 96;
+    let mut need = json_value_len(&value).saturating_sub(effective_budget) + NOTICE.len() + 96;
     let mut trimmed_any = false;
     for _ in 0..5 {
         let left = trim_value(name, &mut value, need);
@@ -434,13 +480,13 @@ pub(crate) fn fit_inline_value_owned(
         }
         trimmed_any = true;
         if let Some(object) = value.as_object_mut() {
-            object.insert("inline_notice".into(), json!(NOTICE));
+            merge_inline_notice(object);
         }
         let current_len = json_value_len(&value);
-        if current_len <= TARGET_BUDGET {
+        if current_len <= effective_budget {
             break;
         }
-        need = current_len - TARGET_BUDGET + 16;
+        need = current_len - effective_budget + 16;
     }
     if !trimmed_any {
         return Err(value);

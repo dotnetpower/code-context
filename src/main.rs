@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use code_context::bpe_builder::{BpeBuildConfig, BpeSource};
 use code_context::context::{ContextRequest, ReadRange};
 use code_context::engine::{Backend, Engine};
+use code_context::hook::HookEvent;
 use code_context::journal::JournalCommand;
 use code_context::policy::MemoryPolicy;
 use code_context::probe::ProbeCommand;
@@ -94,6 +95,11 @@ enum Action {
     Journal {
         #[command(subcommand)]
         command: Box<JournalCommand>,
+    },
+    /// Fast native lifecycle hook handler for Antigravity and Claude Code (`session-start`, `pre-invocation`/`user-prompt-submit`, `pre-tool-use`).
+    Hook {
+        #[command(subcommand)]
+        event: HookEvent,
     },
     Usage {
         #[arg(long, default_value_t = 24.0)]
@@ -242,6 +248,12 @@ fn run() -> Result<()> {
         Action::Probe { command } => return write_probe_output(command),
         Action::Journal { command } => {
             let output = code_context::journal::run(&args.root, command)?;
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(output.as_bytes())?;
+            return stdout.write_all(b"\n").map_err(Into::into);
+        }
+        Action::Hook { event } => {
+            let output = code_context::hook::run(event);
             let mut stdout = io::stdout().lock();
             stdout.write_all(output.as_bytes())?;
             return stdout.write_all(b"\n").map_err(Into::into);
@@ -1018,6 +1030,7 @@ fn run_prompt_subcommand(sub: &PromptSubcommand) -> Result<()> {
                     "optimized_tokens": report.optimized_tokens,
                     "duplicate_lines_removed": report.duplicate_lines_removed,
                     "bpe_replacements_applied": report.bpe_replacements_applied,
+                    "volatile_prefix_detected": report.volatile_prefix_detected,
                     "saved_pct": report.saved_pct,
                 }));
             }

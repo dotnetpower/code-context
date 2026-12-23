@@ -2,11 +2,57 @@ import type { JsonValue } from './types.js';
 
 const MAX_INLINE_CHARS = 7_400;
 
-function utf8Bytes(text: string): number {
+export function estimateNativeSessionFillRatio(deliveredBytes: number, toolCalls: number): number {
+  const safeBytes = Number.isFinite(deliveredBytes) && deliveredBytes > 0 ? deliveredBytes : 0;
+  const safeCalls = Number.isFinite(toolCalls) && toolCalls > 0 ? Math.floor(toolCalls) : 0;
+  const sourceTokens = Math.floor(safeBytes / 4);
+  const estTokens = safeCalls === 0 ? sourceTokens : 16_000 + sourceTokens + safeCalls * 1_500;
+  return Math.min(1, Math.max(0, estTokens / 180_000));
+}
+
+export function dynamicNativeInlineBudget(deliveredBytes: number, toolCalls: number): number {
+  const fill = estimateNativeSessionFillRatio(deliveredBytes, toolCalls);
+  if (fill >= 0.85) {
+    return 3_600;
+  }
+  if (fill >= 0.65) {
+    return 5_400;
+  }
+  return MAX_INLINE_CHARS;
+}
+
+export function buildNativeSessionBudgetNudge(
+  deliveredBytes: number,
+  toolCalls: number,
+  lastNudgeCall: number,
+): string | undefined {
+  const fill = estimateNativeSessionFillRatio(deliveredBytes, toolCalls);
+  if (fill < 0.78 && toolCalls < 45) {
+    return undefined;
+  }
+  if (lastNudgeCall > 0 && toolCalls - lastNudgeCall < 25) {
+    return undefined;
+  }
+  return `SESSION_BUDGET: fill~${Math.round(fill * 100)}%, calls=${toolCalls} — consider \`cctx journal record\` + compact before 200K cliff`;
+}
+
+export function utf8ByteLength(text: string): number {
   return Buffer.byteLength(text, 'utf8');
 }
 
-export function formatToolResult(operation: string, value: JsonValue): string {
+function utf8Bytes(text: string): number {
+  return utf8ByteLength(text);
+}
+
+export function formatToolResult(
+  operation: string,
+  value: JsonValue,
+  maxInlineChars = MAX_INLINE_CHARS,
+): string {
+  const inlineBudget = Math.min(
+    MAX_INLINE_CHARS,
+    Math.max(2_400, Number.isFinite(maxInlineChars) ? Math.floor(maxInlineChars) : MAX_INLINE_CHARS),
+  );
   switch (operation) {
     case 'code_files': {
       const result = recordValue(value, 'file result');
@@ -23,7 +69,7 @@ export function formatToolResult(operation: string, value: JsonValue): string {
       let used = 64 + (freshnessLine ? utf8Bytes(freshnessLine) + 1 : 0);
       for (const p of paths) {
         const pBytes = utf8Bytes(p);
-        if (kept.length > 0 && used + pBytes + 1 > MAX_INLINE_CHARS - 120) {
+        if (kept.length > 0 && used + pBytes + 1 > inlineBudget - 120) {
           truncated = true;
           break;
         }
@@ -44,19 +90,19 @@ export function formatToolResult(operation: string, value: JsonValue): string {
     }
 
     case 'code_grep':
-      return formatSearch(value);
+      return formatSearch(value, true, inlineBudget);
     case 'code_context':
-      return formatContext(value);
+      return formatContext(value, inlineBudget);
     case 'code_read':
       if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
         const result=recordValue(value,'read page');
         const header = `page=true complete=${booleanValue(result.complete,'complete')}\n`
           + `${stringValue(result.notice,'page notice')}\n`;
         const footer = `\nnext_ranges=${JSON.stringify(arrayValue(result.next_ranges,'next ranges'))}`;
-        const budget = Math.max(1_500, MAX_INLINE_CHARS - utf8Bytes(header) - utf8Bytes(footer));
+        const budget = Math.max(1_500, inlineBudget - utf8Bytes(header) - utf8Bytes(footer));
         return `${header}${formatSnippets(requiredValue(result,'snippets','read page'), budget)}${footer}`;
       }
-      return formatSnippets(value, MAX_INLINE_CHARS);
+      return formatSnippets(value, inlineBudget);
     case 'code_status':
       return formatCompactStatusJson(value);
     case 'code_workspaces':
@@ -326,15 +372,16 @@ function formatSearch(value: JsonValue, includeFreshness = true, maxChars = MAX_
   return lines.join('\n');
 }
 
-function formatContext(value: JsonValue): string {
+function formatContext(value: JsonValue, maxChars = MAX_INLINE_CHARS): string {
   const context = recordValue(value, 'context result');
   const searchVal = requiredValue(context, 'search', 'context result');
   const searchRec = recordValue(searchVal, 'search result');
   const total = integerValue(searchRec.total_matches, 'total_matches');
-  const search = formatSearch(searchVal, context.freshness === undefined, 2_400);
+  const searchCap = Math.min(2_400, Math.max(1_000, Math.floor(maxChars * 0.35)));
+  const search = formatSearch(searchVal, context.freshness === undefined, searchCap);
   const freshLine = context.freshness === undefined ? undefined : formatFreshness(context.freshness, total === 0);
   const notice = freshLine === undefined ? '' : `\n${freshLine}`;
-  const snippetBudget = Math.max(1_500, MAX_INLINE_CHARS - utf8Bytes(search) - utf8Bytes(notice) - 2);
+  const snippetBudget = Math.max(1_500, maxChars - utf8Bytes(search) - utf8Bytes(notice) - 2);
   const snippets = formatSnippets(requiredValue(context, 'snippets', 'context result'), snippetBudget);
   return `${search}${notice}\n\n${snippets}`;
 }
@@ -424,22 +471,22 @@ function formatSnippets(value: JsonValue, maxChars = MAX_INLINE_CHARS): string {
       const ovEnd = Number(overlapMatch[2]);
       const ovLen = ovEnd - ovStart + 1;
       const totalLen = item.rawLines.length;
-      if (ovStart === item.start && ovEnd === item.end && totalLen >= 12) {
-        const keep = totalLen >= 30 ? 4 : 3;
+      if (ovStart === item.start && ovEnd === item.end && totalLen >= 6) {
+        const keep = totalLen >= 30 ? 4 : totalLen >= 12 ? 3 : 2;
         if (totalLen > keep * 2) {
           elideStart = keep;
           elideEnd = totalLen - keep - 1;
           elideMarker = `... [${totalLen - keep * 2} unchanged lines (${item.start + keep}..${item.end - keep}) omitted on exact duplicate read; sha256=${displaySha} unchanged — reuse context] ...`;
         }
       } else if (
-        (ovLen >= 20 || (ovLen >= 16 && ovLen * 3 >= totalLen * 2)) &&
+        ovLen >= 8 &&
         ovStart >= item.start &&
         ovEnd <= item.end &&
         totalLen === item.end - item.start + 1
       ) {
         const cutStart = ovStart - item.start + 2;
         const cutEnd = ovEnd - item.start - 2;
-        if (cutEnd < totalLen && cutEnd >= cutStart && cutEnd - cutStart + 1 >= 12) {
+        if (cutEnd < totalLen && cutEnd >= cutStart && cutEnd - cutStart + 1 >= 4) {
           const omitted = cutEnd - cutStart + 1;
           elideStart = cutStart;
           elideEnd = cutEnd;

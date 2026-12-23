@@ -1,0 +1,14 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "code-context",
+  "version": "0.1.0",
+  "description": "Fast local source search, bounded reads, and token-saving tool guards for Claude Code, backed by the shared Code Context (cctx) Rust daemon.",
+  "author": {
+    "name": "dotnetpower",
+    "url": "https://github.com/dotnetpower"
+  },
+  "homepage": "https://github.com/dotnetpower/code-context/tree/main/claude-plugin",
+  "repository": "https://github.com/dotnetpower/code-context",
+  "license": "MIT",
+  "keywords": ["code", "search", "context", "tokens", "mcp", "hooks"]
+}

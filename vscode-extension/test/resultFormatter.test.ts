@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  buildNativeSessionBudgetNudge,
+  dynamicNativeInlineBudget,
   formatToolResult,
   parseWorkspacesProbeCount,
   validateDaemonStatus,
@@ -408,4 +410,48 @@ void test('workspace compaction preserves all roots when slimming fits and probe
     () => parseWorkspacesProbeCount({ workspaces: [{ root: '/a' }, { root: '/b' }], total_workspaces: 1 }),
     /workspace probe/i,
   );
+});
+
+void test('dynamic native inline budget tightens before 200K cliff and elides small/partial overlaps', () => {
+  assert.equal(dynamicNativeInlineBudget(80_000, 20), 7_400);
+  assert.equal(dynamicNativeInlineBudget(180_000, 48), 5_400);
+  assert.equal(dynamicNativeInlineBudget(250_000, 65), 3_600);
+  assert.equal(buildNativeSessionBudgetNudge(40_000, 10, 0), undefined);
+  const nudge = buildNativeSessionBudgetNudge(180_000, 48, 0);
+  assert.ok(nudge && nudge.includes('SESSION_BUDGET:'), `expected nudge, got ${nudge}`);
+  assert.equal(buildNativeSessionBudgetNudge(180_000, 55, 48), undefined);
+
+  const fullSha = 'abcdef0123456789'.repeat(4);
+  const smallDup = formatToolResult('code_read', [
+    {
+      path: 'src/small.rs',
+      start: 1,
+      end: 8,
+      sha256: fullSha,
+      notice: 'OVERLAP_READ: lines 1..8 already read in 1..8 (sha256 unchanged); reuse context',
+      lines: Array.from({ length: 8 }, (_, i) => `s_${i + 1}`),
+    },
+  ]);
+  assert.match(smallDup, /4 unchanged lines \(3\.\.6\) omitted on exact duplicate read/);
+
+  const smallPartial = formatToolResult('code_read', [
+    {
+      path: 'src/part.rs',
+      start: 1,
+      end: 24,
+      sha256: fullSha,
+      notice: 'OVERLAP_READ: lines 1..10 already read in 1..10 (sha256 unchanged); reuse context',
+      lines: Array.from({ length: 24 }, (_, i) => `p_${i + 1}`),
+    },
+  ]);
+  assert.match(smallPartial, /6 unchanged lines \(3\.\.8\) already read/);
+
+  const longLines = Array.from({ length: 90 }, (_, i) => `fn line_${i + 1}() { let v = "${'x'.repeat(55)}"; }`);
+  const tightOut = formatToolResult(
+    'code_read',
+    [{ path: 'src/tight.rs', start: 1, end: 90, sha256: fullSha, lines: longLines }],
+    3_600,
+  );
+  assert.ok(Buffer.byteLength(tightOut, 'utf8') <= 3_800, `tightOut bytes=${Buffer.byteLength(tightOut, 'utf8')}`);
+  assert.match(tightOut, /next_ranges=/);
 });

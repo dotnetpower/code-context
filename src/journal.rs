@@ -106,9 +106,9 @@ pub struct RecordArgs {
     /// Entry category
     #[arg(long, short = 'k', value_enum, default_value_t = JournalKind::Decision)]
     pub kind: JournalKind,
-    /// Concise 1-line summary
+    /// Concise 1-line summary (omit for an automatic git checkpoint: branch + changed files)
     #[arg(long, short = 's')]
-    pub summary: String,
+    pub summary: Option<String>,
     /// Optional extended rationale, error trace, or verification output (`<= 4 KiB`)
     #[arg(long, short = 'd')]
     pub detail: Option<String>,
@@ -808,16 +808,64 @@ pub fn run(root: &Path, cmd: &JournalCommand) -> Result<String> {
     }
 }
 
+/// Summary + files for a bare `journal record` (checkpoint prompts used to omit `--summary`,
+/// which made clap exit 2 and silently lose the snapshot). Never fails: no git => plain label.
+fn auto_checkpoint(root: &Path) -> (String, Vec<String>) {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let Some(status) = git(&["status", "--porcelain=v1", "--untracked-files=normal"]) else {
+        return ("Checkpoint (auto; no git state)".to_owned(), Vec::new());
+    };
+    // `symbolic-ref` also names unborn branches; detached HEAD falls back to the short hash.
+    let branch = git(&["symbolic-ref", "--short", "-q", "HEAD"])
+        .or_else(|| git(&["rev-parse", "--short", "HEAD"]).map(|h| format!("detached@{}", h.trim())))
+        .map(|b| b.trim().to_owned())
+        .filter(|b| !b.is_empty())
+        .unwrap_or_else(|| "detached".to_owned());
+    let changed: Vec<String> = status
+        .lines()
+        .filter_map(|line| line.get(3..))
+        .map(|path| path.rsplit(" -> ").next().unwrap_or(path).trim_matches('"').to_owned())
+        .collect();
+    let summary = if changed.is_empty() {
+        format!("Checkpoint (auto): {branch}, clean tree")
+    } else {
+        format!("Checkpoint (auto): {branch}, {} changed file(s) uncommitted", changed.len())
+    };
+    (summary, changed.into_iter().take(16).collect())
+}
+
 fn run_record(root: &Path, args: &RecordArgs) -> Result<String> {
     let session_id = resolve_session_id(args.session.as_deref());
+    let explicit = args.summary.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (summary, files) = match explicit {
+        Some(summary) => (summary.to_owned(), args.files.clone()),
+        None => {
+            let (summary, mut auto_files) = auto_checkpoint(root);
+            if !args.files.is_empty() {
+                auto_files = args.files.clone();
+            }
+            (summary, auto_files)
+        }
+    };
     let entry = with_locked_store(root, true, |_, store, _| {
         append_entry_to_store(
             store,
             EntryDraft {
                 kind: args.kind,
-                summary: &args.summary,
+                summary: &summary,
                 detail: args.detail.as_deref(),
-                files: &args.files,
+                files: &files,
                 tags: &args.tags,
                 session_id: &session_id,
                 pinned: args.pin,
@@ -1583,6 +1631,35 @@ fn run_hook_config(root: &Path, agent: HookAgent, output: Option<&Path>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_record_parses_and_auto_checkpoints_git_state() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: JournalCommand,
+        }
+        // `journal record` with no flags (what checkpoint prompts suggested) must not exit 2.
+        let cli = Cli::try_parse_from(["journal", "record"]).expect("bare record parses");
+        assert!(matches!(cli.cmd, JournalCommand::Record(RecordArgs { summary: None, .. })));
+
+        let plain = tempfile::tempdir().unwrap();
+        let (summary, files) = auto_checkpoint(plain.path());
+        assert!(summary.starts_with("Checkpoint (auto"), "{summary}");
+        assert!(files.is_empty());
+
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git").arg("-C").arg(repo.path()).args(args).output()
+        };
+        if git(&["init", "-q", "-b", "main"]).is_ok_and(|o| o.status.success()) {
+            std::fs::write(repo.path().join("a.rs"), "fn a() {}\n").unwrap();
+            let (summary, files) = auto_checkpoint(repo.path());
+            assert_eq!(summary, "Checkpoint (auto): main, 1 changed file(s) uncommitted");
+            assert_eq!(files, vec!["a.rs".to_string()]);
+        }
+    }
 
     #[test]
     fn state_block_respects_strict_2048b_budget_and_includes_recall() {

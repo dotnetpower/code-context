@@ -876,13 +876,239 @@ mod io_tests {
             v3[0]["notice"]
         );
     }
+
+    #[test]
+    fn multi_range_and_dynamic_budget_do_not_record_undelivered_lines_as_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let long_line = "let payload_line = \"value_with_escapes_and_padding_0123456789\";";
+        let file_a: String = (1..=120)
+            .map(|i| format!("fn a_{i:03}() {{ {long_line} }} // #{i}\n"))
+            .collect();
+        let file_b: String = (1..=80)
+            .map(|i| format!("fn b_{i:03}() {{ {long_line} }} // #{i}\n"))
+            .collect();
+        std::fs::write(dir.path().join("a.rs"), &file_a).unwrap();
+        std::fs::write(dir.path().join("b.rs"), &file_b).unwrap();
+        let spec = Spec {
+            root: dir.path().into(),
+            scopes: vec![".".into()],
+            globs: vec!["*.rs".into()],
+            excludes: vec![],
+            default_excludes: true,
+            prewarm: false,
+            policy: crate::policy::MemoryPolicy::default(),
+            allow_worktrees: false,
+            managed_parent: None,
+        };
+        let mut watched = Watched::new(spec).unwrap();
+        watched.set_caller_id(777);
+        watched.set_inline_budget(Some(3_600));
+
+        // Call 1: multi-range batch whose snippet 0 alone exceeds 3_600B dynamic budget
+        // and snippet 1 would be deferred to `next_ranges`.
+        let mut batch_args = json!({
+            "ranges": [
+                {"path": "a.rs", "start": 1, "end": 100},
+                {"path": "b.rs", "start": 1, "end": 60}
+            ]
+        });
+        let _ = watched
+            .call_raw_json("code_read", &mut batch_args, true, None)
+            .unwrap()
+            .unwrap();
+
+        // Call 2: follow-up on tail lines of a.rs (70..100) that could be trimmed at 3_600B
+        // must NOT trigger OVERLAP_READ.
+        let mut tail_args = json!({
+            "ranges": [{"path": "a.rs", "start": 70, "end": 100}]
+        });
+        let tail_raw = watched
+            .call_raw_json("code_read", &mut tail_args, true, None)
+            .unwrap()
+            .unwrap();
+        let tail_val: Value = serde_json::from_str(tail_raw.get()).unwrap();
+        assert!(
+            !tail_val[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("OVERLAP_READ:")),
+            "undelivered tail lines 70..100 must not emit OVERLAP_READ: {tail_val}"
+        );
+
+        // Call 3: follow-up on b.rs (snippet 1 deferred to next_ranges) must NOT emit OVERLAP_READ.
+        let mut b_args = json!({
+            "ranges": [{"path": "b.rs", "start": 1, "end": 60}]
+        });
+        let b_raw = watched
+            .call_raw_json("code_read", &mut b_args, true, None)
+            .unwrap()
+            .unwrap();
+        let b_val: Value = serde_json::from_str(b_raw.get()).unwrap();
+        assert!(
+            !b_val[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("OVERLAP_READ:")),
+            "deferred second snippet b.rs must not emit OVERLAP_READ: {b_val}"
+        );
+
+        // Partial OVERLAP_READ on snippet 0 (1..12 inside 1..90) must NOT under-subtract
+        // remaining_record_budget at default 7399B budget and falsely pre-record snippet 1.
+        watched.set_caller_id(778);
+        watched.set_inline_budget(None);
+        let mut seed_small = json!({
+            "ranges": [{"path": "a.rs", "start": 1, "end": 12}]
+        });
+        let _ = watched
+            .call_raw_json("code_read", &mut seed_small, true, None)
+            .unwrap()
+            .unwrap();
+        let mut partial_batch = json!({
+            "ranges": [
+                {"path": "a.rs", "start": 1, "end": 90},
+                {"path": "b.rs", "start": 1, "end": 60}
+            ]
+        });
+        let pb_raw = watched
+            .call_raw_json("code_read", &mut partial_batch, true, None)
+            .unwrap()
+            .unwrap();
+        let pb_val: Value = serde_json::from_str(pb_raw.get()).unwrap();
+        assert!(
+            pb_val[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("OVERLAP_READ: lines 1..12")),
+            "expected partial OVERLAP_READ on snippet 0: {pb_val}"
+        );
+        let mut b_followup = json!({
+            "ranges": [{"path": "b.rs", "start": 1, "end": 60}]
+        });
+        let bf_raw = watched
+            .call_raw_json("code_read", &mut b_followup, true, None)
+            .unwrap()
+            .unwrap();
+        let bf_val: Value = serde_json::from_str(bf_raw.get()).unwrap();
+        assert!(
+            !bf_val[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("OVERLAP_READ:")),
+            "partial overlap on snippet 0 must not pre-record deferred snippet 1 b.rs: {bf_val}"
+        );
+    }
+
+    #[test]
+    fn targeted_mid_file_read_omits_partial_read_outline_noise() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut body = String::new();
+        for i in 1..=260 {
+            if i % 15 == 0 {
+                body.push_str(&format!("pub fn func_{i}() -> usize {{ {i} }}\n"));
+            } else {
+                body.push_str(&format!("// line {i}\n"));
+            }
+        }
+        std::fs::write(dir.path().join("big.rs"), &body).unwrap();
+        let spec = Spec {
+            root: dir.path().into(),
+            scopes: vec![".".into()],
+            globs: vec!["*.rs".into()],
+            excludes: vec![],
+            default_excludes: true,
+            prewarm: false,
+            policy: crate::policy::MemoryPolicy::default(),
+            allow_worktrees: false,
+            managed_parent: None,
+        };
+        let mut watched = Watched::new(spec).unwrap();
+        watched.set_caller_id(901);
+
+        let mut mid_args = json!({
+            "ranges": [{"path": "big.rs", "start": 60, "end": 110}]
+        });
+        let mid_raw = watched
+            .call_raw_json("code_read", &mut mid_args, true, None)
+            .unwrap()
+            .unwrap();
+        let mid_val: Value = serde_json::from_str(mid_raw.get()).unwrap();
+        assert!(
+            !mid_val[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("PARTIAL_READ")),
+            "targeted mid-file read should skip PARTIAL_READ noise: {mid_val}"
+        );
+
+        watched.set_caller_id(902);
+        let mut top_args = json!({
+            "ranges": [{"path": "big.rs", "start": 1, "end": 50}]
+        });
+        let top_raw = watched
+            .call_raw_json("code_read", &mut top_args, true, None)
+            .unwrap()
+            .unwrap();
+        let top_val: Value = serde_json::from_str(top_raw.get()).unwrap();
+        let top_notice = top_val[0]["notice"].as_str().unwrap_or("");
+        assert!(top_notice.contains("PARTIAL_READ (1..50 of 260)"), "{top_notice}");
+        let syms_part = top_notice
+            .split("unread_outline=[")
+            .nth(1)
+            .and_then(|s| s.split(']').next())
+            .unwrap_or("");
+        assert!(
+            syms_part.split(", ").count() <= 5,
+            "expected compact <=5 symbols in PARTIAL_READ: {top_notice}"
+        );
+    }
+
+    #[test]
+    fn empty_file_in_batch_and_page_read_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("empty.rs"), "").unwrap();
+        std::fs::write(dir.path().join("nonempty.rs"), "pub fn ok() -> usize { 1 }\n").unwrap();
+        let spec = Spec {
+            root: dir.path().into(),
+            scopes: vec![".".into()],
+            globs: vec!["*.rs".into()],
+            excludes: vec![],
+            default_excludes: true,
+            prewarm: false,
+            policy: crate::policy::MemoryPolicy::default(),
+            allow_worktrees: false,
+            managed_parent: None,
+        };
+        let mut watched = Watched::new(spec).unwrap();
+        watched.set_caller_id(903);
+
+        let mut batch_args = json!({
+            "ranges": [
+                {"path": "empty.rs", "start": 1, "end": 5},
+                {"path": "nonempty.rs", "start": 1, "end": 5}
+            ]
+        });
+        let batch_raw = watched
+            .call_raw_json("code_read", &mut batch_args, true, None)
+            .unwrap()
+            .unwrap();
+        let batch_val: Value = serde_json::from_str(batch_raw.get()).unwrap();
+        assert_eq!(batch_val.as_array().unwrap().len(), 2, "{batch_val}");
+
+        let mut page_args = json!({
+            "ranges": [{"path": "empty.rs", "start": 1, "end": 10}],
+            "page": true
+        });
+        let page_raw = watched
+            .call_raw_json("code_read", &mut page_args, true, None)
+            .unwrap()
+            .unwrap();
+        let page_val: Value = serde_json::from_str(page_raw.get()).unwrap();
+        assert_eq!(page_val["page"], true, "{page_val}");
+    }
 }
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
-const READ_HISTORY_MAX_ENTRIES: usize = 1024;
-const READ_HISTORY_TTL: Duration = Duration::from_secs(720);
+const READ_HISTORY_MAX_ENTRIES: usize = 2048;
+const READ_HISTORY_TTL: Duration = Duration::from_secs(900);
 const READ_ELISION_ESCAPE_TTL: Duration = Duration::from_secs(60);
-const SAFE_INLINE_RECORD_BUDGET: usize = crate::inline_budget::TARGET_BUDGET - 900;
+const INLINE_RECORD_ENVELOPE_RESERVE: usize = 1_000;
+const SAFE_DELIVERED_BYTES: usize =
+    crate::inline_budget::TARGET_BUDGET - INLINE_RECORD_ENVELOPE_RESERVE;
 
 #[inline]
 fn json_escaped_line_cost(line: &str) -> usize {
@@ -891,6 +1117,27 @@ fn json_escaped_line_cost(line: &str) -> usize {
         .filter(|&b| matches!(b, b'"' | b'\\' | b'\t' | b'\r' | b'\n' | 0..=0x1f))
         .count();
     line.len() + escapes + 4
+}
+
+/// Returns how many bytes a snippet consumes from `remaining_record_budget`:
+/// only a full-snippet OVERLAP_READ collapses down to the ~420B elision stub;
+/// partial overlaps keep their non-overlapping lines on the wire and deduct `item_bytes`.
+#[inline]
+fn record_budget_deduction(
+    notice: Option<&str>,
+    path_len: usize,
+    start: usize,
+    end: usize,
+    item_bytes: usize,
+) -> usize {
+    let full_overlap = notice.is_some_and(|n| {
+        n.contains(&format!("OVERLAP_READ: lines {start}..{end} already read"))
+    });
+    if full_overlap {
+        420usize.saturating_add(path_len)
+    } else {
+        item_bytes
+    }
 }
 const DEGRADED_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 const READ_RECOVERY_DELAY: Duration = Duration::from_millis(8);
@@ -956,6 +1203,7 @@ pub struct Watched {
         crate::workspace::CandidatePolicy,
     )>,
     active_caller_id: u64,
+    active_inline_budget: usize,
     file_read_streaks: BTreeMap<(u64, String), (usize, usize, u32, Instant)>,
     recent_read_history: std::collections::VecDeque<(u64, String, String, usize, usize, Instant)>,
     recent_elided_spans: std::collections::VecDeque<(u64, String, String, usize, usize, Instant)>,
@@ -1187,6 +1435,7 @@ impl Watched {
             watcher_policy,
             read_policy: None,
             active_caller_id: 0,
+            active_inline_budget: crate::inline_budget::TARGET_BUDGET,
             file_read_streaks: BTreeMap::new(),
             recent_read_history: std::collections::VecDeque::with_capacity(READ_HISTORY_MAX_ENTRIES),
             recent_elided_spans: std::collections::VecDeque::with_capacity(128),
@@ -1252,6 +1501,10 @@ impl Watched {
 
     pub fn query_cache_totals(&self) -> (u64, u64, u64) {
         self.query_cache.totals()
+    }
+
+    pub fn query_cache_active_entries(&self) -> u64 {
+        self.query_cache.active_entries()
     }
 
     pub fn estimated_bytes(&self) -> usize {
@@ -2291,6 +2544,19 @@ impl Watched {
         self.active_caller_id = caller_id;
     }
 
+    pub(crate) fn set_inline_budget(&mut self, budget: Option<usize>) {
+        self.active_inline_budget = budget
+            .unwrap_or(crate::inline_budget::TARGET_BUDGET)
+            .min(crate::inline_budget::MAX_CLIENT_INLINE_BUDGET);
+    }
+
+    #[inline]
+    fn safe_inline_record_budget(&self) -> usize {
+        self.active_inline_budget
+            .saturating_sub(INLINE_RECORD_ENVELOPE_RESERVE)
+            .clamp(512, SAFE_DELIVERED_BYTES)
+    }
+
     pub(crate) fn call_raw_json(
         &mut self,
         name: &str,
@@ -2316,17 +2582,32 @@ impl Watched {
                 self.check_explicit_search_targets(&request.paths, Some(&request.glob))?;
                 let snap_gen = self.resident.stats.generation;
                 let mut_epoch = self.mutation_epoch;
-                let cached_files =
-                    self.files_cache
-                        .iter()
-                        .find_map(|(g, ep, glob, paths, lim, res)| {
-                            (*g == snap_gen
-                                && *ep == mut_epoch
-                                && *glob == request.glob
-                                && *paths == request.paths
-                                && *lim == request.limit)
-                                .then(|| res.clone())
-                        });
+                let cached_files = self
+                    .files_cache
+                    .iter()
+                    .find_map(|(g, ep, glob, paths, lim, res)| {
+                        (*g == snap_gen
+                            && *ep == mut_epoch
+                            && *glob == request.glob
+                            && *paths == request.paths
+                            && *lim == request.limit)
+                            .then(|| res.clone())
+                    })
+                    .or_else(|| {
+                        self.files_cache
+                            .iter()
+                            .rev()
+                            .find_map(|(g, ep, glob, paths, lim, res)| {
+                                (*g == snap_gen && *ep == mut_epoch)
+                                    .then(|| {
+                                        crate::files::project_superset(
+                                            glob, paths, *lim, res, &request,
+                                        )
+                                        .map(Arc::new)
+                                    })
+                                    .flatten()
+                            })
+                    });
                 let result = if let Some(hit) = cached_files {
                     hit
                 } else {
@@ -2347,7 +2628,7 @@ impl Watched {
                             )?
                         },
                     );
-                    if self.files_cache.len() >= 32 {
+                    if self.files_cache.len() >= 64 {
                         self.files_cache.pop_front();
                     }
                     self.files_cache.push_back((
@@ -2684,16 +2965,19 @@ impl Watched {
                         .sum();
                     let mut approx_bytes = 384usize.saturating_add(search_overhead);
                     for (s, notice) in result.snippets.iter().zip(snippet_notices.iter()) {
-                        let effective_bytes = if notice.is_some() {
-                            420 + s.path.len()
-                        } else {
-                            let line_bytes: usize =
-                                s.lines.iter().map(|l| json_escaped_line_cost(l)).sum();
-                            96 + s.path.len() + line_bytes
-                        };
+                        let line_bytes: usize =
+                            s.lines.iter().map(|l| json_escaped_line_cost(l)).sum();
+                        let item_bytes = 96 + s.path.len() + line_bytes;
+                        let effective_bytes = record_budget_deduction(
+                            notice.as_deref(),
+                            s.path.len(),
+                            s.start,
+                            s.end,
+                            item_bytes,
+                        );
                         approx_bytes = approx_bytes.saturating_add(effective_bytes);
                         if notice.is_none()
-                            && approx_bytes <= SAFE_INLINE_RECORD_BUDGET
+                            && approx_bytes <= self.safe_inline_record_budget()
                             && s.lines.len() >= 8
                         {
                             self.record_read_history(&s.path, &s.sha256, s.start, s.end);
@@ -3121,30 +3405,35 @@ impl Watched {
         let mut seen_in_call: std::collections::HashSet<usize> =
             std::collections::HashSet::with_capacity(planned.len());
         let mut notices: Vec<Option<String>> = Vec::with_capacity(planned.len());
-        let mut approx_bytes = 64usize;
+        let mut remaining_record_budget = self.safe_inline_record_budget();
         for (idx, (&(doc_id, start, clamped_end), item_bytes)) in
             planned.iter().zip(per_item_bytes).enumerate()
         {
             let first_in_call = seen_in_call.insert(doc_id);
             let doc_ref = &self.resident.documents[doc_id];
-            approx_bytes = approx_bytes.saturating_add(item_bytes);
-            let record_history = idx == 0 || approx_bytes <= SAFE_INLINE_RECORD_BUDGET;
+            let record_budget = if idx == 0 || item_bytes <= remaining_record_budget {
+                remaining_record_budget
+            } else {
+                0
+            };
             let path_rc = doc_ref.path.clone();
             let sha_rc = doc_ref.sha256_hex.clone();
             let mut notice = self.compute_single_snippet_notice(
                 &path_rc,
                 &sha_rc,
-                (start, clamped_end),
-                (is_batch_call, first_in_call, record_history),
+                (start, clamped_end, item_bytes),
+                (is_batch_call, first_in_call, record_budget),
                 None,
             );
-            if notice
-                .as_deref()
-                .is_some_and(|n| n.contains("OVERLAP_READ:"))
-            {
-                let elided_est = 420usize.saturating_add(path_rc.len());
-                approx_bytes = approx_bytes.saturating_sub(item_bytes.saturating_sub(elided_est));
-            }
+            remaining_record_budget = remaining_record_budget.saturating_sub(
+                record_budget_deduction(
+                    notice.as_deref(),
+                    path_rc.len(),
+                    start,
+                    clamped_end,
+                    item_bytes,
+                ),
+            );
             if idx == 0
                 && !is_batch_call
                 && notice.is_none()
@@ -4142,15 +4431,18 @@ impl Watched {
                 .sum();
             let mut approx_bytes = 384usize.saturating_add(search_overhead);
             for (s, notice) in result.snippets.iter().zip(snippet_notices.iter()) {
-                let effective_bytes = if notice.is_some() {
-                    420 + s.path.len()
-                } else {
-                    let line_bytes: usize = s.lines.iter().map(|l| json_escaped_line_cost(l)).sum();
-                    96 + s.path.len() + line_bytes
-                };
+                let line_bytes: usize = s.lines.iter().map(|l| json_escaped_line_cost(l)).sum();
+                let item_bytes = 96 + s.path.len() + line_bytes;
+                let effective_bytes = record_budget_deduction(
+                    notice.as_deref(),
+                    s.path.len(),
+                    s.start,
+                    s.end,
+                    item_bytes,
+                );
                 approx_bytes = approx_bytes.saturating_add(effective_bytes);
                 if notice.is_none()
-                    && approx_bytes <= SAFE_INLINE_RECORD_BUDGET
+                    && approx_bytes <= self.safe_inline_record_budget()
                     && s.lines.len() >= 8
                 {
                     self.record_read_history(&s.path, &s.sha256, s.start, s.end);
@@ -5079,12 +5371,12 @@ impl Watched {
         &mut self,
         path: &str,
         sha256: &str,
-        bounds: (usize, usize),
-        flags: (bool, bool, bool),
+        bounds: (usize, usize, usize),
+        flags: (bool, bool, usize),
         clamped_req: Option<(usize, usize, usize)>,
     ) -> Option<String> {
-        let (start, end) = bounds;
-        let (is_batch_call, first_in_call, record_history) = flags;
+        let (start, end, item_bytes) = bounds;
+        let (is_batch_call, first_in_call, record_budget) = flags;
         if sha256 == "READ_UNAVAILABLE" {
             return None;
         }
@@ -5101,32 +5393,37 @@ impl Watched {
             ));
         }
         let caller = self.active_caller_id;
-        if let Some(ov_notice) = self.find_overlap_notice(path, sha256, start, end) {
-            notes.push(ov_notice);
-        }
-        if record_history {
-            // Only record up to the lines likely delivered within the inline budget (<8KiB),
-            // so lines trimmed into `next_ranges` are never falsely elided as OVERLAP_READ.
-            let delivered_end = if let Some(id) = doc_id
-                && end > start
-            {
-                const SAFE_DELIVERED_BYTES: usize = 5_600;
+        if record_budget > 0 {
+            if let Some(ov_notice) = self.find_overlap_notice(path, sha256, start, end) {
+                notes.push(ov_notice);
+            }
+            // Only record up to the lines guaranteed to fit inside the per-call remaining
+            // recording budget (capped below the tightest dynamic inline budget of 3.6KiB),
+            // so lines deferred into `next_ranges` are never falsely elided as OVERLAP_READ.
+            let delivered_end = if let Some(id) = doc_id {
                 let doc = &self.resident.documents[id];
-                let mut acc = 256usize;
-                let mut last_fit = start;
-                for line_no in start..=end {
-                    let line_cost = json_escaped_line_cost(doc.line(line_no - 1));
-                    if line_no > start && acc.saturating_add(line_cost) > SAFE_DELIVERED_BYTES {
-                        break;
+                let max_line = end.min(doc.starts.len());
+                if start >= 1 && start <= max_line {
+                    let mut acc = 256usize.saturating_add(path.len());
+                    let mut last_fit: Option<usize> = None;
+                    for line_no in start..=max_line {
+                        let line_cost = json_escaped_line_cost(doc.line(line_no - 1));
+                        if acc.saturating_add(line_cost) > record_budget {
+                            break;
+                        }
+                        acc = acc.saturating_add(line_cost);
+                        last_fit = Some(line_no);
                     }
-                    acc = acc.saturating_add(line_cost);
-                    last_fit = line_no;
+                    last_fit
+                } else {
+                    None
                 }
-                last_fit
             } else {
-                end
+                (item_bytes <= record_budget).then_some(end)
             };
-            self.record_read_history(path, sha256, start, delivered_end);
+            if let Some(del_end) = delivered_end {
+                self.record_read_history(path, sha256, start, del_end);
+            }
         }
 
         let streak_key = (caller, path.to_owned());
@@ -5168,13 +5465,14 @@ impl Watched {
                 .insert(streak_key, (start, end, next_streak, now_inst));
             next_streak
         };
+        let span = end.saturating_sub(start).saturating_add(1);
         if streak >= 2
             && end < total_lines
             && total_lines > 120
             && let Some(id) = doc_id
         {
             let doc = &self.resident.documents[id];
-            let max_syms = if streak >= 3 { 16 } else { 12 };
+            let max_syms = if streak >= 3 { 12 } else { 8 };
             let outline = extract_unread_outline(doc, end, max_syms);
             if !outline.is_empty() {
                 let stop_cue = if streak >= 3 {
@@ -5191,10 +5489,11 @@ impl Watched {
             && !is_batch_call
             && end < total_lines
             && total_lines > 120
+            && (start == 1 || span > 80)
             && let Some(id) = doc_id
         {
             let doc = &self.resident.documents[id];
-            let outline = extract_unread_outline(doc, end, 10);
+            let outline = extract_unread_outline(doc, end, 5);
             if !outline.is_empty() {
                 notes.push(format!(
                     "PARTIAL_READ ({start}..{end} of {total_lines}): unread_outline=[{}] — outline=true/symbol",
@@ -5223,30 +5522,36 @@ impl Watched {
         let mut seen_in_call: std::collections::HashSet<&str> =
             std::collections::HashSet::with_capacity(snippets.len());
         let mut out = Vec::with_capacity(snippets.len());
-        let mut approx_bytes = 64usize;
+        let mut remaining_record_budget = self.safe_inline_record_budget();
         for (idx, s) in snippets.iter().enumerate() {
             let item_bytes = 96
                 + s.path.len()
                 + s.lines.iter().map(|l| json_escaped_line_cost(l)).sum::<usize>();
-            approx_bytes = approx_bytes.saturating_add(item_bytes);
-            // idx=0 is truncated to SAFE_DELIVERED_BYTES inside compute_single_snippet_notice;
-            // later snippets beyond SAFE_INLINE_RECORD_BUDGET are deferred to `next_ranges`.
-            let record_history = idx == 0 || approx_bytes <= SAFE_INLINE_RECORD_BUDGET;
+            // idx=0 records only lines fitting inside remaining_record_budget; later snippets
+            // only record when the whole snippet fits so tail ranges deferred to `next_ranges`
+            // are never pre-recorded as delivered.
+            let record_budget = if idx == 0 || item_bytes <= remaining_record_budget {
+                remaining_record_budget
+            } else {
+                0
+            };
             let first_in_call = seen_in_call.insert(s.path.as_str());
             let mut notice = self.compute_single_snippet_notice(
                 &s.path,
                 &s.sha256,
-                (s.start, s.end),
-                (is_batch_call, first_in_call, record_history),
+                (s.start, s.end, item_bytes),
+                (is_batch_call, first_in_call, record_budget),
                 clamped_req,
             );
-            if notice
-                .as_deref()
-                .is_some_and(|n| n.contains("OVERLAP_READ:"))
-            {
-                let elided_est = 420usize.saturating_add(s.path.len());
-                approx_bytes = approx_bytes.saturating_sub(item_bytes.saturating_sub(elided_est));
-            }
+            remaining_record_budget = remaining_record_budget.saturating_sub(
+                record_budget_deduction(
+                    notice.as_deref(),
+                    s.path.len(),
+                    s.start,
+                    s.end,
+                    item_bytes,
+                ),
+            );
             if idx == 0
                 && !is_batch_call
                 && notice.is_none()
@@ -5371,7 +5676,7 @@ impl Watched {
         };
         let is_batch_call = items.len() > 1;
         let mut seen_in_call: BTreeSet<String> = BTreeSet::new();
-        let mut approx_bytes = 64usize;
+        let mut remaining_record_budget = self.safe_inline_record_budget();
         for (idx, item) in items.iter_mut().enumerate() {
             let Some(obj) = item.as_object_mut() else {
                 continue;
@@ -5396,21 +5701,29 @@ impl Watched {
                         .sum()
                 });
             let item_bytes = 96 + path.len() + line_bytes;
-            approx_bytes = approx_bytes.saturating_add(item_bytes);
-            let record_history = idx == 0 || approx_bytes <= SAFE_INLINE_RECORD_BUDGET;
+            let record_budget = if idx == 0 || item_bytes <= remaining_record_budget {
+                remaining_record_budget
+            } else {
+                0
+            };
             let first_in_call = seen_in_call.insert(path.clone());
-            if let Some(joined) = self.compute_single_snippet_notice(
+            let joined = self.compute_single_snippet_notice(
                 &path,
                 &sha256,
-                (start, end),
-                (is_batch_call, first_in_call, record_history),
+                (start, end, item_bytes),
+                (is_batch_call, first_in_call, record_budget),
                 clamped_req,
-            ) {
-                if joined.contains("OVERLAP_READ:") {
-                    let elided_est = 420usize.saturating_add(path.len());
-                    approx_bytes =
-                        approx_bytes.saturating_sub(item_bytes.saturating_sub(elided_est));
-                }
+            );
+            remaining_record_budget = remaining_record_budget.saturating_sub(
+                record_budget_deduction(
+                    joined.as_deref(),
+                    path.len(),
+                    start,
+                    end,
+                    item_bytes,
+                ),
+            );
+            if let Some(joined) = joined {
                 obj.insert("notice".into(), Value::String(joined));
             }
             if sha256.len() == 64 {
@@ -5757,7 +6070,12 @@ impl<'a> ColdReadLoader<'a> {
         }
         match std::fs::symlink_metadata(self.workspace.root.join(&rel)) {
             Ok(meta) if meta.file_type().is_symlink() => return Ok(Some("symlink_not_allowed")),
-            Ok(meta) if meta.len() > self.spec.policy.max_file_bytes as u64 => {
+            Ok(meta)
+                if !crate::cold_start_planner::should_serve_cold_direct_read(
+                    meta.len(),
+                    self.spec.policy.max_file_bytes as u64,
+                ) =>
+            {
                 return Ok(Some("exceeds_max_file_bytes"));
             }
             Ok(meta) if !meta.is_file() => return Ok(Some("ignored_by_discovery")),
@@ -5936,15 +6254,15 @@ impl<'a> ColdReadLoader<'a> {
                     "EOF: total_lines={total_lines} (no lines beyond {total_lines})"
                 ));
             } else if !is_batch_call
-                && start <= 5
                 && end < total_lines
                 && total_lines > 120
+                && (start == 1 || end.saturating_sub(start).saturating_add(1) > 80)
                 && let Some(doc) = doc
             {
-                let outline = extract_unread_outline(doc, end, 6);
+                let outline = extract_unread_outline(doc, end, 5);
                 if !outline.is_empty() {
                     notes.push(format!(
-                        "PARTIAL_READ ({start}..{end} of {total_lines}): unread_outline=[{}] — use outline=true/symbol/code_context",
+                        "PARTIAL_READ ({start}..{end} of {total_lines}): unread_outline=[{}] — outline=true/symbol",
                         outline.join(", ")
                     ));
                 }
