@@ -202,7 +202,7 @@ impl Advisory {
             "long_session" => (12, "Compact long sessions to reduce repeated context costs."),
             "claude_autocompact_window" => (
                 1,
-                "Claude turns run past 200K context; set `/autocompact 200k` so cache re-reads stay small.",
+                "Claude turns run past 200K context; set CLAUDE_CODE_AUTO_COMPACT_WINDOW=250000 (see --details).",
             ),
             "spend_concentration" => (13, "Review the highest-spend session for repeated work."),
             "reasoning_share" => (14, "Review reasoning effort for routine tasks."),
@@ -586,11 +586,10 @@ fn advisories(
             && model.gt200k_turns >= CLAUDE_GT200K_MIN_TURNS
             && ratio(model.gt200k_turns, model.turns) >= CLAUDE_GT200K_SHARE
         {
-            let model_id = model.name.split_whitespace().next().unwrap_or(&model.name);
             out.push(Advisory {
                 code: "claude_autocompact_window",
                 message: format!(
-                    "{} ran {}/{} turns ({:.0}%) above 200K context, so cached-prefix re-reads dominate its spend: run `/autocompact 200k` (or set `modelSettings.\"{model_id}\".autoCompactWindow = 200000` in ~/.claude/settings.json); `cctx journal` hooks carry decisions across the extra compactions.",
+                    "{} ran {}/{} turns ({:.0}%) above 200K context, so every turn re-reads (and each idle gap re-writes) a larger prefix: set `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = \"250000\"` in ~/.claude/settings.json (covers every model and subagents; `/autocompact 250k` covers only the current model); `cctx journal` hooks carry decisions across the extra compactions.",
                     model.name,
                     model.gt200k_turns,
                     model.turns,
@@ -1444,8 +1443,8 @@ mod tests {
         let run = |m: ModelFacts| analyze_with_lifecycle(&[], &[], &[m], 0, 0, &CacheLifecycleFacts::default());
         let hit = run(claude);
         let adv = hit.advisories.iter().find(|a| a.code == "claude_autocompact_window").expect("advisory");
-        assert!(adv.message.contains("90/150") && adv.message.contains("/autocompact 200k"), "{}", adv.message);
-        assert!(adv.message.contains("modelSettings.\"claude-opus-5-5\".autoCompactWindow"), "{}", adv.message);
+        assert!(adv.message.contains("90/150") && adv.message.contains("/autocompact 250k"), "{}", adv.message);
+        assert!(adv.message.contains("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), "{}", adv.message);
         assert!(!run(gemini).advisories.iter().any(|a| a.code == "claude_autocompact_window"));
         assert!(!run(short).advisories.iter().any(|a| a.code == "claude_autocompact_window"));
     }

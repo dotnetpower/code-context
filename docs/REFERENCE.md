@@ -85,7 +85,10 @@ pctx log @s1 -q "fatal"
 cctx --root /path/to/project journal record --kind decision --pin -s "Keep <8KiB inline cap"
 cctx --root /path/to/project journal resume -q "inline cap"
 cctx --root /path/to/project journal hook-config --agent codex
+cctx --root /path/to/project mcp-servers status
 ```
+
+`cctx mcp-servers` (`status|apply|off|on|undo`) switches MCP servers that a project never calls off for Claude Code and back on when a prompt needs them, through `permissions.deny` entries in the project's `.claude/settings.local.json`. The plugin's hooks run it automatically; see [Unused MCP servers](../claude-plugin/README.md#unused-mcp-servers).
 
 `pctx` (`cctx probe {http|json|table|image|log|batch|journal}`) replaces ad-hoc `python3 -c`, `curl`, `jq`, and `sqlite3` inspection scripts with zero-schema-tax Rust primitives: concurrent `{var}` matrix HTTP probing with automatic query/env secret redaction, streaming JSON/JSONL/GeoJSON/STAC/`/tmp` offload schema & `--bbox` filtering, pure-Rust Parquet Thrift footer + read-only SQLite + CSV inspection, PNG scanline Rec.709 luminance/exposure + JPEG/WebP/GIF/SVG verification, spooled unstructured log & multi-command batch retrieval (`pctx batch` / `pctx log @sN` with fence/stacktrace-aware chunking and Okapi BM25 + Trigram RRF), and a per-workspace compaction continuity journal (`cctx journal` / `pctx journal`) that restores a secret-scrubbed `<=2 KiB` `<cctx_journal_state>` block + BM25 prompt recall across context compactions via fail-open, zero-`PreToolUse`-deny hooks (`cctx journal hook-config --agent vscode|copilot-cli|claude-code|codex|gemini`), bounded strictly inside `<8 KiB`.
 
@@ -108,7 +111,11 @@ pre-compaction history re-reads, and warm-turn context sizes; `--json` adds
 `insights` and the savings-model `assumptions`. The terminal view leads with
 estimated savings and a without/with comparison at `$0.001/AIC`; these are USD
 equivalents, not verified billing reductions. Alternative `$0.01/AIC` valuations
-are labeled as reference values, not additional savings.
+are labeled as reference values, not additional savings. When the window has
+Claude Code turns, one more line values them at Anthropic's API list prices
+(`claude_code_used_usd_list` and `claude_code_saved_usd_list` in `--json`); it
+is not a subscription bill. Claude Code messages are counted once each, and
+subagent transcripts are included.
 
 The default view shows savings, efficiency, up to three prioritized advisory
 groups, and a compact model cost table. Repeated recommendations are grouped;
@@ -130,6 +137,7 @@ $ cctx usage --hours 2
 💰 $4.77 saved · 15.4% less (estimated)
    Without cctx ~$30.90 → With cctx $26.13
    USD equivalent @ $0.001/AIC; not a bill.
+   Claude Code at API list price: $41.20 used · ~$9.80 saved
 
 EFFICIENCY
   Tokens avoided ~173.21M

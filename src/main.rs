@@ -4,6 +4,7 @@ use code_context::context::{ContextRequest, ReadRange};
 use code_context::engine::{Backend, Engine};
 use code_context::hook::HookEvent;
 use code_context::journal::JournalCommand;
+use code_context::mcp_servers::McpServersCommand;
 use code_context::policy::MemoryPolicy;
 use code_context::probe::ProbeCommand;
 use code_context::prompt_formula::{PromptStyle, PromptTarget, TokenizerProfile};
@@ -100,6 +101,11 @@ enum Action {
     Hook {
         #[command(subcommand)]
         event: HookEvent,
+    },
+    /// Switch MCP servers this project never uses off (and back on) for Claude Code.
+    McpServers {
+        #[command(subcommand)]
+        command: McpServersCommand,
     },
     Usage {
         #[arg(long, default_value_t = 24.0)]
@@ -248,6 +254,12 @@ fn run() -> Result<()> {
         Action::Probe { command } => return write_probe_output(command),
         Action::Journal { command } => {
             let output = code_context::journal::run(&args.root, command)?;
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(output.as_bytes())?;
+            return stdout.write_all(b"\n").map_err(Into::into);
+        }
+        Action::McpServers { command } => {
+            let output = code_context::mcp_servers::run(&args.root, command)?;
             let mut stdout = io::stdout().lock();
             stdout.write_all(output.as_bytes())?;
             return stdout.write_all(b"\n").map_err(Into::into);

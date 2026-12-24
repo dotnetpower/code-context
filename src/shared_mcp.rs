@@ -69,11 +69,16 @@ fn claude_code_instructions(root: Option<&std::path::Path>) -> String {
 
 /// Claude Code result compaction (applied after inline-budget fitting, so it only ever shrinks):
 /// drops the routine `freshness` boilerplate (its advice lives once in the server instructions)
-/// and groups per-match `path` keys, which were ~25% of a typical `code_grep` result.
+/// groups per-match `path` keys, which were ~25% of a typical `code_grep` result, and renders source
+/// snippets as plain text, since JSON quoting/escaping was ~30% of `code_read` output.
 fn claude_compact_result(name: &Value, text: String) -> String {
     let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
         return text;
     };
+    let has_snippets = matches!(name.as_str(), Some("code_read" | "code_context"));
+    if has_snippets && let Some(plain) = value.as_array().and_then(|items| claude_plain_snippets(items)) {
+        return plain;
+    }
     let Some(obj) = value.as_object_mut() else {
         return text;
     };
@@ -140,10 +145,52 @@ fn claude_compact_result(name: &Value, text: String) -> String {
         }
         _ => {}
     }
+    if has_snippets
+        && let Some(plain) = value["snippets"].as_array().and_then(|items| claude_plain_snippets(items))
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.remove("snippets");
+        // Search matches, paging and budget notices stay as one JSON line ahead of the snippets.
+        return if obj.is_empty() { plain } else { format!("{value}\n{plain}") };
+    }
     if !changed {
         return text;
     }
     serde_json::to_string(&value).unwrap_or(text)
+}
+
+/// Renders `{path,start,end,sha256,lines[,notice]}` items as `=== path:start-end sha=…` headers, each
+/// followed by its raw source lines. Any other shape returns `None` so the caller keeps the JSON.
+fn claude_plain_snippets(items: &[Value]) -> Option<String> {
+    use std::fmt::Write as _;
+    if items.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for item in items {
+        let item = item.as_object()?;
+        if item
+            .keys()
+            .any(|k| !matches!(k.as_str(), "path" | "start" | "end" | "sha256" | "lines" | "notice"))
+        {
+            return None;
+        }
+        let path = item.get("path")?.as_str()?;
+        let start = item.get("start")?.as_u64()?;
+        let end = item.get("end")?.as_u64()?;
+        let sha = item.get("sha256")?.as_str()?;
+        write!(out, "=== {path}:{start}-{end} sha={sha}").ok()?;
+        if let Some(notice) = item.get("notice") {
+            write!(out, " | {}", notice.as_str()?.replace('\n', " ")).ok()?;
+        }
+        out.push('\n');
+        for line in item.get("lines")?.as_array()? {
+            let line = line.as_str().filter(|l| !l.contains('\n'))?;
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    Some(out)
 }
 
 fn antigravity_instructions(root: Option<&std::path::Path>) -> String {
@@ -3088,6 +3135,24 @@ mod compact_tests {
         let out: Value = serde_json::from_str(&claude_compact_result(&json!("code_context"), ctx)).unwrap();
         assert_eq!(out["search"]["matches"], json!([{"path":"a.rs","lines":[60,70]}]));
         assert_eq!(out["freshness"], json!({"notice":"capped"}), "non-routine notices survive");
+
+        // Source snippets become plain text, with the range, hash and notice kept in the header.
+        let read = json!([
+            {"path":"a.rs","start":7,"end":8,"sha256":"abc123","lines":["let s = \"x\\n\";","\tok"]},
+            {"path":"b.rs","start":1,"end":1,"sha256":"def456","lines":[""],"notice":"EOF: total_lines=1"},
+        ]);
+        let plain = "=== a.rs:7-8 sha=abc123\nlet s = \"x\\n\";\n\tok\n=== b.rs:1-1 sha=def456 | EOF: total_lines=1\n\n";
+        assert_eq!(claude_compact_result(&json!("code_read"), read.to_string()), plain);
+        let paged = json!({"snippets":read,"complete":false,"next_ranges":[{"path":"b.rs","start":2,"end":9}]}).to_string();
+        let out = claude_compact_result(&json!("code_read"), paged);
+        let (meta, body) = out.split_once('\n').unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(meta).unwrap(),
+            json!({"complete":false,"next_ranges":[{"path":"b.rs","start":2,"end":9}]})
+        );
+        assert_eq!(body, plain);
+        let extra = json!([{"path":"a.rs","start":1,"end":1,"sha256":"a","lines":["x"],"symbol":"f"}]).to_string();
+        assert_eq!(claude_compact_result(&json!("code_read"), extra.clone()), extra, "unknown fields keep JSON");
 
         // Unknown match fields and non-JSON text pass through untouched.
         let odd = json!({"matches":[{"path":"a.rs","line":1,"text":"x","column":3}]}).to_string();

@@ -383,6 +383,11 @@ fn has_write_redirection_or_subshell(cmd: &str) -> bool {
 }
 
 fn split_shell_segments(cmd: &str) -> Vec<&str> {
+    split_shell(cmd, true)
+}
+
+/// Quote-aware split on `;`, newline, `&&`, `||`, and (with `pipes`) `|`.
+pub(crate) fn split_shell(cmd: &str, pipes: bool) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = cmd.as_bytes();
     let mut in_single = false;
@@ -416,7 +421,7 @@ fn split_shell_segments(cmd: &str) -> Vec<&str> {
                 i += 2;
                 start = i;
                 continue;
-            } else if b == b'|' {
+            } else if b == b'|' && pipes {
                 let seg = cmd[start..i].trim();
                 if !seg.is_empty() {
                     out.push(seg);
@@ -433,7 +438,7 @@ fn split_shell_segments(cmd: &str) -> Vec<&str> {
     out
 }
 
-fn tokenize_shell_words(seg: &str) -> Vec<String> {
+pub(crate) fn tokenize_shell_words(seg: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
@@ -623,6 +628,19 @@ fn is_benign_pipe_filter(cmd: &str, args: &[String]) -> bool {
     )
 }
 
+/// Path inside a Claude Code worktree (`…/.claude/worktrees/<name>/src/a.rs` -> `/src/a.rs`). Those are
+/// ordinary checkouts that cctx registers and indexes, unlike the rest of `.claude/`.
+pub(crate) fn worktree_relative(path: &str) -> &str {
+    let rest = match path.split_once("/.claude/worktrees/") {
+        Some((_, rest)) => rest,
+        None => match path.strip_prefix(".claude/worktrees/") {
+            Some(rest) => rest,
+            None => return path,
+        },
+    };
+    rest.find('/').map_or("", |i| &rest[i..])
+}
+
 pub(crate) fn is_non_source_target(arg: &str) -> bool {
     let trimmed = arg.trim_matches('"').trim_matches('\'');
     let norm = trimmed.replace('\\', "/");
@@ -641,7 +659,7 @@ pub(crate) fn is_non_source_target(arg: &str) -> bool {
     {
         return true;
     }
-    if clean
+    if worktree_relative(clean)
         .split('/')
         .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
         .any(|seg| {
@@ -692,6 +710,10 @@ mod non_source_target_tests {
         assert!(is_non_source_target("/home/user/.vscode-server/data/User/settings.json"));
         assert!(is_non_source_target("logs/service.log"));
         assert!(!is_non_source_target("src/resident.rs"));
+        assert!(!is_non_source_target("/r/.claude/worktrees/fix-a/src/resident.rs"));
+        assert!(!is_non_source_target("/r/.claude/worktrees/fix-a"));
+        assert!(is_non_source_target("/r/.claude/worktrees/fix-a/node_modules/x.js"));
+        assert!(is_non_source_target("/r/.claude/settings.json"));
         assert!(!is_non_source_target("scripts/audit_agent_tool_adoption.py"));
     }
 }

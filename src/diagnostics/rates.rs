@@ -69,21 +69,42 @@ pub(crate) fn rates_for_claude_turn(
     cw_5m: u64,
     cw_1h: u64,
     is_subagent: bool,
+    prompt_tokens: u64,
 ) -> TokenRates {
-    let lower = model.to_ascii_lowercase();
+    let lower = model.to_ascii_lowercase().replace('.', "-");
+    let has = |id: &str| lower.contains(id);
     let (base_in, base_cr, base_out) = if lower.contains("opus-4-1")
         || lower.contains("opus-4-0")
         || lower.contains("opus-4-2025")
         || lower.contains("claude-3-opus")
     {
         (1500.0e-6, 150.0e-6, 7500.0e-6)
-    } else if lower.contains("opus") {
+    } else if has("opus-5-5") || has("opus-5-6") {
+        (400.0e-6, 20.0e-6, 2000.0e-6)
+    } else if has("opus") {
         (500.0e-6, 50.0e-6, 2500.0e-6)
-    } else if lower.contains("haiku") {
+    } else if has("fable") || has("mythos") {
+        if has("-5-2") {
+            (800.0e-6, 20.0e-6, 4000.0e-6)
+        } else if has("-5-1") {
+            (1000.0e-6, 25.0e-6, 5000.0e-6)
+        } else {
+            (1000.0e-6, 100.0e-6, 5000.0e-6)
+        }
+    } else if has("haiku-5-5") {
+        // Haiku 5.5 bills the whole request at 5x once the prompt (cache included) passes 100K.
+        if prompt_tokens > 100_000 {
+            (50.0e-6, 5.0e-6, 250.0e-6)
+        } else {
+            (10.0e-6, 1.0e-6, 50.0e-6)
+        }
+    } else if has("haiku") {
         (100.0e-6, 10.0e-6, 500.0e-6)
-    } else if lower.contains("sonnet-5") || lower.contains("claude-5") {
+    } else if has("sonnet-5-5") || has("sonnet-5-6") || has("claude-5") {
         // Verified Copilot/Claude 5.x Sonnet tier: 0.05x cache_read, 1.25x/2.0x cache_write.
         (200.0e-6, 10.0e-6, 1000.0e-6)
+    } else if has("sonnet-5") {
+        (200.0e-6, 20.0e-6, 1000.0e-6)
     } else {
         (300.0e-6, 30.0e-6, 1500.0e-6)
     };
@@ -119,8 +140,8 @@ pub(crate) fn rates_for_claude_turn(
 /// and GPT-6.1 Sol/Terra (0.05x read, 1.25x/2.5x write) pricing tiers.
 pub(crate) fn rates_for_openai_or_generic(model: &str, cw_total: u64, cw_12h: u64) -> TokenRates {
     let lower = model.to_ascii_lowercase();
-    if lower.contains("claude") || lower.contains("opus") || lower.contains("sonnet") || lower.contains("haiku") {
-        return rates_for_claude_turn(model, cw_total, cw_total, 0, false);
+    if ["claude", "opus", "sonnet", "haiku", "fable", "mythos"].iter().any(|k| lower.contains(k)) {
+        return rates_for_claude_turn(model, cw_total, cw_total, 0, false, 0);
     }
     if lower.contains("gpt-6") {
         let base_in = 200.0e-6;
@@ -278,10 +299,31 @@ mod tests {
         let flash = rates_for_openai_or_generic("gemini-3.8-flash", 0, 0);
         assert!((flash.input - 50.0e-6).abs() < 1e-12);
 
-        let s55 = rates_for_claude_turn("claude-sonnet-5.5", 10_000, 10_000, 0, false);
+        let s55 = rates_for_claude_turn("claude-sonnet-5.5", 10_000, 10_000, 0, false, 10_000);
         assert!((s55.input - 200.0e-6).abs() < 1e-12);
         assert!((s55.cache_read - 10.0e-6).abs() < 1e-12);
         assert!((s55.cache_write - 250.0e-6).abs() < 1e-12);
         assert!((s55.output - 1000.0e-6).abs() < 1e-12);
+
+        // List prices per MTok (input, 5m write, cache read, output), at 100 AIC per dollar.
+        for (model, prompt, usd) in [
+            ("claude-opus-5-6", 0, [4.0, 5.0, 0.20, 20.0]),
+            ("claude-opus-5-5", 0, [4.0, 5.0, 0.20, 20.0]),
+            ("claude-opus-4-7", 0, [5.0, 6.25, 0.50, 25.0]),
+            ("claude-opus-4-1", 0, [15.0, 18.75, 1.50, 75.0]),
+            ("claude-fable-5-2", 0, [8.0, 10.0, 0.20, 40.0]),
+            ("claude-fable-5-1", 0, [10.0, 12.5, 0.25, 50.0]),
+            ("claude-sonnet-5-6", 0, [2.0, 2.5, 0.10, 10.0]),
+            ("claude-sonnet-5", 0, [2.0, 2.5, 0.20, 10.0]),
+            ("claude-sonnet-4-6", 0, [3.0, 3.75, 0.30, 15.0]),
+            ("claude-haiku-5-5", 100_000, [0.10, 0.125, 0.01, 0.50]),
+            ("claude-haiku-5-5", 100_001, [0.50, 0.625, 0.05, 2.50]),
+            ("claude-haiku-4-5-20251001", 0, [1.0, 1.25, 0.10, 5.0]),
+        ] {
+            let r = rates_for_claude_turn(model, 1, 1, 0, false, prompt);
+            for (got, want) in [r.input, r.cache_write, r.cache_read, r.output].into_iter().zip(usd) {
+                assert!((got * 1e4 - want).abs() < 1e-9, "{model}: {} != {want}", got * 1e4);
+            }
+        }
     }
 }
