@@ -21,1087 +21,6 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-mod io_tests {
-    #[test]
-    fn unchanged_metadata_result_preserves_stats_without_running_an_update() {
-        let (_root,mut watched)=fixture();
-        let before=serde_json::to_value(&watched.resident.stats).unwrap();
-        watched
-            .maintenance_tx
-            .try_send((
-                watched.mutation_epoch,
-                Ok(crate::incremental::InventorySnapshot {
-                    stamps: watched.stamps.clone(),
-                    extra_files: watched.extra_files.clone(),
-                    capped_count: watched.capped_files_count,
-                }),
-            ))
-            .unwrap();
-        watched.apply_maintenance().unwrap();
-        assert_eq!(watched.io_profile.maintenance_noop_applies,1);
-        assert_eq!(serde_json::to_value(&watched.resident.stats).unwrap(),before);
-        assert_eq!(watched.last_update["changed_files"],0);
-        assert_eq!(watched.last_update["source_files_read"],0);
-        assert_eq!(watched.last_update["verified_all_source"],false);
-    }
-
-    use super::*;
-
-    #[test]
-    fn busy_roots_earn_a_longer_idle_lease_and_idle_roots_do_not() {
-        assert_eq!(lease_multiplier(0), 1);
-        assert_eq!(lease_multiplier(49), 1);
-        assert_eq!(lease_multiplier(50), 2);
-        assert_eq!(lease_multiplier(199), 2);
-        assert_eq!(lease_multiplier(200), 4);
-        assert_eq!(lease_multiplier(499), 4);
-        assert_eq!(lease_multiplier(500), 8);
-        let (_root, mut watched) = fixture();
-        assert!(!watched.idle_for(Duration::from_secs(60)));
-        watched.last_used = Instant::now() - Duration::from_secs(90);
-        assert!(watched.idle_for(Duration::from_secs(60)));
-        watched.source_lookups = 50;
-        assert!(!watched.idle_for(Duration::from_secs(60)));
-        // Under abundant RAM headroom, production-length leases extend via cache_governance.
-        watched.source_lookups = 5;
-        watched.last_used = Instant::now() - Duration::from_secs(1800);
-        assert!(watched.idle_for(Duration::from_secs(900)));
-        assert!(!watched.idle_for_with_headroom(Duration::from_secs(900), true));
-        // Short test timeouts (<60s) preserve exact idle_for behavior even with abundant headroom.
-        watched.last_used = Instant::now() - Duration::from_secs(5);
-        assert!(watched.idle_for_with_headroom(Duration::from_secs(1), true));
-    }
-
-    #[test]
-    fn outline_read_and_multi_pattern_context_with_overlap_dedup_work_end_to_end() {
-        let root = tempfile::tempdir().unwrap();
-        let mut body = String::new();
-        body.push_str("pub fn alpha_entry(x: usize) -> usize {\n");
-        for i in 0..25 {
-            body.push_str(&format!("    let v{i} = x + {i};\n"));
-        }
-        body.push_str("    x + 1\n}\n\npub struct BetaConfig {\n    pub limit: usize,\n}\n");
-        std::fs::write(root.path().join("lib.rs"), &body).unwrap();
-        let spec = Spec {
-            root: root.path().into(),
-            scopes: vec![".".into()],
-            globs: vec!["*.rs".into()],
-            excludes: vec![],
-            default_excludes: true,
-            prewarm: false,
-            policy: Default::default(),
-            allow_worktrees: false,
-            managed_parent: None,
-        };
-        let mut watched = Watched::new(spec).unwrap();
-        watched.set_caller_id(42);
-
-        // 1. Outline mode compresses full file to compact symbol/line index (~80%+ savings),
-        // even when caller passes an end line > 500 (e.g. 1..2500 on a large file).
-        let mut outline_args = json!({
-            "ranges": [{"path": "lib.rs", "start": 1, "end": 2500}],
-            "outline": true
-        });
-        let raw_outline = watched
-            .call_raw_json("code_read", &mut outline_args, true, None)
-            .unwrap()
-            .unwrap();
-        let parsed_outline: Value = serde_json::from_str(raw_outline.get()).unwrap();
-        let notice = parsed_outline[0]["notice"].as_str().unwrap();
-        assert!(notice.contains("OUTLINE_MODE"), "{notice}");
-        let out_lines = parsed_outline[0]["lines"].as_array().unwrap();
-        assert!(out_lines.iter().any(|l| l.as_str().unwrap().contains("alpha_entry")));
-        assert!(out_lines.iter().any(|l| l.as_str().unwrap().contains("BetaConfig")));
-
-        // 2. Multi-pattern code_context resolves 2 symbols in 1 turn
-        let mut multi_args = json!({
-            "pattern": "alpha_entry",
-            "patterns": ["BetaConfig"],
-            "radius": 10
-        });
-        let raw_multi = watched
-            .call_raw_json("code_context", &mut multi_args, true, None)
-            .unwrap()
-            .unwrap();
-        let vm: Value = serde_json::from_str(raw_multi.get()).unwrap();
-        assert!(vm["search"]["matches"].as_array().unwrap().len() >= 2, "{vm}");
-
-        // 3. Re-querying an already-read >=12-line span via code_context emits OVERLAP_READ notice
-        let mut read_args = json!({
-            "ranges": [{"path": "lib.rs", "start": 1, "end": 30}]
-        });
-        let _ = watched
-            .call_raw_json("code_read", &mut read_args, true, None)
-            .unwrap()
-            .unwrap();
-        let mut ctx_args = json!({
-            "pattern": "let v10",
-            "paths": ["lib.rs"],
-            "radius": 20
-        });
-        let raw_ctx = watched
-            .call_raw_json("code_context", &mut ctx_args, true, None)
-            .unwrap()
-            .unwrap();
-        let vc: Value = serde_json::from_str(raw_ctx.get()).unwrap();
-        let has_overlap = vc["snippets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["notice"].as_str().is_some_and(|n| n.contains("OVERLAP_READ:")));
-        assert!(has_overlap, "expected cross-call OVERLAP_READ on code_context: {vc}");
-
-        // 4. Match-centered compact grep truncation keeps deep matches visible inside 240B cap
-        let long_line = format!("{}TARGET_NEEDLE_99{}", "a".repeat(500), "b".repeat(500));
-        let centered = truncate_grep_line_centered(&long_line, "TARGET_NEEDLE_99", false, false, 240);
-        assert!(centered.contains("TARGET_NEEDLE_99"), "{centered}");
-        assert!(centered.len() <= 250, "len={}", centered.len());
-
-        // 5. Symbol-targeted code_read jumps directly to `BetaConfig` without slicing lines 1..29
-        let mut sym_args = json!({
-            "ranges": [{"path": "lib.rs", "start": 1, "end": 1}],
-            "symbol": "BetaConfig"
-        });
-        let raw_sym = watched
-            .call_raw_json("code_read", &mut sym_args, true, None)
-            .unwrap()
-            .unwrap();
-        let vs: Value = serde_json::from_str(raw_sym.get()).unwrap();
-        assert_eq!(vs[0]["start"], 30, "{vs}");
-        assert!(vs[0]["lines"][0].as_str().unwrap().contains("BetaConfig"), "{vs}");
-    }
-
-    fn fixture() -> (tempfile::TempDir, Watched) {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("a.rs"), "before\n").unwrap();
-        let spec = Spec {
-            root: root.path().into(),
-            scopes: vec![".".into()],
-            globs: vec!["*.rs".into()],
-            excludes: vec![],
-            default_excludes: true,
-            prewarm: false,
-            policy: Default::default(),
-            allow_worktrees: false,
-            managed_parent: None,
-        };
-        let mut watched = Watched::new(spec).unwrap();
-        for directory in watched.watched_dirs.clone() {
-            watched
-                .watcher
-                .unwatch(&root.path().join(directory))
-                .unwrap();
-        }
-        (root, watched)
-    }
-
-    #[test]
-    fn missed_membership_is_recovered_by_bounded_metadata_safety_scan() {
-        let (root, mut watched) = fixture();
-        let before = watched.io_profile.full_inventory_scans;
-        watched.schedule_maintenance();
-        assert_eq!(watched.io_profile.full_inventory_scans, before);
-        std::fs::write(root.path().join("missed.rs"), "missed_marker\n").unwrap();
-        watched.last_reconcile = Instant::now() - RECONCILE_INTERVAL - Duration::from_secs(1);
-        watched.schedule_maintenance();
-        let started = Instant::now();
-        loop {
-            let result = watched
-                .call("code_grep", json!({"pattern":"missed_marker"}))
-                .unwrap();
-            if result["total_matches"] == 1 {
-                break;
-            }
-            assert!(started.elapsed() < Duration::from_secs(3));
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(watched.io_profile.full_inventory_scans, before + 1);
-        assert_eq!(watched.io_profile.full_source_verifications, 0);
-        assert_eq!(watched.io_profile.source_files_read, 1);
-    }
-
-    #[test]
-    fn live_hash_miss_refreshes_requested_file_without_full_source_verification() {
-        let (root, mut watched) = fixture();
-        std::fs::write(root.path().join("a.rs"), "after\n").unwrap();
-        let before = watched.io_profile.full_inventory_scans;
-        let result = watched
-            .call(
-                "code_read",
-                json!({"ranges":[{"path":"a.rs","start":1,"end":1}]}),
-            )
-            .unwrap();
-        assert_eq!(result[0]["lines"], json!(["after"]));
-        assert_eq!(watched.io_profile.full_inventory_scans, before);
-        assert_eq!(watched.io_profile.full_source_verifications, 0);
-        assert_eq!(watched.io_profile.source_files_read, 1);
-        assert_eq!(watched.transparent_read_recoveries, 1);
-    }
-
-    #[test]
-    fn stale_cached_search_and_context_fail_with_live_disk_guidance() {
-        for operation in ["code_grep", "code_context"] {
-            let (root, mut watched) = fixture();
-            let query = json!({"pattern":"before"});
-            let first = watched.call(operation, query.clone()).unwrap();
-            assert_eq!(first["freshness"]["basis"], "watcher_snapshot");
-            // Watchers are disabled in this fixture to reproduce delayed delivery.
-            std::fs::write(root.path().join("a.rs"), "changed after cache\n").unwrap();
-            let before = watched.io_profile.full_source_verifications;
-            let error = watched.call(operation, query).unwrap_err().to_string();
-            assert!(error.contains("STALE_INDEX"), "{operation}: {error}");
-            assert!(error.contains("path=a.rs"), "{error}");
-            assert!(error.contains(root.path().to_str().unwrap()), "{error}");
-            assert!(error.contains("live disk read"), "{error}");
-            assert_eq!(watched.io_profile.full_source_verifications, before);
-            let read = watched
-                .call(
-                    "code_read",
-                    json!({"ranges":[{"path":"a.rs","start":1,"end":1}]}),
-                )
-                .unwrap();
-            assert_eq!(read[0]["lines"], json!(["changed after cache"]));
-            let recovered = watched
-                .call(operation, json!({"pattern":"changed after cache"}))
-                .unwrap();
-            assert_eq!(recovered["freshness"]["full_disk_verified"], false);
-        }
-    }
-
-    #[test]
-    fn zero_match_on_a_known_changed_file_is_not_a_silent_absence_claim() {
-        for operation in ["code_grep", "code_context"] {
-            let (root, mut watched) = fixture();
-            std::fs::write(root.path().join("a.rs"), "new_marker\n").unwrap();
-            let error = watched
-                .call(
-                    operation,
-                    json!({
-                        "pattern":"new_marker","paths":["a.rs"],
-                    }),
-                )
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("STALE_INDEX"), "{operation}: {error}");
-            let error = watched
-                .call(
-                    operation,
-                    json!({
-                        "pattern":"new_marker","glob":"a.rs",
-                    }),
-                )
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("STALE_INDEX"), "{operation}: {error}");
-            assert_eq!(watched.io_profile.full_source_verifications, 0);
-        }
-    }
-
-    #[test]
-    fn unscoped_zero_result_admits_that_new_content_is_not_completely_verified() {
-        let (root, mut watched) = fixture();
-        std::fs::write(root.path().join("new.rs"), "not_yet_indexed\n").unwrap();
-        for operation in ["code_grep", "code_context"] {
-            let result = watched
-                .call(operation, json!({"pattern":"not_yet_indexed"}))
-                .unwrap();
-            assert_eq!(result["freshness"]["full_disk_verified"], false);
-            assert!(
-                result["freshness"]["notice"]
-                    .as_str()
-                    .unwrap()
-                    .contains("code_sync")
-            );
-            let error = watched
-                .call(
-                    operation,
-                    json!({
-                        "pattern":"not_yet_indexed","paths":["new.rs"],
-                    }),
-                )
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("TARGET_NOT_INDEXED"), "{error}");
-        }
-        let files = watched
-            .call("code_files", json!({"glob":"new.rs"}))
-            .unwrap();
-        assert_eq!(files["total_matches"], 0);
-        assert_eq!(files["freshness"]["full_disk_verified"], false);
-    }
-
-    #[test]
-    fn deleted_hit_cannot_be_returned_from_a_cached_snapshot() {
-        let (root, mut watched) = fixture();
-        watched
-            .call("code_context", json!({"pattern":"before"}))
-            .unwrap();
-        std::fs::remove_file(root.path().join("a.rs")).unwrap();
-        for operation in ["code_grep", "code_context", "code_files"] {
-            let args = if operation == "code_files" {
-                json!({"glob":"a.rs"})
-            } else {
-                json!({"pattern":"before"})
-            };
-            let error = watched.call(operation, args).unwrap_err().to_string();
-            assert!(error.contains("STALE_INDEX"), "{operation}: {error}");
-        }
-    }
-
-    #[test]
-    fn cached_context_checks_bytes_even_if_length_and_mtime_are_preserved() {
-        let (root, mut watched) = fixture();
-        let query = json!({"pattern":"before"});
-        watched.call("code_context", query.clone()).unwrap();
-        let path = root.path().join("a.rs");
-        let modified = path.metadata().unwrap().modified().unwrap();
-        std::fs::write(&path, "after!\n").unwrap();
-        std::fs::File::open(&path)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(modified))
-            .unwrap();
-        let error = watched.call("code_context", query).unwrap_err().to_string();
-        assert!(
-            error.contains("STALE_INDEX") && error.contains("path=a.rs"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn overflow_still_performs_full_verification() {
-        let (root, mut watched) = fixture();
-        std::fs::write(root.path().join("a.rs"), "overflow_marker\n").unwrap();
-        watched.overflow.store(true, Ordering::Release);
-        let result = watched
-            .call("code_grep", json!({"pattern":"overflow_marker"}))
-            .unwrap();
-        assert_eq!(result["total_matches"], 1);
-        assert_eq!(watched.io_profile.full_source_verifications, 1);
-        assert_eq!(watched.io_profile.source_files_read, 1);
-    }
-
-    #[test]
-    fn grown_file_is_refreshed_before_rejecting_a_snapshot_eof_range() {
-        let (root, mut watched) = fixture();
-        std::fs::write(root.path().join("a.rs"), "before\nnew second line\n").unwrap();
-        let result = watched
-            .call(
-                "code_read",
-                json!({
-                    "ranges":[{"path":"a.rs","start":2,"end":2}]
-                }),
-            )
-            .unwrap();
-        assert_eq!(result[0]["lines"], json!(["new second line"]));
-        assert_eq!(watched.io_profile.full_source_verifications, 0);
-        assert_eq!(watched.io_profile.source_files_read, 1);
-    }
-
-    #[test]
-    fn invalid_read_range_names_root_path_requested_bounds_and_actual_line_count() {
-        let (root, mut watched) = fixture();
-        let error = watched
-            .call(
-                "code_read",
-                json!({
-                    "ranges":[{"path":"a.rs","start":720,"end":765}]
-                }),
-            )
-            .unwrap_err()
-            .to_string();
-        for expected in [
-            "READ_RANGE_OUT_OF_BOUNDS",
-            "path=a.rs",
-            "requested=720..765",
-            "indexed_lines=1",
-            "Do not repeat",
-        ] {
-            assert!(error.contains(expected), "{error}");
-        }
-        assert!(error.contains(root.path().to_str().unwrap()), "{error}");
-        assert_eq!(watched.io_profile.full_source_verifications, 0);
-    }
-
-    #[test]
-    fn missing_batch_member_is_reported_without_mislabeling_valid_members() {
-        let (root, mut watched) = fixture();
-        let error = watched
-            .call(
-                "code_read",
-                json!({"ranges":[
-                    {"path":"a.rs","start":1,"end":1},
-                    {"path":"missing.rs","start":1,"end":1}
-                ]}),
-            )
-            .unwrap_err()
-            .to_string();
-        for expected in [
-            "READ_UNAVAILABLE",
-            "path=missing.rs",
-            "reason=missing_on_disk",
-            "Batch failed atomically",
-            "no partial success",
-        ] {
-            assert!(error.contains(expected), "{error}");
-        }
-        assert!(error.contains(root.path().to_str().unwrap()), "{error}");
-        assert!(!error.contains("path=a.rs reason=unstable"), "{error}");
-        assert_eq!(watched.io_profile.full_source_verifications, 0);
-    }
-
-    #[test]
-    fn deleted_directories_and_deleted_scopes_are_unwatched_without_blocking() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("src/nested/deep")).unwrap();
-        std::fs::create_dir_all(root.path().join("tests")).unwrap();
-        std::fs::write(root.path().join("src/a.rs"), "keep\n").unwrap();
-        std::fs::write(root.path().join("src/nested/deep/b.rs"), "remove_me\n").unwrap();
-        let mut watched = Watched::new(Spec {
-            root: root.path().into(),
-            scopes: vec!["src".into(), "tests".into()],
-            globs: vec!["*.rs".into()],
-            excludes: vec![],
-            default_excludes: true,
-            prewarm: false,
-            policy: Default::default(),
-            allow_worktrees: false,
-            managed_parent: None,
-        })
-        .unwrap();
-        assert!(watched.watched_dirs.contains(Path::new("src/nested/deep")));
-        assert!(watched.watched_dirs.contains(Path::new("tests")));
-
-        // Delete the nested directory tree and recreate an empty directory at the same path.
-        std::fs::remove_dir_all(root.path().join("src/nested")).unwrap();
-        std::fs::create_dir_all(root.path().join("src/nested")).unwrap();
-
-        let started = Instant::now();
-        loop {
-            watched.maintenance_tick().unwrap();
-            if !watched.watched_dirs.contains(Path::new("src/nested/deep"))
-                && !watched.watched_dirs.contains(Path::new("src/nested"))
-            {
-                break;
-            }
-            assert!(started.elapsed() < Duration::from_secs(3));
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(watched.blocked.is_none());
-        let grep = watched
-            .call("code_grep", json!({"pattern":"remove_me"}))
-            .unwrap();
-        assert_eq!(grep["total_matches"], 0);
-
-        // Deleting a configured scope directory un-watches it immediately even though sync errors
-        // until the scope directory is recreated, then re-watches the recreated directory.
-        std::fs::remove_dir_all(root.path().join("tests")).unwrap();
-        assert!(watched.call("code_sync", json!({})).is_err());
-        assert!(!watched.watched_dirs.contains(Path::new("tests")));
-        std::fs::create_dir_all(root.path().join("tests")).unwrap();
-        watched.call("code_sync", json!({})).unwrap();
-        assert!(watched.watched_dirs.contains(Path::new("tests")));
-    }
-
-    #[test]
-    fn oversized_binary_empty_partial_batch_and_grep_budget_resilience() {
-        let (root, mut watched) = fixture();
-        // 1. Empty 0-byte file read at start=1 in compact mode succeeds with 1 empty line
-        std::fs::write(root.path().join("empty.rs"), "").unwrap();
-        watched.call("code_sync", json!({})).unwrap();
-        let empty_read = watched
-            .call_with_mode(
-                "code_read",
-                json!({"ranges":[{"path":"empty.rs","start":1,"end":50}]}),
-                true,
-            )
-            .unwrap();
-        assert_eq!(empty_read[0]["start"], 1);
-        assert_eq!(empty_read[0]["end"], 1);
-        assert_eq!(empty_read[0]["lines"], json!([""]));
-
-        // 2. Unrelated oversized (> max_file_bytes) files do not poison sync or other reads
-        std::fs::write(
-            root.path().join("oversized.rs"),
-            "x".repeat(watched.spec.policy.max_file_bytes + 128),
-        )
-        .unwrap();
-        watched.call("code_sync", json!({})).unwrap();
-        assert!(watched.blocked.is_none());
-        let valid_read = watched
-            .call(
-                "code_read",
-                json!({"ranges":[{"path":"a.rs","start":1,"end":1}]}),
-            )
-            .unwrap();
-        assert_eq!(valid_read[0]["lines"], json!(["before"]));
-
-        // 3. Compact multi-file batch returns valid snippets + inline diagnostic when one member is missing
-        let partial = watched
-            .call_with_mode(
-                "code_read",
-                json!({"ranges":[
-                    {"path":"a.rs","start":1,"end":1},
-                    {"path":"nonexistent.rs","start":1,"end":10}
-                ]}),
-                true,
-            )
-            .unwrap();
-        assert_eq!(partial.as_array().unwrap().len(), 2);
-        assert_eq!(partial[0]["path"], "a.rs");
-        assert_eq!(partial[0]["lines"], json!(["before"]));
-        assert_eq!(partial[1]["path"], "nonexistent.rs");
-        assert_eq!(partial[1]["sha256"], "READ_UNAVAILABLE");
-        assert!(
-            partial[1]["lines"][0]
-                .as_str()
-                .unwrap()
-                .contains("READ_UNAVAILABLE")
-        );
-
-        // 4. Oversized grep result auto-truncates within 256KiB instead of failing with RESPONSE_BUDGET_EXCEEDED
-        let big_grep_file = (0..500)
-            .map(|i| format!("match_token_{i:04} {}\n", "y".repeat(700)))
-            .collect::<String>();
-        std::fs::write(root.path().join("many.rs"), big_grep_file).unwrap();
-        watched.call("code_sync", json!({})).unwrap();
-        let grep_res = watched
-            .call(
-                "code_grep",
-                json!({"pattern":"match_token_","limit":500}),
-            )
-            .unwrap();
-        assert_eq!(grep_res["truncated"], true);
-        assert!(grep_res["matches"].as_array().unwrap().len() < 500);
-        assert!(!grep_res["matches"].as_array().unwrap().is_empty());
-
-        // 5. Compact single-file out-of-bounds read clamps to valid_tail with EOF_CLAMPED notice
-        let clamped_eof = watched
-            .call_with_mode(
-                "code_read",
-                json!({"ranges":[{"path":"a.rs","start":720,"end":765}]}),
-                true,
-            )
-            .unwrap();
-        assert_eq!(clamped_eof[0]["lines"], json!(["before"]));
-        assert!(
-            clamped_eof[0]["notice"]
-                .as_str()
-                .unwrap()
-                .contains("EOF_CLAMPED")
-        );
-
-        // 6. Sequential slicing & overlap detection emit SEQUENTIAL_SLICE outline and OVERLAP_READ notices
-        let mut sliced_lines = Vec::new();
-        for i in 1..=160 {
-            if i == 140 {
-                sliced_lines.push("pub fn unread_target_fn(x: i32) -> i32 {".to_string());
-            } else {
-                sliced_lines.push(format!("let v_{i} = {i};"));
-            }
-        }
-        std::fs::write(
-            root.path().join("sliced.rs"),
-            format!("{}\n", sliced_lines.join("\n")),
-        )
-        .unwrap();
-        watched.call("code_sync", json!({})).unwrap();
-        let slice1 = watched
-            .call_with_mode(
-                "code_read",
-                json!({"ranges":[{"path":"sliced.rs","start":1,"end":60}]}),
-                true,
-            )
-            .unwrap();
-        let notice1 = slice1[0]["notice"].as_str().unwrap();
-        assert!(notice1.contains("PARTIAL_READ (1..60 of "), "{notice1}");
-        assert!(
-            notice1.contains("L140:pub fn unread_target_fn"),
-            "{notice1}"
-        );
-        assert!(!notice1.contains("SEQUENTIAL_SLICE"), "{notice1}");
-        let slice2 = watched
-            .call_with_mode(
-                "code_read",
-                json!({"ranges":[{"path":"sliced.rs","start":30,"end":100}]}),
-                true,
-            )
-            .unwrap();
-        let notice2 = slice2[0]["notice"].as_str().unwrap();
-        assert!(notice2.contains("OVERLAP_READ"), "{notice2}");
-        assert!(notice2.contains("SEQUENTIAL_SLICE #2"), "{notice2}");
-        assert!(
-            notice2.contains("L140:pub fn unread_target_fn"),
-            "{notice2}"
-        );
-        // Batched multi-range reads in 1 call and distant targeted jumps must NOT trigger SEQUENTIAL_SLICE.
-        let batched = watched
-            .call_with_mode(
-                "code_read",
-                json!({"ranges":[
-                    {"path":"sliced.rs","start":1,"end":20},
-                    {"path":"sliced.rs","start":135,"end":155}
-                ]}),
-                true,
-            )
-            .unwrap();
-        assert!(
-            batched[1]
-                .get("notice")
-                .and_then(Value::as_str)
-                .is_none_or(|n| !n.contains("SEQUENTIAL_SLICE")),
-            "{batched}"
-        );
-        let jumped = watched
-            .call_with_mode(
-                "code_read",
-                json!({"ranges":[{"path":"sliced.rs","start":140,"end":160}]}),
-                true,
-            )
-            .unwrap();
-        let jump_notice = jumped[0].get("notice").and_then(Value::as_str).unwrap_or("");
-        assert!(!jump_notice.contains("SEQUENTIAL_SLICE"), "{jump_notice}");
-    }
-
-    #[test]
-    fn false_omission_prevented_for_deferred_next_ranges_and_escape_hatch_recovers() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut big = String::new();
-        for i in 1..=220 {
-            big.push_str(&format!(
-                "pub const LINE_{i}: &str = \"escaped \\\"payload\\\" \\\\ segment_{i}_abcdefghij\";\n"
-            ));
-        }
-        std::fs::write(dir.path().join("big.rs"), &big).unwrap();
-        let spec = Spec {
-            root: dir.path().into(),
-            scopes: vec![".".into()],
-            globs: vec!["*.rs".into()],
-            excludes: vec![],
-            default_excludes: true,
-            allow_worktrees: false,
-            prewarm: false,
-            policy: Default::default(),
-            managed_parent: None,
-        };
-        let mut watched = Watched::new(spec).unwrap();
-        watched.set_caller_id(77);
-
-        let mut batch_args = json!({
-            "ranges": [
-                {"path": "big.rs", "start": 1, "end": 95},
-                {"path": "big.rs", "start": 120, "end": 180}
-            ]
-        });
-        let _ = watched
-            .call_raw_json("code_read", &mut batch_args, true, None)
-            .unwrap()
-            .unwrap();
-
-        // Both the trimmed tail of range 1 (75..95) and deferred range 2 (120..180) must NOT emit OVERLAP_READ.
-        let mut tail_args = json!({
-            "ranges": [{"path": "big.rs", "start": 75, "end": 95}]
-        });
-        let tail_raw = watched
-            .call_raw_json("code_read", &mut tail_args, true, None)
-            .unwrap()
-            .unwrap();
-        let tail_val: Value = serde_json::from_str(tail_raw.get()).unwrap();
-        let tail_notice = tail_val[0]["notice"].as_str().unwrap_or("");
-        assert!(
-            !tail_notice.contains("OVERLAP_READ:"),
-            "trimmed tail of idx=0 range must not trigger false OVERLAP_READ: {tail_notice}"
-        );
-
-        let mut follow_args = json!({
-            "ranges": [{"path": "big.rs", "start": 120, "end": 180}]
-        });
-        let follow_raw = watched
-            .call_raw_json("code_read", &mut follow_args, true, None)
-            .unwrap()
-            .unwrap();
-        let follow_val: Value = serde_json::from_str(follow_raw.get()).unwrap();
-        let follow_notice = follow_val[0]["notice"].as_str().unwrap_or("");
-        assert!(
-            !follow_notice.contains("OVERLAP_READ:"),
-            "deferred second range must not trigger false OVERLAP_READ: {follow_notice}"
-        );
-
-        let mut repeat1 = json!({
-            "ranges": [{"path": "big.rs", "start": 1, "end": 25}]
-        });
-        let r1_raw = watched
-            .call_raw_json("code_read", &mut repeat1, true, None)
-            .unwrap()
-            .unwrap();
-        let r1_val: Value = serde_json::from_str(r1_raw.get()).unwrap();
-        assert!(
-            r1_val[0]["notice"]
-                .as_str()
-                .is_some_and(|n| n.contains("OVERLAP_READ:")),
-            "expected OVERLAP_READ on first repeat: {r1_val}"
-        );
-
-        let mut repeat2 = json!({
-            "ranges": [{"path": "big.rs", "start": 1, "end": 25}]
-        });
-        let r2_raw = watched
-            .call_raw_json("code_read", &mut repeat2, true, None)
-            .unwrap()
-            .unwrap();
-        let r2_val: Value = serde_json::from_str(r2_raw.get()).unwrap();
-        let r2_notice = r2_val[0]["notice"].as_str().unwrap_or("");
-        assert!(
-            !r2_notice.contains("OVERLAP_READ:"),
-            "2nd consecutive retry must bypass OVERLAP_READ via escape hatch: {r2_notice}"
-        );
-
-        // Fresh caller session: mixed batch where range 0 (1..55, already read & elided)
-        // must refund its elided bytes so fresh range 1 (180..215) still gets recorded.
-        watched.set_caller_id(88);
-        let mut seed_head = json!({
-            "ranges": [{"path": "big.rs", "start": 1, "end": 55}]
-        });
-        let _ = watched.call_raw_json("code_read", &mut seed_head, true, None).unwrap().unwrap();
-        let mut mixed = json!({
-            "ranges": [
-                {"path": "big.rs", "start": 1, "end": 55},
-                {"path": "big.rs", "start": 180, "end": 215}
-            ]
-        });
-        let mixed_raw = watched
-            .call_raw_json("code_read", &mut mixed, true, None)
-            .unwrap()
-            .unwrap();
-        let mixed_val: Value = serde_json::from_str(mixed_raw.get()).unwrap();
-        assert!(
-            mixed_val[0]["notice"]
-                .as_str()
-                .is_some_and(|n| n.contains("OVERLAP_READ:")),
-            "expected range 0 OVERLAP_READ in mixed batch: {mixed_val}"
-        );
-        let mut repeat_tail = json!({
-            "ranges": [{"path": "big.rs", "start": 180, "end": 215}]
-        });
-        let tail_rep_raw = watched
-            .call_raw_json("code_read", &mut repeat_tail, true, None)
-            .unwrap()
-            .unwrap();
-        let tail_rep_val: Value = serde_json::from_str(tail_rep_raw.get()).unwrap();
-        assert!(
-            tail_rep_val[0]["notice"]
-                .as_str()
-                .is_some_and(|n| n.contains("OVERLAP_READ:")),
-            "fresh range 1 after elided range 0 must be recorded and elided on repeat: {tail_rep_val}"
-        );
-    }
-
-    #[test]
-    fn grep_then_read_and_wide_read_emit_bounded_efficiency_tips() {
-        let root = tempfile::tempdir().unwrap();
-        let big_src: String = (1..=260)
-            .map(|i| format!("pub fn sample_fn_{i}() -> usize {{ {i} }}\n"))
-            .collect();
-        std::fs::write(root.path().join("wide.rs"), big_src).unwrap();
-        let spec = Spec {
-            root: root.path().into(),
-            scopes: vec![".".into()],
-            globs: vec!["*.rs".into()],
-            excludes: vec![],
-            default_excludes: true,
-            prewarm: false,
-            policy: crate::policy::MemoryPolicy::default(),
-            allow_worktrees: false,
-            managed_parent: None,
-        };
-        let mut watched = Watched::new(spec).unwrap();
-
-        // 1. grep followed by read on the same file emits 1x code_context tip.
-        watched.set_caller_id(501);
-        let mut grep_args = json!({ "pattern": "sample_fn_10()" });
-        let grep_raw = watched
-            .call_raw_json("code_grep", &mut grep_args, true, None)
-            .unwrap()
-            .unwrap();
-        let grep_val: Value = serde_json::from_str(grep_raw.get()).unwrap();
-        assert_eq!(grep_val["total_matches"], 1);
-        let mut read_after_grep = json!({
-            "ranges": [{ "path": "wide.rs", "start": 1, "end": 20 }]
-        });
-        let raw1 = watched
-            .call_raw_json("code_read", &mut read_after_grep, true, None)
-            .unwrap()
-            .unwrap();
-        let v1: Value = serde_json::from_str(raw1.get()).unwrap();
-        assert!(
-            v1[0]["notice"]
-                .as_str()
-                .is_some_and(|n| n.contains("grep+read on same file")),
-            "expected grep+read tip, got notice={:?}",
-            v1[0]["notice"]
-        );
-
-        // 2. Wide 1-range read (>=120 lines) emits 1x outline/symbol/compress tip.
-        watched.set_caller_id(502);
-        let mut wide_read = json!({
-            "ranges": [{ "path": "wide.rs", "start": 1, "end": 135 }]
-        });
-        let raw2 = watched
-            .call_raw_json("code_read", &mut wide_read, true, None)
-            .unwrap()
-            .unwrap();
-        let v2: Value = serde_json::from_str(raw2.get()).unwrap();
-        assert!(
-            v2[0]["notice"]
-                .as_str()
-                .is_some_and(|n| n.contains("wide range read")),
-            "expected wide range read tip, got notice={:?}",
-            v2[0]["notice"]
-        );
-
-        // Second wide read by same caller does not repeat tip.
-        let mut wide_read_2 = json!({
-            "ranges": [{ "path": "wide.rs", "start": 136, "end": 255 }]
-        });
-        let raw3 = watched
-            .call_raw_json("code_read", &mut wide_read_2, true, None)
-            .unwrap()
-            .unwrap();
-        let v3: Value = serde_json::from_str(raw3.get()).unwrap();
-        assert!(
-            !v3[0]["notice"]
-                .as_str()
-                .is_some_and(|n| n.contains("wide range read")),
-            "wide range tip must be bounded to 1x per caller, got notice={:?}",
-            v3[0]["notice"]
-        );
-    }
-
-    #[test]
-    fn multi_range_and_dynamic_budget_do_not_record_undelivered_lines_as_overlap() {
-        let dir = tempfile::tempdir().unwrap();
-        let long_line = "let payload_line = \"value_with_escapes_and_padding_0123456789\";";
-        let file_a: String = (1..=120)
-            .map(|i| format!("fn a_{i:03}() {{ {long_line} }} // #{i}\n"))
-            .collect();
-        let file_b: String = (1..=80)
-            .map(|i| format!("fn b_{i:03}() {{ {long_line} }} // #{i}\n"))
-            .collect();
-        std::fs::write(dir.path().join("a.rs"), &file_a).unwrap();
-        std::fs::write(dir.path().join("b.rs"), &file_b).unwrap();
-        let spec = Spec {
-            root: dir.path().into(),
-            scopes: vec![".".into()],
-            globs: vec!["*.rs".into()],
-            excludes: vec![],
-            default_excludes: true,
-            prewarm: false,
-            policy: crate::policy::MemoryPolicy::default(),
-            allow_worktrees: false,
-            managed_parent: None,
-        };
-        let mut watched = Watched::new(spec).unwrap();
-        watched.set_caller_id(777);
-        watched.set_inline_budget(Some(3_600));
-
-        // Call 1: multi-range batch whose snippet 0 alone exceeds 3_600B dynamic budget
-        // and snippet 1 would be deferred to `next_ranges`.
-        let mut batch_args = json!({
-            "ranges": [
-                {"path": "a.rs", "start": 1, "end": 100},
-                {"path": "b.rs", "start": 1, "end": 60}
-            ]
-        });
-        let _ = watched
-            .call_raw_json("code_read", &mut batch_args, true, None)
-            .unwrap()
-            .unwrap();
-
-        // Call 2: follow-up on tail lines of a.rs (70..100) that could be trimmed at 3_600B
-        // must NOT trigger OVERLAP_READ.
-        let mut tail_args = json!({
-            "ranges": [{"path": "a.rs", "start": 70, "end": 100}]
-        });
-        let tail_raw = watched
-            .call_raw_json("code_read", &mut tail_args, true, None)
-            .unwrap()
-            .unwrap();
-        let tail_val: Value = serde_json::from_str(tail_raw.get()).unwrap();
-        assert!(
-            !tail_val[0]["notice"]
-                .as_str()
-                .is_some_and(|n| n.contains("OVERLAP_READ:")),
-            "undelivered tail lines 70..100 must not emit OVERLAP_READ: {tail_val}"
-        );
-
-        // Call 3: follow-up on b.rs (snippet 1 deferred to next_ranges) must NOT emit OVERLAP_READ.
-        let mut b_args = json!({
-            "ranges": [{"path": "b.rs", "start": 1, "end": 60}]
-        });
-        let b_raw = watched
-            .call_raw_json("code_read", &mut b_args, true, None)
-            .unwrap()
-            .unwrap();
-        let b_val: Value = serde_json::from_str(b_raw.get()).unwrap();
-        assert!(
-            !b_val[0]["notice"]
-                .as_str()
-                .is_some_and(|n| n.contains("OVERLAP_READ:")),
-            "deferred second snippet b.rs must not emit OVERLAP_READ: {b_val}"
-        );
-
-        // Partial OVERLAP_READ on snippet 0 (1..12 inside 1..90) must NOT under-subtract
-        // remaining_record_budget at default 7399B budget and falsely pre-record snippet 1.
-        watched.set_caller_id(778);
-        watched.set_inline_budget(None);
-        let mut seed_small = json!({
-            "ranges": [{"path": "a.rs", "start": 1, "end": 12}]
-        });
-        let _ = watched
-            .call_raw_json("code_read", &mut seed_small, true, None)
-            .unwrap()
-            .unwrap();
-        let mut partial_batch = json!({
-            "ranges": [
-                {"path": "a.rs", "start": 1, "end": 90},
-                {"path": "b.rs", "start": 1, "end": 60}
-            ]
-        });
-        let pb_raw = watched
-            .call_raw_json("code_read", &mut partial_batch, true, None)
-            .unwrap()
-            .unwrap();
-        let pb_val: Value = serde_json::from_str(pb_raw.get()).unwrap();
-        assert!(
-            pb_val[0]["notice"]
-                .as_str()
-                .is_some_and(|n| n.contains("OVERLAP_READ: lines 1..12")),
-            "expected partial OVERLAP_READ on snippet 0: {pb_val}"
-        );
-        let mut b_followup = json!({
-            "ranges": [{"path": "b.rs", "start": 1, "end": 60}]
-        });
-        let bf_raw = watched
-            .call_raw_json("code_read", &mut b_followup, true, None)
-            .unwrap()
-            .unwrap();
-        let bf_val: Value = serde_json::from_str(bf_raw.get()).unwrap();
-        assert!(
-            !bf_val[0]["notice"]
-                .as_str()
-                .is_some_and(|n| n.contains("OVERLAP_READ:")),
-            "partial overlap on snippet 0 must not pre-record deferred snippet 1 b.rs: {bf_val}"
-        );
-    }
-
-    #[test]
-    fn targeted_mid_file_read_omits_partial_read_outline_noise() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut body = String::new();
-        for i in 1..=260 {
-            if i % 15 == 0 {
-                body.push_str(&format!("pub fn func_{i}() -> usize {{ {i} }}\n"));
-            } else {
-                body.push_str(&format!("// line {i}\n"));
-            }
-        }
-        std::fs::write(dir.path().join("big.rs"), &body).unwrap();
-        let spec = Spec {
-            root: dir.path().into(),
-            scopes: vec![".".into()],
-            globs: vec!["*.rs".into()],
-            excludes: vec![],
-            default_excludes: true,
-            prewarm: false,
-            policy: crate::policy::MemoryPolicy::default(),
-            allow_worktrees: false,
-            managed_parent: None,
-        };
-        let mut watched = Watched::new(spec).unwrap();
-        watched.set_caller_id(901);
-
-        let mut mid_args = json!({
-            "ranges": [{"path": "big.rs", "start": 60, "end": 110}]
-        });
-        let mid_raw = watched
-            .call_raw_json("code_read", &mut mid_args, true, None)
-            .unwrap()
-            .unwrap();
-        let mid_val: Value = serde_json::from_str(mid_raw.get()).unwrap();
-        assert!(
-            !mid_val[0]["notice"]
-                .as_str()
-                .is_some_and(|n| n.contains("PARTIAL_READ")),
-            "targeted mid-file read should skip PARTIAL_READ noise: {mid_val}"
-        );
-
-        watched.set_caller_id(902);
-        let mut top_args = json!({
-            "ranges": [{"path": "big.rs", "start": 1, "end": 50}]
-        });
-        let top_raw = watched
-            .call_raw_json("code_read", &mut top_args, true, None)
-            .unwrap()
-            .unwrap();
-        let top_val: Value = serde_json::from_str(top_raw.get()).unwrap();
-        let top_notice = top_val[0]["notice"].as_str().unwrap_or("");
-        assert!(top_notice.contains("PARTIAL_READ (1..50 of 260)"), "{top_notice}");
-        let syms_part = top_notice
-            .split("unread_outline=[")
-            .nth(1)
-            .and_then(|s| s.split(']').next())
-            .unwrap_or("");
-        assert!(
-            syms_part.split(", ").count() <= 5,
-            "expected compact <=5 symbols in PARTIAL_READ: {top_notice}"
-        );
-    }
-
-    #[test]
-    fn empty_file_in_batch_and_page_read_does_not_panic() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("empty.rs"), "").unwrap();
-        std::fs::write(dir.path().join("nonempty.rs"), "pub fn ok() -> usize { 1 }\n").unwrap();
-        let spec = Spec {
-            root: dir.path().into(),
-            scopes: vec![".".into()],
-            globs: vec!["*.rs".into()],
-            excludes: vec![],
-            default_excludes: true,
-            prewarm: false,
-            policy: crate::policy::MemoryPolicy::default(),
-            allow_worktrees: false,
-            managed_parent: None,
-        };
-        let mut watched = Watched::new(spec).unwrap();
-        watched.set_caller_id(903);
-
-        let mut batch_args = json!({
-            "ranges": [
-                {"path": "empty.rs", "start": 1, "end": 5},
-                {"path": "nonempty.rs", "start": 1, "end": 5}
-            ]
-        });
-        let batch_raw = watched
-            .call_raw_json("code_read", &mut batch_args, true, None)
-            .unwrap()
-            .unwrap();
-        let batch_val: Value = serde_json::from_str(batch_raw.get()).unwrap();
-        assert_eq!(batch_val.as_array().unwrap().len(), 2, "{batch_val}");
-
-        let mut page_args = json!({
-            "ranges": [{"path": "empty.rs", "start": 1, "end": 10}],
-            "page": true
-        });
-        let page_raw = watched
-            .call_raw_json("code_read", &mut page_args, true, None)
-            .unwrap()
-            .unwrap();
-        let page_val: Value = serde_json::from_str(page_raw.get()).unwrap();
-        assert_eq!(page_val["page"], true, "{page_val}");
-    }
-}
-
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
 const READ_HISTORY_MAX_ENTRIES: usize = 2048;
 const READ_HISTORY_TTL: Duration = Duration::from_secs(900);
@@ -6718,5 +5637,1086 @@ pub(crate) fn call_cold_direct_read(
             }
         }
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod io_tests {
+    #[test]
+    fn unchanged_metadata_result_preserves_stats_without_running_an_update() {
+        let (_root,mut watched)=fixture();
+        let before=serde_json::to_value(&watched.resident.stats).unwrap();
+        watched
+            .maintenance_tx
+            .try_send((
+                watched.mutation_epoch,
+                Ok(crate::incremental::InventorySnapshot {
+                    stamps: watched.stamps.clone(),
+                    extra_files: watched.extra_files.clone(),
+                    capped_count: watched.capped_files_count,
+                }),
+            ))
+            .unwrap();
+        watched.apply_maintenance().unwrap();
+        assert_eq!(watched.io_profile.maintenance_noop_applies,1);
+        assert_eq!(serde_json::to_value(&watched.resident.stats).unwrap(),before);
+        assert_eq!(watched.last_update["changed_files"],0);
+        assert_eq!(watched.last_update["source_files_read"],0);
+        assert_eq!(watched.last_update["verified_all_source"],false);
+    }
+
+    use super::*;
+
+    #[test]
+    fn busy_roots_earn_a_longer_idle_lease_and_idle_roots_do_not() {
+        assert_eq!(lease_multiplier(0), 1);
+        assert_eq!(lease_multiplier(49), 1);
+        assert_eq!(lease_multiplier(50), 2);
+        assert_eq!(lease_multiplier(199), 2);
+        assert_eq!(lease_multiplier(200), 4);
+        assert_eq!(lease_multiplier(499), 4);
+        assert_eq!(lease_multiplier(500), 8);
+        let (_root, mut watched) = fixture();
+        assert!(!watched.idle_for(Duration::from_secs(60)));
+        watched.last_used = Instant::now() - Duration::from_secs(90);
+        assert!(watched.idle_for(Duration::from_secs(60)));
+        watched.source_lookups = 50;
+        assert!(!watched.idle_for(Duration::from_secs(60)));
+        // Under abundant RAM headroom, production-length leases extend via cache_governance.
+        watched.source_lookups = 5;
+        watched.last_used = Instant::now() - Duration::from_secs(1800);
+        assert!(watched.idle_for(Duration::from_secs(900)));
+        assert!(!watched.idle_for_with_headroom(Duration::from_secs(900), true));
+        // Short test timeouts (<60s) preserve exact idle_for behavior even with abundant headroom.
+        watched.last_used = Instant::now() - Duration::from_secs(5);
+        assert!(watched.idle_for_with_headroom(Duration::from_secs(1), true));
+    }
+
+    #[test]
+    fn outline_read_and_multi_pattern_context_with_overlap_dedup_work_end_to_end() {
+        let root = tempfile::tempdir().unwrap();
+        let mut body = String::new();
+        body.push_str("pub fn alpha_entry(x: usize) -> usize {\n");
+        for i in 0..25 {
+            body.push_str(&format!("    let v{i} = x + {i};\n"));
+        }
+        body.push_str("    x + 1\n}\n\npub struct BetaConfig {\n    pub limit: usize,\n}\n");
+        std::fs::write(root.path().join("lib.rs"), &body).unwrap();
+        let spec = Spec {
+            root: root.path().into(),
+            scopes: vec![".".into()],
+            globs: vec!["*.rs".into()],
+            excludes: vec![],
+            default_excludes: true,
+            prewarm: false,
+            policy: Default::default(),
+            allow_worktrees: false,
+            managed_parent: None,
+        };
+        let mut watched = Watched::new(spec).unwrap();
+        watched.set_caller_id(42);
+
+        // 1. Outline mode compresses full file to compact symbol/line index (~80%+ savings),
+        // even when caller passes an end line > 500 (e.g. 1..2500 on a large file).
+        let mut outline_args = json!({
+            "ranges": [{"path": "lib.rs", "start": 1, "end": 2500}],
+            "outline": true
+        });
+        let raw_outline = watched
+            .call_raw_json("code_read", &mut outline_args, true, None)
+            .unwrap()
+            .unwrap();
+        let parsed_outline: Value = serde_json::from_str(raw_outline.get()).unwrap();
+        let notice = parsed_outline[0]["notice"].as_str().unwrap();
+        assert!(notice.contains("OUTLINE_MODE"), "{notice}");
+        let out_lines = parsed_outline[0]["lines"].as_array().unwrap();
+        assert!(out_lines.iter().any(|l| l.as_str().unwrap().contains("alpha_entry")));
+        assert!(out_lines.iter().any(|l| l.as_str().unwrap().contains("BetaConfig")));
+
+        // 2. Multi-pattern code_context resolves 2 symbols in 1 turn
+        let mut multi_args = json!({
+            "pattern": "alpha_entry",
+            "patterns": ["BetaConfig"],
+            "radius": 10
+        });
+        let raw_multi = watched
+            .call_raw_json("code_context", &mut multi_args, true, None)
+            .unwrap()
+            .unwrap();
+        let vm: Value = serde_json::from_str(raw_multi.get()).unwrap();
+        assert!(vm["search"]["matches"].as_array().unwrap().len() >= 2, "{vm}");
+
+        // 3. Re-querying an already-read >=12-line span via code_context emits OVERLAP_READ notice
+        let mut read_args = json!({
+            "ranges": [{"path": "lib.rs", "start": 1, "end": 30}]
+        });
+        let _ = watched
+            .call_raw_json("code_read", &mut read_args, true, None)
+            .unwrap()
+            .unwrap();
+        let mut ctx_args = json!({
+            "pattern": "let v10",
+            "paths": ["lib.rs"],
+            "radius": 20
+        });
+        let raw_ctx = watched
+            .call_raw_json("code_context", &mut ctx_args, true, None)
+            .unwrap()
+            .unwrap();
+        let vc: Value = serde_json::from_str(raw_ctx.get()).unwrap();
+        let has_overlap = vc["snippets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["notice"].as_str().is_some_and(|n| n.contains("OVERLAP_READ:")));
+        assert!(has_overlap, "expected cross-call OVERLAP_READ on code_context: {vc}");
+
+        // 4. Match-centered compact grep truncation keeps deep matches visible inside 240B cap
+        let long_line = format!("{}TARGET_NEEDLE_99{}", "a".repeat(500), "b".repeat(500));
+        let centered = truncate_grep_line_centered(&long_line, "TARGET_NEEDLE_99", false, false, 240);
+        assert!(centered.contains("TARGET_NEEDLE_99"), "{centered}");
+        assert!(centered.len() <= 250, "len={}", centered.len());
+
+        // 5. Symbol-targeted code_read jumps directly to `BetaConfig` without slicing lines 1..29
+        let mut sym_args = json!({
+            "ranges": [{"path": "lib.rs", "start": 1, "end": 1}],
+            "symbol": "BetaConfig"
+        });
+        let raw_sym = watched
+            .call_raw_json("code_read", &mut sym_args, true, None)
+            .unwrap()
+            .unwrap();
+        let vs: Value = serde_json::from_str(raw_sym.get()).unwrap();
+        assert_eq!(vs[0]["start"], 30, "{vs}");
+        assert!(vs[0]["lines"][0].as_str().unwrap().contains("BetaConfig"), "{vs}");
+    }
+
+    fn fixture() -> (tempfile::TempDir, Watched) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.rs"), "before\n").unwrap();
+        let spec = Spec {
+            root: root.path().into(),
+            scopes: vec![".".into()],
+            globs: vec!["*.rs".into()],
+            excludes: vec![],
+            default_excludes: true,
+            prewarm: false,
+            policy: Default::default(),
+            allow_worktrees: false,
+            managed_parent: None,
+        };
+        let mut watched = Watched::new(spec).unwrap();
+        for directory in watched.watched_dirs.clone() {
+            watched
+                .watcher
+                .unwatch(&root.path().join(directory))
+                .unwrap();
+        }
+        (root, watched)
+    }
+
+    #[test]
+    fn missed_membership_is_recovered_by_bounded_metadata_safety_scan() {
+        let (root, mut watched) = fixture();
+        let before = watched.io_profile.full_inventory_scans;
+        watched.schedule_maintenance();
+        assert_eq!(watched.io_profile.full_inventory_scans, before);
+        std::fs::write(root.path().join("missed.rs"), "missed_marker\n").unwrap();
+        watched.last_reconcile = Instant::now() - RECONCILE_INTERVAL - Duration::from_secs(1);
+        watched.schedule_maintenance();
+        let started = Instant::now();
+        loop {
+            let result = watched
+                .call("code_grep", json!({"pattern":"missed_marker"}))
+                .unwrap();
+            if result["total_matches"] == 1 {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(watched.io_profile.full_inventory_scans, before + 1);
+        assert_eq!(watched.io_profile.full_source_verifications, 0);
+        assert_eq!(watched.io_profile.source_files_read, 1);
+    }
+
+    #[test]
+    fn live_hash_miss_refreshes_requested_file_without_full_source_verification() {
+        let (root, mut watched) = fixture();
+        std::fs::write(root.path().join("a.rs"), "after\n").unwrap();
+        let before = watched.io_profile.full_inventory_scans;
+        let result = watched
+            .call(
+                "code_read",
+                json!({"ranges":[{"path":"a.rs","start":1,"end":1}]}),
+            )
+            .unwrap();
+        assert_eq!(result[0]["lines"], json!(["after"]));
+        assert_eq!(watched.io_profile.full_inventory_scans, before);
+        assert_eq!(watched.io_profile.full_source_verifications, 0);
+        assert_eq!(watched.io_profile.source_files_read, 1);
+        assert_eq!(watched.transparent_read_recoveries, 1);
+    }
+
+    #[test]
+    fn stale_cached_search_and_context_fail_with_live_disk_guidance() {
+        for operation in ["code_grep", "code_context"] {
+            let (root, mut watched) = fixture();
+            let query = json!({"pattern":"before"});
+            let first = watched.call(operation, query.clone()).unwrap();
+            assert_eq!(first["freshness"]["basis"], "watcher_snapshot");
+            // Watchers are disabled in this fixture to reproduce delayed delivery.
+            std::fs::write(root.path().join("a.rs"), "changed after cache\n").unwrap();
+            let before = watched.io_profile.full_source_verifications;
+            let error = watched.call(operation, query).unwrap_err().to_string();
+            assert!(error.contains("STALE_INDEX"), "{operation}: {error}");
+            assert!(error.contains("path=a.rs"), "{error}");
+            assert!(error.contains(root.path().to_str().unwrap()), "{error}");
+            assert!(error.contains("live disk read"), "{error}");
+            assert_eq!(watched.io_profile.full_source_verifications, before);
+            let read = watched
+                .call(
+                    "code_read",
+                    json!({"ranges":[{"path":"a.rs","start":1,"end":1}]}),
+                )
+                .unwrap();
+            assert_eq!(read[0]["lines"], json!(["changed after cache"]));
+            let recovered = watched
+                .call(operation, json!({"pattern":"changed after cache"}))
+                .unwrap();
+            assert_eq!(recovered["freshness"]["full_disk_verified"], false);
+        }
+    }
+
+    #[test]
+    fn zero_match_on_a_known_changed_file_is_not_a_silent_absence_claim() {
+        for operation in ["code_grep", "code_context"] {
+            let (root, mut watched) = fixture();
+            std::fs::write(root.path().join("a.rs"), "new_marker\n").unwrap();
+            let error = watched
+                .call(
+                    operation,
+                    json!({
+                        "pattern":"new_marker","paths":["a.rs"],
+                    }),
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("STALE_INDEX"), "{operation}: {error}");
+            let error = watched
+                .call(
+                    operation,
+                    json!({
+                        "pattern":"new_marker","glob":"a.rs",
+                    }),
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("STALE_INDEX"), "{operation}: {error}");
+            assert_eq!(watched.io_profile.full_source_verifications, 0);
+        }
+    }
+
+    #[test]
+    fn unscoped_zero_result_admits_that_new_content_is_not_completely_verified() {
+        let (root, mut watched) = fixture();
+        std::fs::write(root.path().join("new.rs"), "not_yet_indexed\n").unwrap();
+        for operation in ["code_grep", "code_context"] {
+            let result = watched
+                .call(operation, json!({"pattern":"not_yet_indexed"}))
+                .unwrap();
+            assert_eq!(result["freshness"]["full_disk_verified"], false);
+            assert!(
+                result["freshness"]["notice"]
+                    .as_str()
+                    .unwrap()
+                    .contains("code_sync")
+            );
+            let error = watched
+                .call(
+                    operation,
+                    json!({
+                        "pattern":"not_yet_indexed","paths":["new.rs"],
+                    }),
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("TARGET_NOT_INDEXED"), "{error}");
+        }
+        let files = watched
+            .call("code_files", json!({"glob":"new.rs"}))
+            .unwrap();
+        assert_eq!(files["total_matches"], 0);
+        assert_eq!(files["freshness"]["full_disk_verified"], false);
+    }
+
+    #[test]
+    fn deleted_hit_cannot_be_returned_from_a_cached_snapshot() {
+        let (root, mut watched) = fixture();
+        watched
+            .call("code_context", json!({"pattern":"before"}))
+            .unwrap();
+        std::fs::remove_file(root.path().join("a.rs")).unwrap();
+        for operation in ["code_grep", "code_context", "code_files"] {
+            let args = if operation == "code_files" {
+                json!({"glob":"a.rs"})
+            } else {
+                json!({"pattern":"before"})
+            };
+            let error = watched.call(operation, args).unwrap_err().to_string();
+            assert!(error.contains("STALE_INDEX"), "{operation}: {error}");
+        }
+    }
+
+    #[test]
+    fn cached_context_checks_bytes_even_if_length_and_mtime_are_preserved() {
+        let (root, mut watched) = fixture();
+        let query = json!({"pattern":"before"});
+        watched.call("code_context", query.clone()).unwrap();
+        let path = root.path().join("a.rs");
+        let modified = path.metadata().unwrap().modified().unwrap();
+        std::fs::write(&path, "after!\n").unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        let error = watched.call("code_context", query).unwrap_err().to_string();
+        assert!(
+            error.contains("STALE_INDEX") && error.contains("path=a.rs"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn overflow_still_performs_full_verification() {
+        let (root, mut watched) = fixture();
+        std::fs::write(root.path().join("a.rs"), "overflow_marker\n").unwrap();
+        watched.overflow.store(true, Ordering::Release);
+        let result = watched
+            .call("code_grep", json!({"pattern":"overflow_marker"}))
+            .unwrap();
+        assert_eq!(result["total_matches"], 1);
+        assert_eq!(watched.io_profile.full_source_verifications, 1);
+        assert_eq!(watched.io_profile.source_files_read, 1);
+    }
+
+    #[test]
+    fn grown_file_is_refreshed_before_rejecting_a_snapshot_eof_range() {
+        let (root, mut watched) = fixture();
+        std::fs::write(root.path().join("a.rs"), "before\nnew second line\n").unwrap();
+        let result = watched
+            .call(
+                "code_read",
+                json!({
+                    "ranges":[{"path":"a.rs","start":2,"end":2}]
+                }),
+            )
+            .unwrap();
+        assert_eq!(result[0]["lines"], json!(["new second line"]));
+        assert_eq!(watched.io_profile.full_source_verifications, 0);
+        assert_eq!(watched.io_profile.source_files_read, 1);
+    }
+
+    #[test]
+    fn invalid_read_range_names_root_path_requested_bounds_and_actual_line_count() {
+        let (root, mut watched) = fixture();
+        let error = watched
+            .call(
+                "code_read",
+                json!({
+                    "ranges":[{"path":"a.rs","start":720,"end":765}]
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        for expected in [
+            "READ_RANGE_OUT_OF_BOUNDS",
+            "path=a.rs",
+            "requested=720..765",
+            "indexed_lines=1",
+            "Do not repeat",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(error.contains(root.path().to_str().unwrap()), "{error}");
+        assert_eq!(watched.io_profile.full_source_verifications, 0);
+    }
+
+    #[test]
+    fn missing_batch_member_is_reported_without_mislabeling_valid_members() {
+        let (root, mut watched) = fixture();
+        let error = watched
+            .call(
+                "code_read",
+                json!({"ranges":[
+                    {"path":"a.rs","start":1,"end":1},
+                    {"path":"missing.rs","start":1,"end":1}
+                ]}),
+            )
+            .unwrap_err()
+            .to_string();
+        for expected in [
+            "READ_UNAVAILABLE",
+            "path=missing.rs",
+            "reason=missing_on_disk",
+            "Batch failed atomically",
+            "no partial success",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(error.contains(root.path().to_str().unwrap()), "{error}");
+        assert!(!error.contains("path=a.rs reason=unstable"), "{error}");
+        assert_eq!(watched.io_profile.full_source_verifications, 0);
+    }
+
+    #[test]
+    fn deleted_directories_and_deleted_scopes_are_unwatched_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src/nested/deep")).unwrap();
+        std::fs::create_dir_all(root.path().join("tests")).unwrap();
+        std::fs::write(root.path().join("src/a.rs"), "keep\n").unwrap();
+        std::fs::write(root.path().join("src/nested/deep/b.rs"), "remove_me\n").unwrap();
+        let mut watched = Watched::new(Spec {
+            root: root.path().into(),
+            scopes: vec!["src".into(), "tests".into()],
+            globs: vec!["*.rs".into()],
+            excludes: vec![],
+            default_excludes: true,
+            prewarm: false,
+            policy: Default::default(),
+            allow_worktrees: false,
+            managed_parent: None,
+        })
+        .unwrap();
+        assert!(watched.watched_dirs.contains(Path::new("src/nested/deep")));
+        assert!(watched.watched_dirs.contains(Path::new("tests")));
+
+        // Delete the nested directory tree and recreate an empty directory at the same path.
+        std::fs::remove_dir_all(root.path().join("src/nested")).unwrap();
+        std::fs::create_dir_all(root.path().join("src/nested")).unwrap();
+
+        let started = Instant::now();
+        loop {
+            watched.maintenance_tick().unwrap();
+            if !watched.watched_dirs.contains(Path::new("src/nested/deep"))
+                && !watched.watched_dirs.contains(Path::new("src/nested"))
+            {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(watched.blocked.is_none());
+        let grep = watched
+            .call("code_grep", json!({"pattern":"remove_me"}))
+            .unwrap();
+        assert_eq!(grep["total_matches"], 0);
+
+        // Deleting a configured scope directory un-watches it immediately even though sync errors
+        // until the scope directory is recreated, then re-watches the recreated directory.
+        std::fs::remove_dir_all(root.path().join("tests")).unwrap();
+        assert!(watched.call("code_sync", json!({})).is_err());
+        assert!(!watched.watched_dirs.contains(Path::new("tests")));
+        std::fs::create_dir_all(root.path().join("tests")).unwrap();
+        watched.call("code_sync", json!({})).unwrap();
+        assert!(watched.watched_dirs.contains(Path::new("tests")));
+    }
+
+    #[test]
+    fn oversized_binary_empty_partial_batch_and_grep_budget_resilience() {
+        let (root, mut watched) = fixture();
+        // 1. Empty 0-byte file read at start=1 in compact mode succeeds with 1 empty line
+        std::fs::write(root.path().join("empty.rs"), "").unwrap();
+        watched.call("code_sync", json!({})).unwrap();
+        let empty_read = watched
+            .call_with_mode(
+                "code_read",
+                json!({"ranges":[{"path":"empty.rs","start":1,"end":50}]}),
+                true,
+            )
+            .unwrap();
+        assert_eq!(empty_read[0]["start"], 1);
+        assert_eq!(empty_read[0]["end"], 1);
+        assert_eq!(empty_read[0]["lines"], json!([""]));
+
+        // 2. Unrelated oversized (> max_file_bytes) files do not poison sync or other reads
+        std::fs::write(
+            root.path().join("oversized.rs"),
+            "x".repeat(watched.spec.policy.max_file_bytes + 128),
+        )
+        .unwrap();
+        watched.call("code_sync", json!({})).unwrap();
+        assert!(watched.blocked.is_none());
+        let valid_read = watched
+            .call(
+                "code_read",
+                json!({"ranges":[{"path":"a.rs","start":1,"end":1}]}),
+            )
+            .unwrap();
+        assert_eq!(valid_read[0]["lines"], json!(["before"]));
+
+        // 3. Compact multi-file batch returns valid snippets + inline diagnostic when one member is missing
+        let partial = watched
+            .call_with_mode(
+                "code_read",
+                json!({"ranges":[
+                    {"path":"a.rs","start":1,"end":1},
+                    {"path":"nonexistent.rs","start":1,"end":10}
+                ]}),
+                true,
+            )
+            .unwrap();
+        assert_eq!(partial.as_array().unwrap().len(), 2);
+        assert_eq!(partial[0]["path"], "a.rs");
+        assert_eq!(partial[0]["lines"], json!(["before"]));
+        assert_eq!(partial[1]["path"], "nonexistent.rs");
+        assert_eq!(partial[1]["sha256"], "READ_UNAVAILABLE");
+        assert!(
+            partial[1]["lines"][0]
+                .as_str()
+                .unwrap()
+                .contains("READ_UNAVAILABLE")
+        );
+
+        // 4. Oversized grep result auto-truncates within 256KiB instead of failing with RESPONSE_BUDGET_EXCEEDED
+        let big_grep_file = (0..500)
+            .map(|i| format!("match_token_{i:04} {}\n", "y".repeat(700)))
+            .collect::<String>();
+        std::fs::write(root.path().join("many.rs"), big_grep_file).unwrap();
+        watched.call("code_sync", json!({})).unwrap();
+        let grep_res = watched
+            .call(
+                "code_grep",
+                json!({"pattern":"match_token_","limit":500}),
+            )
+            .unwrap();
+        assert_eq!(grep_res["truncated"], true);
+        assert!(grep_res["matches"].as_array().unwrap().len() < 500);
+        assert!(!grep_res["matches"].as_array().unwrap().is_empty());
+
+        // 5. Compact single-file out-of-bounds read clamps to valid_tail with EOF_CLAMPED notice
+        let clamped_eof = watched
+            .call_with_mode(
+                "code_read",
+                json!({"ranges":[{"path":"a.rs","start":720,"end":765}]}),
+                true,
+            )
+            .unwrap();
+        assert_eq!(clamped_eof[0]["lines"], json!(["before"]));
+        assert!(
+            clamped_eof[0]["notice"]
+                .as_str()
+                .unwrap()
+                .contains("EOF_CLAMPED")
+        );
+
+        // 6. Sequential slicing & overlap detection emit SEQUENTIAL_SLICE outline and OVERLAP_READ notices
+        let mut sliced_lines = Vec::new();
+        for i in 1..=160 {
+            if i == 140 {
+                sliced_lines.push("pub fn unread_target_fn(x: i32) -> i32 {".to_string());
+            } else {
+                sliced_lines.push(format!("let v_{i} = {i};"));
+            }
+        }
+        std::fs::write(
+            root.path().join("sliced.rs"),
+            format!("{}\n", sliced_lines.join("\n")),
+        )
+        .unwrap();
+        watched.call("code_sync", json!({})).unwrap();
+        let slice1 = watched
+            .call_with_mode(
+                "code_read",
+                json!({"ranges":[{"path":"sliced.rs","start":1,"end":60}]}),
+                true,
+            )
+            .unwrap();
+        let notice1 = slice1[0]["notice"].as_str().unwrap();
+        assert!(notice1.contains("PARTIAL_READ (1..60 of "), "{notice1}");
+        assert!(
+            notice1.contains("L140:pub fn unread_target_fn"),
+            "{notice1}"
+        );
+        assert!(!notice1.contains("SEQUENTIAL_SLICE"), "{notice1}");
+        let slice2 = watched
+            .call_with_mode(
+                "code_read",
+                json!({"ranges":[{"path":"sliced.rs","start":30,"end":100}]}),
+                true,
+            )
+            .unwrap();
+        let notice2 = slice2[0]["notice"].as_str().unwrap();
+        assert!(notice2.contains("OVERLAP_READ"), "{notice2}");
+        assert!(notice2.contains("SEQUENTIAL_SLICE #2"), "{notice2}");
+        assert!(
+            notice2.contains("L140:pub fn unread_target_fn"),
+            "{notice2}"
+        );
+        // Batched multi-range reads in 1 call and distant targeted jumps must NOT trigger SEQUENTIAL_SLICE.
+        let batched = watched
+            .call_with_mode(
+                "code_read",
+                json!({"ranges":[
+                    {"path":"sliced.rs","start":1,"end":20},
+                    {"path":"sliced.rs","start":135,"end":155}
+                ]}),
+                true,
+            )
+            .unwrap();
+        assert!(
+            batched[1]
+                .get("notice")
+                .and_then(Value::as_str)
+                .is_none_or(|n| !n.contains("SEQUENTIAL_SLICE")),
+            "{batched}"
+        );
+        let jumped = watched
+            .call_with_mode(
+                "code_read",
+                json!({"ranges":[{"path":"sliced.rs","start":140,"end":160}]}),
+                true,
+            )
+            .unwrap();
+        let jump_notice = jumped[0].get("notice").and_then(Value::as_str).unwrap_or("");
+        assert!(!jump_notice.contains("SEQUENTIAL_SLICE"), "{jump_notice}");
+    }
+
+    #[test]
+    fn false_omission_prevented_for_deferred_next_ranges_and_escape_hatch_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut big = String::new();
+        for i in 1..=220 {
+            big.push_str(&format!(
+                "pub const LINE_{i}: &str = \"escaped \\\"payload\\\" \\\\ segment_{i}_abcdefghij\";\n"
+            ));
+        }
+        std::fs::write(dir.path().join("big.rs"), &big).unwrap();
+        let spec = Spec {
+            root: dir.path().into(),
+            scopes: vec![".".into()],
+            globs: vec!["*.rs".into()],
+            excludes: vec![],
+            default_excludes: true,
+            allow_worktrees: false,
+            prewarm: false,
+            policy: Default::default(),
+            managed_parent: None,
+        };
+        let mut watched = Watched::new(spec).unwrap();
+        watched.set_caller_id(77);
+
+        let mut batch_args = json!({
+            "ranges": [
+                {"path": "big.rs", "start": 1, "end": 95},
+                {"path": "big.rs", "start": 120, "end": 180}
+            ]
+        });
+        let _ = watched
+            .call_raw_json("code_read", &mut batch_args, true, None)
+            .unwrap()
+            .unwrap();
+
+        // Both the trimmed tail of range 1 (75..95) and deferred range 2 (120..180) must NOT emit OVERLAP_READ.
+        let mut tail_args = json!({
+            "ranges": [{"path": "big.rs", "start": 75, "end": 95}]
+        });
+        let tail_raw = watched
+            .call_raw_json("code_read", &mut tail_args, true, None)
+            .unwrap()
+            .unwrap();
+        let tail_val: Value = serde_json::from_str(tail_raw.get()).unwrap();
+        let tail_notice = tail_val[0]["notice"].as_str().unwrap_or("");
+        assert!(
+            !tail_notice.contains("OVERLAP_READ:"),
+            "trimmed tail of idx=0 range must not trigger false OVERLAP_READ: {tail_notice}"
+        );
+
+        let mut follow_args = json!({
+            "ranges": [{"path": "big.rs", "start": 120, "end": 180}]
+        });
+        let follow_raw = watched
+            .call_raw_json("code_read", &mut follow_args, true, None)
+            .unwrap()
+            .unwrap();
+        let follow_val: Value = serde_json::from_str(follow_raw.get()).unwrap();
+        let follow_notice = follow_val[0]["notice"].as_str().unwrap_or("");
+        assert!(
+            !follow_notice.contains("OVERLAP_READ:"),
+            "deferred second range must not trigger false OVERLAP_READ: {follow_notice}"
+        );
+
+        let mut repeat1 = json!({
+            "ranges": [{"path": "big.rs", "start": 1, "end": 25}]
+        });
+        let r1_raw = watched
+            .call_raw_json("code_read", &mut repeat1, true, None)
+            .unwrap()
+            .unwrap();
+        let r1_val: Value = serde_json::from_str(r1_raw.get()).unwrap();
+        assert!(
+            r1_val[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("OVERLAP_READ:")),
+            "expected OVERLAP_READ on first repeat: {r1_val}"
+        );
+
+        let mut repeat2 = json!({
+            "ranges": [{"path": "big.rs", "start": 1, "end": 25}]
+        });
+        let r2_raw = watched
+            .call_raw_json("code_read", &mut repeat2, true, None)
+            .unwrap()
+            .unwrap();
+        let r2_val: Value = serde_json::from_str(r2_raw.get()).unwrap();
+        let r2_notice = r2_val[0]["notice"].as_str().unwrap_or("");
+        assert!(
+            !r2_notice.contains("OVERLAP_READ:"),
+            "2nd consecutive retry must bypass OVERLAP_READ via escape hatch: {r2_notice}"
+        );
+
+        // Fresh caller session: mixed batch where range 0 (1..55, already read & elided)
+        // must refund its elided bytes so fresh range 1 (180..215) still gets recorded.
+        watched.set_caller_id(88);
+        let mut seed_head = json!({
+            "ranges": [{"path": "big.rs", "start": 1, "end": 55}]
+        });
+        let _ = watched.call_raw_json("code_read", &mut seed_head, true, None).unwrap().unwrap();
+        let mut mixed = json!({
+            "ranges": [
+                {"path": "big.rs", "start": 1, "end": 55},
+                {"path": "big.rs", "start": 180, "end": 215}
+            ]
+        });
+        let mixed_raw = watched
+            .call_raw_json("code_read", &mut mixed, true, None)
+            .unwrap()
+            .unwrap();
+        let mixed_val: Value = serde_json::from_str(mixed_raw.get()).unwrap();
+        assert!(
+            mixed_val[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("OVERLAP_READ:")),
+            "expected range 0 OVERLAP_READ in mixed batch: {mixed_val}"
+        );
+        let mut repeat_tail = json!({
+            "ranges": [{"path": "big.rs", "start": 180, "end": 215}]
+        });
+        let tail_rep_raw = watched
+            .call_raw_json("code_read", &mut repeat_tail, true, None)
+            .unwrap()
+            .unwrap();
+        let tail_rep_val: Value = serde_json::from_str(tail_rep_raw.get()).unwrap();
+        assert!(
+            tail_rep_val[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("OVERLAP_READ:")),
+            "fresh range 1 after elided range 0 must be recorded and elided on repeat: {tail_rep_val}"
+        );
+    }
+
+    #[test]
+    fn grep_then_read_and_wide_read_emit_bounded_efficiency_tips() {
+        let root = tempfile::tempdir().unwrap();
+        let big_src: String = (1..=260)
+            .map(|i| format!("pub fn sample_fn_{i}() -> usize {{ {i} }}\n"))
+            .collect();
+        std::fs::write(root.path().join("wide.rs"), big_src).unwrap();
+        let spec = Spec {
+            root: root.path().into(),
+            scopes: vec![".".into()],
+            globs: vec!["*.rs".into()],
+            excludes: vec![],
+            default_excludes: true,
+            prewarm: false,
+            policy: crate::policy::MemoryPolicy::default(),
+            allow_worktrees: false,
+            managed_parent: None,
+        };
+        let mut watched = Watched::new(spec).unwrap();
+
+        // 1. grep followed by read on the same file emits 1x code_context tip.
+        watched.set_caller_id(501);
+        let mut grep_args = json!({ "pattern": "sample_fn_10()" });
+        let grep_raw = watched
+            .call_raw_json("code_grep", &mut grep_args, true, None)
+            .unwrap()
+            .unwrap();
+        let grep_val: Value = serde_json::from_str(grep_raw.get()).unwrap();
+        assert_eq!(grep_val["total_matches"], 1);
+        let mut read_after_grep = json!({
+            "ranges": [{ "path": "wide.rs", "start": 1, "end": 20 }]
+        });
+        let raw1 = watched
+            .call_raw_json("code_read", &mut read_after_grep, true, None)
+            .unwrap()
+            .unwrap();
+        let v1: Value = serde_json::from_str(raw1.get()).unwrap();
+        assert!(
+            v1[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("grep+read on same file")),
+            "expected grep+read tip, got notice={:?}",
+            v1[0]["notice"]
+        );
+
+        // 2. Wide 1-range read (>=120 lines) emits 1x outline/symbol/compress tip.
+        watched.set_caller_id(502);
+        let mut wide_read = json!({
+            "ranges": [{ "path": "wide.rs", "start": 1, "end": 135 }]
+        });
+        let raw2 = watched
+            .call_raw_json("code_read", &mut wide_read, true, None)
+            .unwrap()
+            .unwrap();
+        let v2: Value = serde_json::from_str(raw2.get()).unwrap();
+        assert!(
+            v2[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("wide range read")),
+            "expected wide range read tip, got notice={:?}",
+            v2[0]["notice"]
+        );
+
+        // Second wide read by same caller does not repeat tip.
+        let mut wide_read_2 = json!({
+            "ranges": [{ "path": "wide.rs", "start": 136, "end": 255 }]
+        });
+        let raw3 = watched
+            .call_raw_json("code_read", &mut wide_read_2, true, None)
+            .unwrap()
+            .unwrap();
+        let v3: Value = serde_json::from_str(raw3.get()).unwrap();
+        assert!(
+            !v3[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("wide range read")),
+            "wide range tip must be bounded to 1x per caller, got notice={:?}",
+            v3[0]["notice"]
+        );
+    }
+
+    #[test]
+    fn multi_range_and_dynamic_budget_do_not_record_undelivered_lines_as_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let long_line = "let payload_line = \"value_with_escapes_and_padding_0123456789\";";
+        let file_a: String = (1..=120)
+            .map(|i| format!("fn a_{i:03}() {{ {long_line} }} // #{i}\n"))
+            .collect();
+        let file_b: String = (1..=80)
+            .map(|i| format!("fn b_{i:03}() {{ {long_line} }} // #{i}\n"))
+            .collect();
+        std::fs::write(dir.path().join("a.rs"), &file_a).unwrap();
+        std::fs::write(dir.path().join("b.rs"), &file_b).unwrap();
+        let spec = Spec {
+            root: dir.path().into(),
+            scopes: vec![".".into()],
+            globs: vec!["*.rs".into()],
+            excludes: vec![],
+            default_excludes: true,
+            prewarm: false,
+            policy: crate::policy::MemoryPolicy::default(),
+            allow_worktrees: false,
+            managed_parent: None,
+        };
+        let mut watched = Watched::new(spec).unwrap();
+        watched.set_caller_id(777);
+        watched.set_inline_budget(Some(3_600));
+
+        // Call 1: multi-range batch whose snippet 0 alone exceeds 3_600B dynamic budget
+        // and snippet 1 would be deferred to `next_ranges`.
+        let mut batch_args = json!({
+            "ranges": [
+                {"path": "a.rs", "start": 1, "end": 100},
+                {"path": "b.rs", "start": 1, "end": 60}
+            ]
+        });
+        let _ = watched
+            .call_raw_json("code_read", &mut batch_args, true, None)
+            .unwrap()
+            .unwrap();
+
+        // Call 2: follow-up on tail lines of a.rs (70..100) that could be trimmed at 3_600B
+        // must NOT trigger OVERLAP_READ.
+        let mut tail_args = json!({
+            "ranges": [{"path": "a.rs", "start": 70, "end": 100}]
+        });
+        let tail_raw = watched
+            .call_raw_json("code_read", &mut tail_args, true, None)
+            .unwrap()
+            .unwrap();
+        let tail_val: Value = serde_json::from_str(tail_raw.get()).unwrap();
+        assert!(
+            !tail_val[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("OVERLAP_READ:")),
+            "undelivered tail lines 70..100 must not emit OVERLAP_READ: {tail_val}"
+        );
+
+        // Call 3: follow-up on b.rs (snippet 1 deferred to next_ranges) must NOT emit OVERLAP_READ.
+        let mut b_args = json!({
+            "ranges": [{"path": "b.rs", "start": 1, "end": 60}]
+        });
+        let b_raw = watched
+            .call_raw_json("code_read", &mut b_args, true, None)
+            .unwrap()
+            .unwrap();
+        let b_val: Value = serde_json::from_str(b_raw.get()).unwrap();
+        assert!(
+            !b_val[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("OVERLAP_READ:")),
+            "deferred second snippet b.rs must not emit OVERLAP_READ: {b_val}"
+        );
+
+        // Partial OVERLAP_READ on snippet 0 (1..12 inside 1..90) must NOT under-subtract
+        // remaining_record_budget at default 7399B budget and falsely pre-record snippet 1.
+        watched.set_caller_id(778);
+        watched.set_inline_budget(None);
+        let mut seed_small = json!({
+            "ranges": [{"path": "a.rs", "start": 1, "end": 12}]
+        });
+        let _ = watched
+            .call_raw_json("code_read", &mut seed_small, true, None)
+            .unwrap()
+            .unwrap();
+        let mut partial_batch = json!({
+            "ranges": [
+                {"path": "a.rs", "start": 1, "end": 90},
+                {"path": "b.rs", "start": 1, "end": 60}
+            ]
+        });
+        let pb_raw = watched
+            .call_raw_json("code_read", &mut partial_batch, true, None)
+            .unwrap()
+            .unwrap();
+        let pb_val: Value = serde_json::from_str(pb_raw.get()).unwrap();
+        assert!(
+            pb_val[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("OVERLAP_READ: lines 1..12")),
+            "expected partial OVERLAP_READ on snippet 0: {pb_val}"
+        );
+        let mut b_followup = json!({
+            "ranges": [{"path": "b.rs", "start": 1, "end": 60}]
+        });
+        let bf_raw = watched
+            .call_raw_json("code_read", &mut b_followup, true, None)
+            .unwrap()
+            .unwrap();
+        let bf_val: Value = serde_json::from_str(bf_raw.get()).unwrap();
+        assert!(
+            !bf_val[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("OVERLAP_READ:")),
+            "partial overlap on snippet 0 must not pre-record deferred snippet 1 b.rs: {bf_val}"
+        );
+    }
+
+    #[test]
+    fn targeted_mid_file_read_omits_partial_read_outline_noise() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut body = String::new();
+        for i in 1..=260 {
+            if i % 15 == 0 {
+                body.push_str(&format!("pub fn func_{i}() -> usize {{ {i} }}\n"));
+            } else {
+                body.push_str(&format!("// line {i}\n"));
+            }
+        }
+        std::fs::write(dir.path().join("big.rs"), &body).unwrap();
+        let spec = Spec {
+            root: dir.path().into(),
+            scopes: vec![".".into()],
+            globs: vec!["*.rs".into()],
+            excludes: vec![],
+            default_excludes: true,
+            prewarm: false,
+            policy: crate::policy::MemoryPolicy::default(),
+            allow_worktrees: false,
+            managed_parent: None,
+        };
+        let mut watched = Watched::new(spec).unwrap();
+        watched.set_caller_id(901);
+
+        let mut mid_args = json!({
+            "ranges": [{"path": "big.rs", "start": 60, "end": 110}]
+        });
+        let mid_raw = watched
+            .call_raw_json("code_read", &mut mid_args, true, None)
+            .unwrap()
+            .unwrap();
+        let mid_val: Value = serde_json::from_str(mid_raw.get()).unwrap();
+        assert!(
+            !mid_val[0]["notice"]
+                .as_str()
+                .is_some_and(|n| n.contains("PARTIAL_READ")),
+            "targeted mid-file read should skip PARTIAL_READ noise: {mid_val}"
+        );
+
+        watched.set_caller_id(902);
+        let mut top_args = json!({
+            "ranges": [{"path": "big.rs", "start": 1, "end": 50}]
+        });
+        let top_raw = watched
+            .call_raw_json("code_read", &mut top_args, true, None)
+            .unwrap()
+            .unwrap();
+        let top_val: Value = serde_json::from_str(top_raw.get()).unwrap();
+        let top_notice = top_val[0]["notice"].as_str().unwrap_or("");
+        assert!(top_notice.contains("PARTIAL_READ (1..50 of 260)"), "{top_notice}");
+        let syms_part = top_notice
+            .split("unread_outline=[")
+            .nth(1)
+            .and_then(|s| s.split(']').next())
+            .unwrap_or("");
+        assert!(
+            syms_part.split(", ").count() <= 5,
+            "expected compact <=5 symbols in PARTIAL_READ: {top_notice}"
+        );
+    }
+
+    #[test]
+    fn empty_file_in_batch_and_page_read_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("empty.rs"), "").unwrap();
+        std::fs::write(dir.path().join("nonempty.rs"), "pub fn ok() -> usize { 1 }\n").unwrap();
+        let spec = Spec {
+            root: dir.path().into(),
+            scopes: vec![".".into()],
+            globs: vec!["*.rs".into()],
+            excludes: vec![],
+            default_excludes: true,
+            prewarm: false,
+            policy: crate::policy::MemoryPolicy::default(),
+            allow_worktrees: false,
+            managed_parent: None,
+        };
+        let mut watched = Watched::new(spec).unwrap();
+        watched.set_caller_id(903);
+
+        let mut batch_args = json!({
+            "ranges": [
+                {"path": "empty.rs", "start": 1, "end": 5},
+                {"path": "nonempty.rs", "start": 1, "end": 5}
+            ]
+        });
+        let batch_raw = watched
+            .call_raw_json("code_read", &mut batch_args, true, None)
+            .unwrap()
+            .unwrap();
+        let batch_val: Value = serde_json::from_str(batch_raw.get()).unwrap();
+        assert_eq!(batch_val.as_array().unwrap().len(), 2, "{batch_val}");
+
+        let mut page_args = json!({
+            "ranges": [{"path": "empty.rs", "start": 1, "end": 10}],
+            "page": true
+        });
+        let page_raw = watched
+            .call_raw_json("code_read", &mut page_args, true, None)
+            .unwrap()
+            .unwrap();
+        let page_val: Value = serde_json::from_str(page_raw.get()).unwrap();
+        assert_eq!(page_val["page"], true, "{page_val}");
     }
 }

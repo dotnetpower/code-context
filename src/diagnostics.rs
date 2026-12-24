@@ -3035,13 +3035,13 @@ fn usage_from_homes_with_label(
     let seq_slice_cnt = cctx_calls.iter().filter(|c| c.sequential_slice).count();
     let cctx_misses = cctx_calls.iter().filter(|c| c.cache_miss || c.cache_load_failed).count();
     let cctx_warm = cctx_calls.len().saturating_sub(cctx_misses);
-    let cctx_warm_pct = (!cctx_calls.is_empty()).then(|| 100.0 * cctx_warm as f64 / cctx_calls.len() as f64);
-    let cctx_select_pct = (!lookup_calls.is_empty()).then(|| 100.0 * cctx_calls.len() as f64 / lookup_calls.len() as f64);
+    let cctx_warm_pct = (!cctx_calls.is_empty()).then_some(100.0 * cctx_warm as f64 / cctx_calls.len() as f64);
+    let cctx_select_pct = (!lookup_calls.is_empty()).then_some(100.0 * cctx_calls.len() as f64 / lookup_calls.len() as f64);
 
     let bpe_saved_tokens: u64 = (turns.len() as u64) * bpe_turn_tok;
     let bpe_saved_aic: f64 = turns.iter().map(|t| t.bpe_saved_aic).sum();
     let bpe_surface_pct = (bpe_status.total_surfaces > 0)
-        .then(|| 100.0 * bpe_status.active_surfaces as f64 / bpe_status.total_surfaces as f64);
+        .then_some(100.0 * bpe_status.active_surfaces as f64 / bpe_status.total_surfaces as f64);
 
     let total_in: u64 = turns.iter().map(|t| t.input_tokens).sum();
     let total_cache: u64 = turns.iter().map(|t| t.cache_read_tokens).sum();
@@ -3101,7 +3101,7 @@ fn usage_from_homes_with_label(
             c.avoided_turns * 0.25 * mult
         })
         .sum();
-    let prompt_cache_pct = (total_in > 0).then(|| 100.0 * total_cache as f64 / total_in as f64);
+    let prompt_cache_pct = (total_in > 0).then_some(100.0 * total_cache as f64 / total_in as f64);
     let direct_saved: u64 = cctx_calls.iter().map(|c| c.saved_tokens).sum();
     let compounded_saved: u64 = cctx_calls.iter().map(|c| c.compounded_tokens).sum();
     let effective_reread_mult = if direct_saved > 0 {
@@ -3152,8 +3152,8 @@ fn usage_from_homes_with_label(
             .collect();
         let m_misses = m_cctx.iter().filter(|c| c.cache_miss || c.cache_load_failed).count();
         let m_warm = m_cctx.len().saturating_sub(m_misses);
-        let m_warm_pct = (!m_cctx.is_empty()).then(|| 100.0 * m_warm as f64 / m_cctx.len() as f64);
-        let m_adopt_pct = (!m_lookup.is_empty()).then(|| 100.0 * m_cctx.len() as f64 / m_lookup.len() as f64);
+        let m_warm_pct = (!m_cctx.is_empty()).then_some(100.0 * m_warm as f64 / m_cctx.len() as f64);
+        let m_adopt_pct = (!m_lookup.is_empty()).then_some(100.0 * m_cctx.len() as f64 / m_lookup.len() as f64);
         let display = m_turns
             .first()
             .map(|t| t.display_name.clone())
@@ -3182,7 +3182,7 @@ fn usage_from_homes_with_label(
         let rsn_t: u64 = m_turns.iter().map(|t| t.reasoning_tokens).sum();
         let m_nano_aiu: u64 = m_turns.iter().map(|t| t.nano_aiu).sum();
         let m_used_aic = m_nano_aiu as f64 / 1_000_000_000.0;
-        let p_cache_pct = (in_t > 0).then(|| 100.0 * cr_t as f64 / in_t as f64);
+        let p_cache_pct = (in_t > 0).then_some(100.0 * cr_t as f64 / in_t as f64);
         let m_direct_saved: u64 = m_cctx.iter().map(|c| c.saved_tokens).sum();
         let m_compounded_saved: u64 = m_cctx.iter().map(|c| c.compounded_tokens).sum();
         let m_turn_saved: u64 = m_cctx.iter().map(|c| c.turn_saved_tokens).sum();
@@ -3246,7 +3246,7 @@ fn usage_from_homes_with_label(
             prev_turn_by_agent.insert(agent_key, (t.ts, t.input_tokens, t.effort.as_str()));
         }
         let m_read_bash_calls = m_calls.iter().filter(|c| c.tool == "read_bash").count();
-        let m_gt200k_pct = (!m_turns.is_empty()).then(|| 100.0 * m_gt200k_turns as f64 / m_turns.len() as f64);
+        let m_gt200k_pct = (!m_turns.is_empty()).then_some(100.0 * m_gt200k_turns as f64 / m_turns.len() as f64);
         let m_api_endpoint = model_api_endpoints.get(&m_id).cloned();
         model_entries.push(json!({
             "model": m_id,
@@ -3422,7 +3422,7 @@ fn usage_from_homes_with_label(
             "uncached_input_tokens": h_uncached,
             "cache_write_tokens": h_cw,
             "cache_read_tokens": h_cr,
-            "prompt_cache_hit_percent": (h_in > 0).then(|| 100.0 * h_cr as f64 / h_in as f64),
+            "prompt_cache_hit_percent": (h_in > 0).then_some(100.0 * h_cr as f64 / h_in as f64),
             "output_tokens": h_out,
             "reasoning_tokens": h_rsn,
             "used_aic": h_aic,
@@ -3622,7 +3622,7 @@ fn usage_from_homes_with_label(
             .unwrap_or(0);
         let hits = cache.and_then(|c| c.get("hits")).and_then(Value::as_u64).unwrap_or(0);
         let misses = cache.and_then(|c| c.get("misses")).and_then(Value::as_u64).unwrap_or(0);
-        let d_hit_pct = (hits + misses > 0).then(|| 100.0 * hits as f64 / (hits + misses) as f64);
+        let d_hit_pct = (hits + misses > 0).then_some(100.0 * hits as f64 / (hits + misses) as f64);
         let qc = daemon_adm
             .and_then(|a| a.get("query_cache_totals"))
             .or_else(|| d.get("query_cache"));
@@ -3858,7 +3858,7 @@ fn usage_from_homes_with_label(
         }
         let g_misses = g_calls.iter().filter(|c| c.cache_miss || c.cache_load_failed).count();
         let g_warm = g_calls.len().saturating_sub(g_misses);
-        let warm_pct = matches!(key, "native" | "mcp").then(|| 100.0 * g_warm as f64 / g_calls.len() as f64);
+        let warm_pct = matches!(key, "native" | "mcp").then_some(100.0 * g_warm as f64 / g_calls.len() as f64);
         let mut durs: Vec<f64> = g_calls
             .iter()
             .filter_map(|c| match (c.started_at, c.completed_at) {
@@ -3934,8 +3934,8 @@ fn usage_from_homes_with_label(
             .collect();
         let s_misses = s_cctx.iter().filter(|c| c.cache_miss || c.cache_load_failed).count();
         let s_warm = s_cctx.len().saturating_sub(s_misses);
-        let s_warm_pct = (!s_cctx.is_empty()).then(|| 100.0 * s_warm as f64 / s_cctx.len() as f64);
-        let s_adopt_pct = (!s_lookup.is_empty()).then(|| 100.0 * s_cctx.len() as f64 / s_lookup.len() as f64);
+        let s_warm_pct = (!s_cctx.is_empty()).then_some(100.0 * s_warm as f64 / s_cctx.len() as f64);
+        let s_adopt_pct = (!s_lookup.is_empty()).then_some(100.0 * s_cctx.len() as f64 / s_lookup.len() as f64);
         let ws = session_cwds
             .get(s_id)
             .and_then(|c| Path::new(c).file_name())
