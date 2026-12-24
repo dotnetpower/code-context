@@ -356,38 +356,6 @@ pub(crate) fn is_snapshot_range_error(error: &(dyn std::error::Error + 'static))
     error.downcast_ref::<SnapshotRangeError>().is_some()
 }
 
-#[cfg(test)]
-mod admission_tests {
-    use super::{ResidentAdmissionError, admission_required_bytes, is_admission_error};
-    use crate::invalid;
-
-    #[test]
-    fn admission_errors_are_typed_instead_of_string_matched() {
-        let admission = ResidentAdmissionError::new("resident admission budget exceeded", 1234);
-        let invalid = invalid("resident admission budget exceeded");
-        assert!(is_admission_error(&admission));
-        assert!(!is_admission_error(&invalid));
-        assert_eq!(admission_required_bytes(&admission), Some(1234));
-        assert_eq!(admission_required_bytes(&invalid), None);
-    }
-
-    #[test]
-    fn gallop_find_u32_matches_binary_search_across_all_lengths_and_boundaries() {
-        for len in [0usize, 1, 2, 15, 16, 17, 18, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256] {
-            let arr: Vec<u32> = (0..len as u32).map(|i| i * 2 + 1).collect();
-            for (idx, &val) in arr.iter().enumerate() {
-                assert_eq!(super::gallop_find_u32(&arr, val), Ok(idx), "len={len} idx={idx}");
-                assert_eq!(super::gallop_find_u32(&arr, val - 1), Err(idx), "len={len} before idx={idx}");
-            }
-            assert_eq!(
-                super::gallop_find_u32(&arr, (len as u32) * 2 + 1),
-                Err(len),
-                "len={len} past end"
-            );
-        }
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct Document {
     pub path: Arc<str>,
@@ -1685,4 +1653,36 @@ pub(crate) fn digest_hex(digest: &[u8; 32]) -> String {
 pub(crate) fn digest_hex_arc(digest: &[u8; 32]) -> Arc<str> {
     let out = digest_hex_buf(digest);
     Arc::from(std::str::from_utf8(&out).expect("ASCII hex digits"))
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::{ResidentAdmissionError, admission_required_bytes, is_admission_error};
+    use crate::invalid;
+
+    #[test]
+    fn admission_errors_are_typed_instead_of_string_matched() {
+        let admission = ResidentAdmissionError::new("resident admission budget exceeded", 1234);
+        let invalid = invalid("resident admission budget exceeded");
+        assert!(is_admission_error(&admission));
+        assert!(!is_admission_error(&invalid));
+        assert_eq!(admission_required_bytes(&admission), Some(1234));
+        assert_eq!(admission_required_bytes(&invalid), None);
+    }
+
+    #[test]
+    fn gallop_find_u32_matches_binary_search_across_all_lengths_and_boundaries() {
+        for len in [0usize, 1, 2, 15, 16, 17, 18, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256] {
+            let arr: Vec<u32> = (0..len as u32).map(|i| i * 2 + 1).collect();
+            for (idx, &val) in arr.iter().enumerate() {
+                assert_eq!(super::gallop_find_u32(&arr, val), Ok(idx), "len={len} idx={idx}");
+                assert_eq!(super::gallop_find_u32(&arr, val - 1), Err(idx), "len={len} before idx={idx}");
+            }
+            assert_eq!(
+                super::gallop_find_u32(&arr, (len as u32) * 2 + 1),
+                Err(len),
+                "len={len} past end"
+            );
+        }
+    }
 }

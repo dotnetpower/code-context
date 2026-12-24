@@ -11,6 +11,7 @@
 mod claude_code;
 
 use clap::Subcommand;
+use crate::diagnostics::shell_lookup::worktree_relative;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -141,17 +142,23 @@ fn host_read_targets_indexed(cmd: &str, cwd: &Path, spec: &crate::catalog::Spec)
         }
     }
     let first = targets.first()?.display().to_string();
-    let ignored = std::process::Command::new("git")
+    none_git_ignored(&spec.root, &targets).then_some(first)
+}
+
+/// False when any target is ignored, and on any doubt (not a repo, no git), so callers fail open.
+fn none_git_ignored(root: &Path, targets: &[PathBuf]) -> bool {
+    std::process::Command::new("git")
         .arg("-C")
-        .arg(&spec.root)
-        .args(["check-ignore", "-q", "--"])
-        .args(&targets)
+        .arg(root)
+        // Not `-q`: it rejects more than one path.
+        .args(["check-ignore", "--"])
+        .args(targets)
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-        .ok()?;
-    // 1 = none ignored (all indexed); 0 = some ignored; 128 = not a repo / error => fail open.
-    (ignored.code() == Some(1)).then_some(first)
+        // 1 = none ignored (all indexed); 0 = some ignored; 128 = not a repo / error.
+        .is_ok_and(|s| s.code() == Some(1))
 }
 
 fn has_skip_segment(s: &str) -> bool {
@@ -630,14 +637,18 @@ pub fn evaluate_pre_tool_use(payload: &Value, specs: &[crate::catalog::Spec]) ->
             return json!({});
         };
         let target_path = Path::new(target_str);
-        if !target_path.is_absolute() || has_skip_segment(target_str) || !is_text_extension(target_path) {
+        if !target_path.is_absolute()
+            || has_skip_segment(worktree_relative(target_str))
+            || !is_text_extension(target_path)
+        {
             return json!({});
         }
         let Some(spec) = match_registered_spec(target_path, specs) else {
             return json!({});
         };
         let rel = target_path.strip_prefix(&spec.root).unwrap_or(target_path);
-        if is_excluded_by_prefix(rel, spec) {
+        // `/.claude/` in `rel` means a worktree that is not registered itself: fail open.
+        if is_excluded_by_prefix(rel, spec) || has_skip_segment(&format!("/{}", rel.display())) {
             return json!({});
         }
         let has_end = args.get("EndLine").is_some_and(|v| !v.is_null());
@@ -779,6 +790,167 @@ pub fn evaluate_pre_tool_use(payload: &Value, specs: &[crate::catalog::Spec]) ->
     }
 
     json!({})
+}
+
+/// One `(path, first line, last line)` per file section that a plain `cat`/`nl`/`head`/`tail`/`sed -n`
+/// statement prints, with its size in bytes. Statements that filter, redirect or cannot be sized
+/// without running the shell yield nothing.
+fn printed_sections(statement: &str, base: &Path) -> Vec<(PathBuf, usize, usize, usize)> {
+    use crate::diagnostics::shell_lookup::{split_shell, tokenize_shell_words};
+    let stages = split_shell(statement, true);
+    let Some((first, rest)) = stages.split_first() else {
+        return Vec::new();
+    };
+    if !rest.iter().all(|s| matches!(s.trim(), "cat" | "nl" | "nl -ba" | "cat -n")) {
+        return Vec::new();
+    }
+    let words = tokenize_shell_words(first);
+    let Some((bin, args)) = words.split_first() else {
+        return Vec::new();
+    };
+    if args.iter().any(|a| a.contains('>')) {
+        return Vec::new();
+    }
+    let mut operands: Vec<&str> = Vec::new();
+    let mut count: Option<usize> = None;
+    let mut quiet = false;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match (bin.as_str(), arg) {
+            (_, "#") => break,
+            ("head" | "tail", "-n") => count = args.next().and_then(|n| n.parse().ok()),
+            ("head" | "tail", _) if arg.starts_with('-') => {
+                let Ok(n) = arg.trim_start_matches("-n").trim_start_matches('-').parse() else {
+                    return Vec::new();
+                };
+                count = Some(n);
+            }
+            ("sed", "-n") => quiet = true,
+            ("sed", _) if arg.starts_with('-') => return Vec::new(),
+            _ if arg.starts_with('-') => {}
+            _ => operands.push(arg),
+        }
+    }
+    // (first, last) line pairs; `usize::MAX` is the end of the file.
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    match bin.as_str() {
+        "cat" | "nl" => spans.push((1, usize::MAX)),
+        "head" => spans.push((1, count.unwrap_or(10))),
+        "tail" => {}
+        "sed" if quiet && operands.len() > 1 => {
+            for part in operands.remove(0).split(';').map(str::trim).filter(|p| !p.is_empty()) {
+                let Some(range) = part.strip_suffix('p') else {
+                    return Vec::new();
+                };
+                let (a, b) = range.split_once(',').unwrap_or((range, range));
+                let last = if b == "$" { Ok(usize::MAX) } else { b.parse() };
+                let (Ok(a), Ok(b)) = (a.parse::<usize>(), last) else {
+                    return Vec::new();
+                };
+                spans.push((a.max(1), b));
+            }
+        }
+        _ => return Vec::new(),
+    }
+    let mut out = Vec::new();
+    for operand in operands {
+        let path = base.join(operand);
+        if !is_text_extension(&path)
+            || !fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 4 * 1024 * 1024)
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let sizes: Vec<usize> = bytes.split_inclusive(|b| *b == b'\n').map(<[u8]>::len).collect();
+        let tail = [(sizes.len().saturating_sub(count.unwrap_or(10)) + 1, usize::MAX)];
+        for &(a, b) in if bin == "tail" { &tail[..] } else { &spans[..] } {
+            let b = b.min(sizes.len());
+            if a <= b {
+                out.push((path.clone(), a, b, sizes[a - 1..b].iter().sum()));
+            }
+        }
+    }
+    out
+}
+
+/// Large shell reads of indexed source that `evaluate_pre_tool_use` lets through because the command
+/// names a `.claude/worktrees/` checkout or also runs `git`, `cargo`, … A denial costs a turn, so this
+/// fires only from `LARGE_WHOLE_READ_BYTES` up and once per root for each session and subagent.
+fn evaluate_large_shell_read(payload: &Value, specs: &[crate::catalog::Spec]) -> Value {
+    use crate::diagnostics::shell_lookup::{split_shell, tokenize_shell_words};
+    let off = std::env::var("CCTX_HOOK_MODE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"));
+    let cmd = payload["toolCall"]["args"]["CommandLine"].as_str().unwrap_or("");
+    let (Some(cwd), Some(state)) = (payload["cwd"].as_str(), outlined_state_path(payload)) else {
+        return json!({});
+    };
+    if off || cmd.is_empty() || cmd.contains("<<") || cmd.contains("CCTX_ALLOW_HOST_READ") {
+        return json!({});
+    }
+    let mut base = PathBuf::from(cwd);
+    let mut found: Option<&crate::catalog::Spec> = None;
+    let mut sections: Vec<(PathBuf, usize, usize)> = Vec::new();
+    let mut total = 0usize;
+    for statement in split_shell(cmd, false) {
+        let words = tokenize_shell_words(statement);
+        if words.first().is_some_and(|w| w == "cd") {
+            if let Some(dir) = words.get(1) {
+                base = base.join(dir);
+            }
+            continue;
+        }
+        for (path, start, end, bytes) in printed_sections(statement, &base) {
+            let Some(spec) = match_registered_spec(&path, specs) else {
+                continue;
+            };
+            let rel = path.strip_prefix(&spec.root).unwrap_or(&path).to_path_buf();
+            if found.is_some_and(|f| f.root != spec.root)
+                || rel.components().any(|c| c == std::path::Component::ParentDir)
+                || is_excluded_by_prefix(&rel, spec)
+                || has_skip_segment(&format!("/{}", rel.display()))
+            {
+                continue;
+            }
+            found = Some(spec);
+            total += bytes;
+            sections.push((rel, start, end));
+        }
+    }
+    let Some(spec) = found.filter(|_| total as u64 >= LARGE_WHOLE_READ_BYTES) else {
+        return json!({});
+    };
+    let agent = payload["agentId"].as_str().unwrap_or("main");
+    let key = outline_tracking_key(payload, &spec.root.to_string_lossy(), &format!("#shell-read:{agent}"));
+    let mut seen = load_json_map(&state);
+    if seen.contains_key(&key) {
+        return json!({});
+    }
+    let paths: Vec<PathBuf> = sections.iter().map(|(rel, ..)| rel.clone()).collect();
+    if !none_git_ignored(&spec.root, &paths) {
+        return json!({});
+    }
+    seen.insert(key, json!(true));
+    save_json_map(&state, &seen);
+
+    let wide = sections.iter().any(|(_, start, end)| end - start >= MAX_ALLOWED_READ_LINES as usize);
+    let ranges: Vec<String> = sections
+        .iter()
+        .take(8)
+        .map(|(rel, start, end)| {
+            format!("{{\"path\":{:?},\"start\":{start},\"end\":{end}}}", rel.to_string_lossy())
+        })
+        .collect();
+    json!({
+        "decision": "deny",
+        "reason": format!(
+            "This command prints ~{} KiB of indexed source through the shell; none of it ran. Use mcp_code-context_cctx_code_read(root={:?}, ranges=[{}]{}) for the source and run any other parts on their own (after CACHE_MISS, use a bounded read_file with StartLine/EndLine).",
+            total.div_ceil(1024),
+            spec.root.to_string_lossy(),
+            ranges.join(","),
+            if wide { ", outline=true" } else { "" },
+        )
+    })
 }
 
 fn is_eligible_for_auto_register(ws: &Path) -> bool {

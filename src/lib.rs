@@ -31,6 +31,7 @@ pub mod hook;
 pub mod incremental;
 pub mod journal;
 pub mod mcp;
+pub mod mcp_servers;
 pub mod memory;
 pub mod inline_budget;
 pub mod outcome;

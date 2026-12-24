@@ -91,6 +91,9 @@ fn normalize(payload: &Value) -> Value {
         obj.insert("cwd".into(), json!(cwd));
         obj.insert("workspacePaths".into(), json!([cwd]));
     }
+    if let Some(agent) = payload.get("agent_id").and_then(Value::as_str) {
+        obj.insert("agentId".into(), json!(agent));
+    }
     if let Some(tp) = payload.get("transcript_path").and_then(Value::as_str) {
         obj.insert("transcriptPath".into(), json!(tp));
     }
@@ -260,18 +263,49 @@ fn session_start(payload: &Value, normalized: &Value) -> Value {
     }
 }
 
+/// Append an MCP server note to a hook response, after any text already there.
+fn add_note(mut out: Value, hook_event: &str, note: crate::mcp_servers::HookNote) -> Value {
+    let join = |old: &Value, new: String| match old.as_str() {
+        Some(old) => json!(format!("{old}\n{new}")),
+        None => json!(new),
+    };
+    if let Some(context) = note.context {
+        out["hookSpecificOutput"]["hookEventName"] = json!(hook_event);
+        let merged = join(&out["hookSpecificOutput"]["additionalContext"], context);
+        out["hookSpecificOutput"]["additionalContext"] = merged;
+    }
+    if let Some(message) = note.message {
+        out["systemMessage"] = join(&out["systemMessage"], message);
+    }
+    out
+}
+
 pub(super) fn handle(event: &HookEvent, payload: &Value) -> Value {
     let normalized = normalize(payload);
     match event {
-        HookEvent::SessionStart => session_start(payload, &normalized),
-        HookEvent::PreInvocation => {
-            translate_pre_invocation(payload, &super::evaluate_pre_invocation(&normalized))
-        }
+        HookEvent::SessionStart => add_note(
+            session_start(payload, &normalized),
+            &event_name(payload, "SessionStart"),
+            crate::mcp_servers::on_session_start(payload),
+        ),
+        HookEvent::PreInvocation => add_note(
+            translate_pre_invocation(payload, &super::evaluate_pre_invocation(&normalized)),
+            &event_name(payload, "UserPromptSubmit"),
+            crate::mcp_servers::on_prompt(payload),
+        ),
         HookEvent::PreToolUse => {
             let specs = crate::catalog::load().unwrap_or_default();
-            translate_pre_tool_use(payload, &super::evaluate_pre_tool_use(&normalized, &specs))
+            pre_tool_use(payload, &normalized, &specs)
         }
     }
+}
+
+fn pre_tool_use(payload: &Value, normalized: &Value, specs: &[crate::catalog::Spec]) -> Value {
+    let mut response = super::evaluate_pre_tool_use(normalized, specs);
+    if response.get("decision").is_none() && payload["tool_name"] == "Bash" {
+        response = super::evaluate_large_shell_read(normalized, specs);
+    }
+    translate_pre_tool_use(payload, &response)
 }
 
 #[cfg(test)]
@@ -291,6 +325,16 @@ mod tests {
         fs::write(&md, "prefer mcp__code-context__code_context").unwrap();
         assert_eq!(session_rules(&rules, "p", Path::new("/proj"), &[md]), None);
         assert_eq!(session_rules(&tmp.path().join("missing.md"), "p", Path::new("/p"), &[]), None);
+    }
+
+    #[test]
+    fn mcp_server_notes_are_added_after_existing_text() {
+        let note = || crate::mcp_servers::HookNote { context: Some("off: x".into()), message: Some("m".into()) };
+        let out = add_note(json!({}), "SessionStart", note());
+        assert_eq!(out, json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"off: x"},"systemMessage":"m"}));
+        let out = add_note(out, "SessionStart", note());
+        assert_eq!(out["hookSpecificOutput"]["additionalContext"], "off: x\noff: x");
+        assert_eq!(add_note(json!({}), "SessionStart", Default::default()), json!({}));
     }
 
     fn spec(root: &Path) -> Spec {
@@ -316,10 +360,7 @@ mod tests {
             HookEvent::PreInvocation => {
                 translate_pre_invocation(payload, &super::super::evaluate_pre_invocation(&normalized))
             }
-            HookEvent::PreToolUse => translate_pre_tool_use(
-                payload,
-                &super::super::evaluate_pre_tool_use(&normalized, specs),
-            ),
+            HookEvent::PreToolUse => pre_tool_use(payload, &normalized, specs),
         }
     }
 
@@ -451,6 +492,67 @@ mod tests {
         assert_eq!(decision(&bash("sed -n 1,80p src/app.ts | grep -n export")).as_deref(), Some("deny"));
         assert_eq!(bash("git log --oneline | grep fix | head"), json!({}));
         assert_eq!(bash("ps aux | grep vite"), json!({}));
+    }
+
+    #[test]
+    fn large_worktree_and_mixed_shell_reads_are_redirected_once_per_agent() {
+        let repo = tempfile::tempdir().unwrap();
+        let main = repo.path();
+        let tree = main.join(".claude/worktrees/fix-a");
+        let git_ok = std::process::Command::new("git").arg("init").arg("-q").arg(&tree).status();
+        if !git_ok.is_ok_and(|s| s.success()) {
+            return;
+        }
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        let line = "let value = compute(1);\n";
+        std::fs::write(tree.join("src/big.rs"), line.repeat(1000)).unwrap();
+        std::fs::write(tree.join("src/gen.rs"), line.repeat(1000)).unwrap();
+        std::fs::write(tree.join(".gitignore"), "src/gen.rs\n").unwrap();
+        let run = |cmd: &str, agent: Option<&str>, specs: &[Spec], state: &Path| {
+            let mut payload = json!({"hook_event_name": "PreToolUse", "session_id": "s5", "cwd": main,
+                "tool_name": "Bash", "tool_input": {"command": cmd}});
+            if let Some(a) = agent {
+                payload["agent_id"] = json!(a);
+            }
+            run_hook(&HookEvent::PreToolUse, &payload, specs, state)
+        };
+        let specs = vec![spec(main), spec(&tree)];
+        let cd = format!("cd {} && ", tree.display());
+        let state = tempfile::tempdir().unwrap();
+        // Small, filtered, redirected, ignored-file and unregistered-worktree reads all pass.
+        for cmd in [
+            "sed -n 1,40p src/big.rs",
+            "sed -n 1,900p src/big.rs | grep value",
+            "sed -n 1,900p src/big.rs > out.txt",
+            "sed -n '/compute/,/x/p' src/big.rs",
+            "cat src/gen.rs",
+        ] {
+            assert_eq!(run(&format!("{cd}{cmd}"), None, &specs, state.path()), json!({}), "{cmd}");
+        }
+        assert_eq!(run(&format!("{cd}cat src/big.rs"), None, &[spec(main)], state.path()), json!({}));
+
+        let big = format!("{cd}git status -s; sed -n '1,300p;400,700p' src/big.rs");
+        let denied = run(&big, None, &specs, state.path());
+        let reason = denied["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap_or_default();
+        assert!(reason.contains("mcp__code-context__code_read(root=") && reason.contains("fix-a\""), "{reason}");
+        assert!(reason.contains("\"start\":400,\"end\":700") && !reason.contains("outline"), "{reason}");
+        // Once per root and agent: the same session is not stopped again, a new subagent is.
+        assert_eq!(run(&big, None, &specs, state.path()), json!({}));
+        let sub = run(&format!("cat {}", tree.join("src/big.rs").display()), Some("a1"), &specs, state.path());
+        assert!(sub.to_string().contains("outline=true"), "{sub}");
+
+        // Unbounded `Read` in a registered worktree follows the same rule as any registered root.
+        let read = |specs: &[Spec]| {
+            run_hook(
+                &HookEvent::PreToolUse,
+                &json!({"hook_event_name": "PreToolUse", "session_id": "s5", "cwd": main,
+                    "tool_name": "Read", "tool_input": {"file_path": tree.join("src/big.rs")}}),
+                specs,
+                state.path(),
+            )
+        };
+        assert_eq!(read(&specs)["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert_eq!(read(&[spec(main)]), json!({}));
     }
 
     #[test]

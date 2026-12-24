@@ -738,7 +738,7 @@ pub fn run_self_audit(repo_root: Option<&Path>) -> SelfAuditReport {
     // RT-26 [Medium]: Claude 5.x rates (200/10/250/1000) & 5m main-session cache_write cliff / low code_context share advisories.
     rules_evaluated += 1;
     {
-        let r = rates_for_claude_turn("claude-sonnet-5.5", 50_000, 50_000, 0, false);
+        let r = rates_for_claude_turn("claude-sonnet-5.5", 50_000, 50_000, 0, false, 50_000);
         let rates_ok = (r.input - 200.0e-6).abs() < 1e-12
             && (r.cache_read - 10.0e-6).abs() < 1e-12
             && (r.cache_write - 250.0e-6).abs() < 1e-12

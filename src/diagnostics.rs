@@ -421,7 +421,7 @@ pub fn resolve_usage_window(
     }
 }
 
-fn parse_iso8601_unix(ts: &str) -> Option<f64> {
+pub(crate) fn parse_iso8601_unix(ts: &str) -> Option<f64> {
     let bytes = ts.as_bytes();
     if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b' ') {
         return None;
@@ -1022,6 +1022,19 @@ fn build_spec_host_filter(spec: &crate::catalog::Spec) -> SpecHostFilter {
     SpecHostFilter { globs, excludes }
 }
 
+fn collect_jsonl(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|e| e.path()) {
+        if path.extension().is_some_and(|e| e == "jsonl") {
+            out.push(path);
+        } else if depth > 0 && path.is_dir() {
+            collect_jsonl(&path, depth - 1, out);
+        }
+    }
+}
+
 fn infer_call_workspace(
     tool: &str,
     args: &Value,
@@ -1064,7 +1077,9 @@ fn infer_call_workspace(
                 .or_insert_with(|| build_spec_host_filter(spec));
             if let Ok(rel) = candidate.strip_prefix(&spec.root)
                 && let Some(ref ex_set) = filter.excludes
-                && ex_set.is_match(rel)
+                && ex_set.is_match(
+                    shell_lookup::worktree_relative(&rel.to_string_lossy()).trim_start_matches('/'),
+                )
             {
                 host_only = true;
             }
@@ -1907,8 +1922,16 @@ fn usage_from_homes_with_label(
                     continue;
                 }
                 if let Ok(files) = std::fs::read_dir(&p_path) {
-                    for f_entry in files.flatten() {
-                        let f_path = f_entry.path();
+                    let mut f_paths = Vec::new();
+                    for f_path in files.flatten().map(|e| e.path()) {
+                        // Subagents: `<project>/<session>/subagents/**/agent-*.jsonl`.
+                        if f_path.extension().is_none() {
+                            collect_jsonl(&f_path.join("subagents"), 3, &mut f_paths);
+                        } else {
+                            f_paths.push(f_path);
+                        }
+                    }
+                    for f_path in f_paths {
                         if f_path.extension().and_then(|e| e.to_str()) == Some("jsonl")
                             && let Ok(meta) = f_path.metadata()
                         {
@@ -1936,6 +1959,10 @@ fn usage_from_homes_with_label(
         }
     }
     let claude_files: Vec<PathBuf> = claude_files_by_stem.into_values().map(|(_, p)| p).collect();
+    // Claude Code writes one line per content block, each repeating its message's `usage`, and a
+    // forked session copies earlier messages: count every message id and tool call id once.
+    let mut seen_claude_messages: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_claude_calls: std::collections::HashSet<String> = std::collections::HashSet::new();
     if !claude_files.is_empty() {
         for c_path in &claude_files {
             let fallback_sid = c_path
@@ -1992,7 +2019,11 @@ fn usage_from_homes_with_label(
                 if ev_type == "assistant"
                     && let Some(msg) = event.get("message")
                 {
-                    if let Some(u) = msg.get("usage") {
+                    let first_line = msg
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|id| seen_claude_messages.insert(id.to_owned()));
+                    if first_line && let Some(u) = msg.get("usage") {
                         let model = msg
                             .get("model")
                             .and_then(Value::as_str)
@@ -2049,6 +2080,7 @@ fn usage_from_homes_with_label(
                             cw_5m,
                             cw_1h,
                             agent_id != "main",
+                            total_in_turn,
                         );
                         // Anthropic `output_tokens` already bills thinking + text at output rate;
                         // clamp estimated `reasoning_tokens` to `out_turn` when inferred from thinking blocks.
@@ -2094,6 +2126,9 @@ fn usage_from_homes_with_label(
                             let Some(call_id) = block.get("id").and_then(Value::as_str) else {
                                 continue;
                             };
+                            if !seen_claude_calls.insert(call_id.to_owned()) {
+                                continue;
+                            }
                             let tool = block
                                 .get("name")
                                 .and_then(Value::as_str)
@@ -3000,13 +3035,13 @@ fn usage_from_homes_with_label(
     let seq_slice_cnt = cctx_calls.iter().filter(|c| c.sequential_slice).count();
     let cctx_misses = cctx_calls.iter().filter(|c| c.cache_miss || c.cache_load_failed).count();
     let cctx_warm = cctx_calls.len().saturating_sub(cctx_misses);
-    let cctx_warm_pct = (!cctx_calls.is_empty()).then(|| 100.0 * cctx_warm as f64 / cctx_calls.len() as f64);
-    let cctx_select_pct = (!lookup_calls.is_empty()).then(|| 100.0 * cctx_calls.len() as f64 / lookup_calls.len() as f64);
+    let cctx_warm_pct = (!cctx_calls.is_empty()).then_some(100.0 * cctx_warm as f64 / cctx_calls.len() as f64);
+    let cctx_select_pct = (!lookup_calls.is_empty()).then_some(100.0 * cctx_calls.len() as f64 / lookup_calls.len() as f64);
 
     let bpe_saved_tokens: u64 = (turns.len() as u64) * bpe_turn_tok;
     let bpe_saved_aic: f64 = turns.iter().map(|t| t.bpe_saved_aic).sum();
     let bpe_surface_pct = (bpe_status.total_surfaces > 0)
-        .then(|| 100.0 * bpe_status.active_surfaces as f64 / bpe_status.total_surfaces as f64);
+        .then_some(100.0 * bpe_status.active_surfaces as f64 / bpe_status.total_surfaces as f64);
 
     let total_in: u64 = turns.iter().map(|t| t.input_tokens).sum();
     let total_cache: u64 = turns.iter().map(|t| t.cache_read_tokens).sum();
@@ -3066,7 +3101,7 @@ fn usage_from_homes_with_label(
             c.avoided_turns * 0.25 * mult
         })
         .sum();
-    let prompt_cache_pct = (total_in > 0).then(|| 100.0 * total_cache as f64 / total_in as f64);
+    let prompt_cache_pct = (total_in > 0).then_some(100.0 * total_cache as f64 / total_in as f64);
     let direct_saved: u64 = cctx_calls.iter().map(|c| c.saved_tokens).sum();
     let compounded_saved: u64 = cctx_calls.iter().map(|c| c.compounded_tokens).sum();
     let effective_reread_mult = if direct_saved > 0 {
@@ -3117,8 +3152,8 @@ fn usage_from_homes_with_label(
             .collect();
         let m_misses = m_cctx.iter().filter(|c| c.cache_miss || c.cache_load_failed).count();
         let m_warm = m_cctx.len().saturating_sub(m_misses);
-        let m_warm_pct = (!m_cctx.is_empty()).then(|| 100.0 * m_warm as f64 / m_cctx.len() as f64);
-        let m_adopt_pct = (!m_lookup.is_empty()).then(|| 100.0 * m_cctx.len() as f64 / m_lookup.len() as f64);
+        let m_warm_pct = (!m_cctx.is_empty()).then_some(100.0 * m_warm as f64 / m_cctx.len() as f64);
+        let m_adopt_pct = (!m_lookup.is_empty()).then_some(100.0 * m_cctx.len() as f64 / m_lookup.len() as f64);
         let display = m_turns
             .first()
             .map(|t| t.display_name.clone())
@@ -3147,7 +3182,7 @@ fn usage_from_homes_with_label(
         let rsn_t: u64 = m_turns.iter().map(|t| t.reasoning_tokens).sum();
         let m_nano_aiu: u64 = m_turns.iter().map(|t| t.nano_aiu).sum();
         let m_used_aic = m_nano_aiu as f64 / 1_000_000_000.0;
-        let p_cache_pct = (in_t > 0).then(|| 100.0 * cr_t as f64 / in_t as f64);
+        let p_cache_pct = (in_t > 0).then_some(100.0 * cr_t as f64 / in_t as f64);
         let m_direct_saved: u64 = m_cctx.iter().map(|c| c.saved_tokens).sum();
         let m_compounded_saved: u64 = m_cctx.iter().map(|c| c.compounded_tokens).sum();
         let m_turn_saved: u64 = m_cctx.iter().map(|c| c.turn_saved_tokens).sum();
@@ -3211,7 +3246,7 @@ fn usage_from_homes_with_label(
             prev_turn_by_agent.insert(agent_key, (t.ts, t.input_tokens, t.effort.as_str()));
         }
         let m_read_bash_calls = m_calls.iter().filter(|c| c.tool == "read_bash").count();
-        let m_gt200k_pct = (!m_turns.is_empty()).then(|| 100.0 * m_gt200k_turns as f64 / m_turns.len() as f64);
+        let m_gt200k_pct = (!m_turns.is_empty()).then_some(100.0 * m_gt200k_turns as f64 / m_turns.len() as f64);
         let m_api_endpoint = model_api_endpoints.get(&m_id).cloned();
         model_entries.push(json!({
             "model": m_id,
@@ -3387,7 +3422,7 @@ fn usage_from_homes_with_label(
             "uncached_input_tokens": h_uncached,
             "cache_write_tokens": h_cw,
             "cache_read_tokens": h_cr,
-            "prompt_cache_hit_percent": (h_in > 0).then(|| 100.0 * h_cr as f64 / h_in as f64),
+            "prompt_cache_hit_percent": (h_in > 0).then_some(100.0 * h_cr as f64 / h_in as f64),
             "output_tokens": h_out,
             "reasoning_tokens": h_rsn,
             "used_aic": h_aic,
@@ -3418,6 +3453,13 @@ fn usage_from_homes_with_label(
             "avoided_legacy_premium_requests_est": (avoided_premium_requests_est * 100.0).round() / 100.0,
         },
     });
+
+    // AIC are list-price cents for Claude, so Claude Code traffic also gets its real list price;
+    // the shared $0.001/AIC headline values Copilot credits.
+    let claude_entries = || model_entries.iter().filter(|m| m["effort"] == "claude-agent");
+    let claude_list_usd = |key: &str| claude_entries().filter_map(|m| m[key].as_f64()).sum::<f64>() * 0.01;
+    let claude_code_list_usd = (claude_entries().next().is_some())
+        .then(|| (claude_list_usd("used_aic"), claude_list_usd("saved_aic")));
 
     if as_json {
         let mut token_summary_map = serde_json::Map::with_capacity(40);
@@ -3465,6 +3507,8 @@ fn usage_from_homes_with_label(
             "cost_savings_percent": savings_pct,
             "saved_usd_0001": total_saved_aic * 0.001,
             "saved_usd_api_001": total_saved_aic * 0.01,
+            "claude_code_used_usd_list": claude_code_list_usd.map(|(used, _)| used),
+            "claude_code_saved_usd_list": claude_code_list_usd.map(|(_, saved)| saved),
             "estimated_time_saved_secs": (total_time_saved_secs * 10.0).round() / 10.0,
             "avoided_turn_time_saved_secs": (turn_time_saved_secs * 10.0).round() / 10.0,
             "lookup_io_time_saved_secs": (io_time_saved_secs * 10.0).round() / 10.0,
@@ -3542,6 +3586,7 @@ fn usage_from_homes_with_label(
             time_saved_secs: total_time_saved_secs,
             warm_pct: cctx_warm_pct,
             adoption_pct: cctx_select_pct,
+            claude_code_list_usd,
             models: &model_entries,
             advisories: &insights.advisories,
         }));
@@ -3577,7 +3622,7 @@ fn usage_from_homes_with_label(
             .unwrap_or(0);
         let hits = cache.and_then(|c| c.get("hits")).and_then(Value::as_u64).unwrap_or(0);
         let misses = cache.and_then(|c| c.get("misses")).and_then(Value::as_u64).unwrap_or(0);
-        let d_hit_pct = (hits + misses > 0).then(|| 100.0 * hits as f64 / (hits + misses) as f64);
+        let d_hit_pct = (hits + misses > 0).then_some(100.0 * hits as f64 / (hits + misses) as f64);
         let qc = daemon_adm
             .and_then(|a| a.get("query_cache_totals"))
             .or_else(|| d.get("query_cache"));
@@ -3626,6 +3671,12 @@ fn usage_from_homes_with_label(
         String::new(),
         display.text("USD equivalents @ $0.001/AIC.", Style::Muted),
         display.text("Savings are modeled estimates, not verified billing reductions.", Style::Muted),
+        display.text(
+            &claude_code_list_usd.map_or_else(String::new, |(used, saved)| {
+                format!("Claude Code at API list price: ${used:.2} used, ~${saved:.2} saved.")
+            }),
+            Style::Normal,
+        ),
         String::new(),
         display.section("EFFICIENCY", Style::Title),
         display.field("Tokens avoided (est.)", &fmt_tok(total_saved), Style::Normal),
@@ -3807,7 +3858,7 @@ fn usage_from_homes_with_label(
         }
         let g_misses = g_calls.iter().filter(|c| c.cache_miss || c.cache_load_failed).count();
         let g_warm = g_calls.len().saturating_sub(g_misses);
-        let warm_pct = matches!(key, "native" | "mcp").then(|| 100.0 * g_warm as f64 / g_calls.len() as f64);
+        let warm_pct = matches!(key, "native" | "mcp").then_some(100.0 * g_warm as f64 / g_calls.len() as f64);
         let mut durs: Vec<f64> = g_calls
             .iter()
             .filter_map(|c| match (c.started_at, c.completed_at) {
@@ -3883,8 +3934,8 @@ fn usage_from_homes_with_label(
             .collect();
         let s_misses = s_cctx.iter().filter(|c| c.cache_miss || c.cache_load_failed).count();
         let s_warm = s_cctx.len().saturating_sub(s_misses);
-        let s_warm_pct = (!s_cctx.is_empty()).then(|| 100.0 * s_warm as f64 / s_cctx.len() as f64);
-        let s_adopt_pct = (!s_lookup.is_empty()).then(|| 100.0 * s_cctx.len() as f64 / s_lookup.len() as f64);
+        let s_warm_pct = (!s_cctx.is_empty()).then_some(100.0 * s_warm as f64 / s_cctx.len() as f64);
+        let s_adopt_pct = (!s_lookup.is_empty()).then_some(100.0 * s_cctx.len() as f64 / s_lookup.len() as f64);
         let ws = session_cwds
             .get(s_id)
             .and_then(|c| Path::new(c).file_name())
@@ -4811,5 +4862,39 @@ mod trace_timing_tests {
         assert_eq!(parsed_n["cache_lifecycle"]["ttl_gemini_short_expirations"].as_u64(), Some(0));
         assert_eq!(parsed_n["cache_lifecycle"]["mid_session_config_cache_bust_turns"].as_u64(), Some(1));
         assert_eq!(parsed_n["cache_lifecycle"]["same_model_reapply_cache_bust_turns"].as_u64(), Some(0));
+    }
+
+    #[test]
+    fn claude_usage_counts_each_message_once_includes_subagents_and_shows_list_price() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join(".claude/projects/-repo");
+        let subagents = project.join("s1/subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        // 1M uncached input + 100K output on Opus 5.6: $4 + $2 = 600 AIC.
+        let line = |session: &str, id: &str, call: &str, cmd: &str| {
+            json!({"type": "assistant", "sessionId": session, "cwd": "/repo", "timestamp": "2026-12-24T06:50:00Z",
+                "message": {"id": id, "model": "claude-opus-5-6",
+                    "usage": {"input_tokens": 1_000_000, "output_tokens": 100_000},
+                    "content": [{"type": "tool_use", "id": call, "name": "Bash", "input": {"command": cmd}}]}})
+            .to_string()
+        };
+        let worktree_read = "cat /repo/.claude/worktrees/fix-a/src/a.rs";
+        let main = [line("s1", "m1", "t1", worktree_read), line("s1", "m1", "t2", "rg foo src")].join("\n");
+        std::fs::write(project.join("s1.jsonl"), &main).unwrap();
+        // A forked session repeats the earlier messages before adding its own.
+        let fork = [main.replace("\"s1\"", "\"s2\""), line("s2", "m2", "t3", "cat .claude/settings.json")];
+        std::fs::write(project.join("s2.jsonl"), fork.join("\n")).unwrap();
+        std::fs::write(subagents.join("agent-a.jsonl"), line("s1", "m3", "t4", "cat src/b.rs")).unwrap();
+
+        let now = super::event_unix_ts(&json!({"timestamp": "2026-12-24T07:00:00Z"})).unwrap();
+        let raw = super::usage_from_home(home.path(), 2.0, now, None, &[], true, false).unwrap();
+        let summary = &serde_json::from_str::<serde_json::Value>(&raw).unwrap()["token_summary"];
+        assert_eq!(summary["total_turns"], 3, "{summary}");
+        assert!((summary["claude_code_used_usd_list"].as_f64().unwrap() - 18.0).abs() < 1e-6, "{summary}");
+        // t1, t2 and t4 are source lookups; `.claude/settings.json` is not indexed source.
+        assert_eq!(summary["shell_lookup_bypass_calls"], 3, "{summary}");
+        assert_eq!(summary["excluded_non_source_calls"], 1, "{summary}");
+        let text = super::usage_from_home(home.path(), 2.0, now, None, &[], false, false).unwrap();
+        assert!(text.contains("Claude Code at API list price: $18.00 used"), "{text}");
     }
 }

@@ -13,6 +13,8 @@ pub(crate) struct UsageSummary<'a> {
     pub time_saved_secs: f64,
     pub warm_pct: Option<f64>,
     pub adoption_pct: Option<f64>,
+    /// Claude Code (used, saved) in USD at Anthropic API list prices.
+    pub claude_code_list_usd: Option<(f64, f64)>,
     pub models: &'a [Value],
     pub advisories: &'a [Advisory],
 }
@@ -197,6 +199,14 @@ impl UsageDisplay {
                 Style::Normal,
             ),
             self.text("   USD equivalent @ $0.001/AIC; not a bill.", Style::Muted),
+        ];
+        if let Some((used, saved)) = summary.claude_code_list_usd {
+            out.push(self.text(
+                &format!("   Claude Code at API list price: ${used:.2} used · ~${saved:.2} saved"),
+                Style::Normal,
+            ));
+        }
+        out.extend([
             String::new(),
             self.text("EFFICIENCY", Style::Title),
             self.text(
@@ -221,7 +231,7 @@ impl UsageDisplay {
             ),
             String::new(),
             self.text("💡 OPTIMIZATION ADVISORIES", Style::Advisory),
-        ];
+        ]);
         let mut groups = BTreeMap::new();
         for advisory in summary.advisories {
             let group = groups
@@ -528,6 +538,7 @@ mod tests {
             time_saved_secs: 185.0,
             warm_pct: Some(93.6),
             adoption_pct: Some(86.2),
+            claude_code_list_usd: Some((60.0, 6.0)),
             models: &models,
             advisories: &advisories,
         };
@@ -545,6 +556,7 @@ mod tests {
             assert!(rendered.contains("Other (3 models)"));
             let compact: String = rendered.split_whitespace().collect();
             assert!(compact.contains("Total│$6.00│$0.60"));
+            assert!(compact.contains("ClaudeCodeatAPIlistprice:$60.00used·~$6.00saved"));
             assert!(compact.contains("(2findings)"));
             assert!(compact.contains("1morefindings"));
             assert!(!rendered.contains("full model evidence"));
@@ -615,6 +627,7 @@ mod tests {
             time_saved_secs: 0.0,
             warm_pct: None,
             adoption_pct: None,
+            claude_code_list_usd: None,
             models: &[],
             advisories: &[],
         };
