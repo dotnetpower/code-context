@@ -157,15 +157,30 @@ export function compactToolResult(toolName, result) {
   // so the host never chops out the middle of a response and offloads it to disk.
   const MAX_SAFE_WIRE_BYTES = 9_600;
   if (Buffer.byteLength(formatted, 'utf8') > MAX_SAFE_WIRE_BYTES) {
-    const lines = formatted.split('\n');
-    const baseSuffix = '\n! wire cap (<9.6KiB): tail trimmed to avoid host offload; keep total <=150L/call, use symbol="...", or 1 bounded read_file (<=400L) after outline.';
-    const maxSuffixBytes = Buffer.byteLength(baseSuffix, 'utf8') + 180;
-    const limit = MAX_SAFE_WIRE_BYTES - maxSuffixBytes;
+    const rawLines = formatted.split('\n');
+    let existingNextRanges = [];
+    let existingOtherMatches = null;
+    const bodyLines = [];
+    for (const line of rawLines) {
+      if (line.startsWith('next_ranges: ')) {
+        const items = line.slice('next_ranges: '.length).split(',').map((s) => s.trim()).filter(Boolean);
+        existingNextRanges.push(...items);
+      } else if (line.startsWith('other_matches: ')) {
+        existingOtherMatches = line;
+      } else {
+        bodyLines.push(line);
+      }
+    }
+
+    const baseHint = '! wire cap (<9.6KiB): tail trimmed to avoid host offload; keep total <=150L/call, use symbol="...", or 1 bounded read_file (<=400L) after outline.';
+    // Reserve generous room for continuation metadata + hint so we never overshoot MAX_SAFE_WIRE_BYTES.
+    const reserveBytes = Buffer.byteLength(baseHint, 'utf8') + 260;
+    const limit = MAX_SAFE_WIRE_BYTES - reserveBytes;
     const kept = [];
     let used = 0;
-    let cutIdx = lines.length;
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
+    let cutIdx = bodyLines.length;
+    for (let i = 0; i < bodyLines.length; i += 1) {
+      const line = bodyLines[i];
       const add = Buffer.byteLength(line, 'utf8') + (kept.length ? 1 : 0);
       if (used + add > limit) {
         cutIdx = i;
@@ -174,21 +189,88 @@ export function compactToolResult(toolName, result) {
       kept.push(line);
       used += add;
     }
+
+    // Track active snippet header and how many content lines of that snippet were kept.
+    let activeHeader = null;
+    let activeKeptLines = 0;
+    for (let i = 0; i < cutIdx; i += 1) {
+      const m = /^=== ([^=]+?):(\d+)-(\d+) ===$/.exec(bodyLines[i]);
+      if (m) {
+        activeHeader = { path: m[1].trim(), start: Number(m[2]), end: Number(m[3]) };
+        activeKeptLines = 0;
+      } else if (activeHeader && !bodyLines[i].startsWith('! ')) {
+        activeKeptLines += 1;
+      }
+    }
+
     const omittedHeaders = [];
-    for (let i = cutIdx; i < lines.length; i += 1) {
-      const m = /^=== ([^=]+?) ===$/.exec(lines[i]);
+    for (let i = cutIdx; i < bodyLines.length; i += 1) {
+      const m = /^=== ([^=]+?) ===$/.exec(bodyLines[i]);
       if (m) omittedHeaders.push(m[1].trim());
     }
-    let suffix = baseSuffix;
+
+    const nextEntries = [];
+    const seenNext = new Set();
+    const pushNext = (entry) => {
+      if (entry && !seenNext.has(entry)) {
+        seenNext.add(entry);
+        nextEntries.push(entry);
+      }
+    };
+    if (activeHeader) {
+      const resumeLine = activeHeader.start + activeKeptLines;
+      if (resumeLine <= activeHeader.end) {
+        pushNext(`${activeHeader.path}:${resumeLine}-${activeHeader.end}`);
+      }
+    }
+    for (const h of omittedHeaders) {
+      pushNext(h);
+    }
+    for (const item of existingNextRanges) {
+      pushNext(item);
+    }
+
+    let hintLine = baseHint;
     if (omittedHeaders.length > 0) {
       const shown = omittedHeaders.slice(0, 3).join(', ');
       const extra = omittedHeaders.length > 3 ? ` (+${omittedHeaders.length - 3})` : '';
-      const candidate = `\n! wire cap (<9.6KiB): omitted [${shown}${extra}]; keep total <=150L/call, use symbol="...", or 1 bounded read_file (<=400L) after outline.`;
-      if (Buffer.byteLength(kept.join('\n'), 'utf8') + Buffer.byteLength(candidate, 'utf8') <= MAX_SAFE_WIRE_BYTES) {
-        suffix = candidate;
+      hintLine = `! wire cap (<9.6KiB): omitted [${shown}${extra}]; keep total <=150L/call, use symbol="...", or 1 bounded read_file (<=400L) after outline.`;
+    }
+
+    const tailParts = [];
+    if (existingOtherMatches) {
+      const keptBytes = Buffer.byteLength(kept.join('\n'), 'utf8');
+      const candBytes = keptBytes + 1 + Buffer.byteLength(existingOtherMatches, 'utf8') + 1 + Buffer.byteLength(hintLine, 'utf8');
+      if (candBytes <= MAX_SAFE_WIRE_BYTES) {
+        tailParts.push(existingOtherMatches);
       }
     }
-    formatted = `${kept.join('\n')}${suffix}`;
+    if (nextEntries.length > 0) {
+      const keptBytes = Buffer.byteLength(kept.join('\n'), 'utf8');
+      const currentTailBytes = tailParts.reduce((acc, s) => acc + 1 + Buffer.byteLength(s, 'utf8'), 0);
+      const hintBytes = 1 + Buffer.byteLength(hintLine, 'utf8');
+      let chosen = [];
+      for (let count = Math.min(nextEntries.length, 6); count >= 1; count -= 1) {
+        const line = `next_ranges: ${nextEntries.slice(0, count).join(', ')}`;
+        if (keptBytes + currentTailBytes + 1 + Buffer.byteLength(line, 'utf8') + hintBytes <= MAX_SAFE_WIRE_BYTES) {
+          chosen = [line];
+          break;
+        }
+      }
+      tailParts.push(...chosen);
+    }
+    if (Buffer.byteLength(kept.join('\n'), 'utf8') + tailParts.reduce((a, s) => a + 1 + Buffer.byteLength(s, 'utf8'), 0) + 1 + Buffer.byteLength(hintLine, 'utf8') <= MAX_SAFE_WIRE_BYTES) {
+      tailParts.push(hintLine);
+    } else {
+      tailParts.push(baseHint);
+    }
+    formatted = `${kept.join('\n')}\n${tailParts.join('\n')}`;
+    if (Buffer.byteLength(formatted, 'utf8') > MAX_SAFE_WIRE_BYTES) {
+      while (kept.length > 0 && Buffer.byteLength(`${kept.join('\n')}\n${tailParts.join('\n')}`, 'utf8') > MAX_SAFE_WIRE_BYTES) {
+        kept.pop();
+      }
+      formatted = `${kept.join('\n')}\n${tailParts.join('\n')}`;
+    }
   }
 
   const nonText = result.content.filter((item) => item?.type !== 'text');

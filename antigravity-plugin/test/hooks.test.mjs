@@ -132,60 +132,60 @@ test('SessionStart sends code_warm_hint over daemon Unix socket for registered w
   assert.equal(received[0].root, '/workspace/proj');
 });
 
-test('PreInvocation emits debounced 120K/180K/250K compact checkpoints with user_markdown only on invocationNum=0 and resets after compact', async (t) => {
+test('PreInvocation emits debounced 180K/250K/350K compact checkpoints with user_markdown only on invocationNum=0 and resets after compact', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'cctx-handoff-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const transcriptPath = join(dir, 'transcript.jsonl');
   const artifactDirectoryPath = join(dir, 'artifacts');
 
-  // Below 120K -> no-op
-  await writeFile(transcriptPath, `${JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 10000, cache_read_tokens: 80000 })}\n`);
+  // Below 180K -> no-op
+  await writeFile(transcriptPath, `${JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 10000, cache_read_tokens: 115000 })}\n`);
   assert.deepEqual(evaluatePreInvocation({
     conversationId: 'conv-1', invocationNum: 0, transcriptPath, artifactDirectoryPath, workspacePaths: ['/proj'],
   }, { env: {} }), {});
 
-  // Crosses 120K on invocationNum=1 (mid-turn tool loop) -> skipped
-  await writeFile(transcriptPath, `${JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 15000, cache_read_tokens: 115000 })}\n`);
+  // Crosses 180K on invocationNum=1 (mid-turn tool loop) -> skipped
+  await writeFile(transcriptPath, `${JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 15000, cache_read_tokens: 170000 })}\n`);
   assert.deepEqual(evaluatePreInvocation({
     conversationId: 'conv-1', invocationNum: 1, transcriptPath, artifactDirectoryPath, workspacePaths: ['/proj'],
   }, { env: {} }), {});
 
-  // Crosses 120K on invocationNum=0 -> emits 1-shot systemMessage + user_markdown banner
+  // Crosses 180K on invocationNum=0 -> emits 1-shot systemMessage + user_markdown banner
   const nudge1 = evaluatePreInvocation({
     conversationId: 'conv-1', invocationNum: 0, transcriptPath, artifactDirectoryPath, workspacePaths: ['/proj'],
   }, { env: {} });
   assert.equal(nudge1.injectSteps?.length, 1);
-  assert.match(nudge1.injectSteps[0].systemMessage.systemMessage, /~130K tokens.*journal record/);
+  assert.match(nudge1.injectSteps[0].systemMessage.systemMessage, /~185K tokens.*journal record/);
   assert.match(nudge1.injectSteps[0].systemMessage.metadata.user_markdown, /\/compact/);
 
-  // Same 120K bucket next turn -> debounced (no duplicate spam)
+  // Same 180K bucket next turn -> debounced (no duplicate spam)
   assert.deepEqual(evaluatePreInvocation({
     conversationId: 'conv-1', invocationNum: 0, transcriptPath, artifactDirectoryPath, workspacePaths: ['/proj'],
   }, { env: {} }), {});
 
-  // Crosses 180K bucket -> emits high milestone once
-  await writeFile(transcriptPath, `${JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 15000, cache_read_tokens: 170000 })}\n`);
+  // Crosses 250K bucket -> emits high milestone once
+  await writeFile(transcriptPath, `${JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 20000, cache_read_tokens: 240000 })}\n`);
   const nudge2 = evaluatePreInvocation({
     conversationId: 'conv-1', invocationNum: 0, transcriptPath, artifactDirectoryPath, workspacePaths: ['/proj'],
   }, { env: {} });
   assert.equal(nudge2.injectSteps?.length, 1);
-  assert.match(nudge2.injectSteps[0].systemMessage.systemMessage, /~185K tokens, high/);
-  assert.match(nudge2.injectSteps[0].systemMessage.metadata.user_markdown, /~185K tokens/);
+  assert.match(nudge2.injectSteps[0].systemMessage.systemMessage, /~260K tokens, high/);
+  assert.match(nudge2.injectSteps[0].systemMessage.metadata.user_markdown, /~260K tokens/);
 
-  // Crosses 250K bucket -> emits critical milestone once
-  await writeFile(transcriptPath, `${JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 20000, cache_read_tokens: 240000 })}\n`);
+  // Crosses 350K bucket -> emits critical milestone once
+  await writeFile(transcriptPath, `${JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 30000, cache_read_tokens: 330000 })}\n`);
   const nudge3 = evaluatePreInvocation({
     conversationId: 'conv-1', invocationNum: 0, transcriptPath, artifactDirectoryPath, workspacePaths: ['/proj'],
   }, { env: {} });
   assert.equal(nudge3.injectSteps?.length, 1);
-  assert.match(nudge3.injectSteps[0].systemMessage.systemMessage, /~260K tokens, critical/);
+  assert.match(nudge3.injectSteps[0].systemMessage.systemMessage, /~360K tokens, critical/);
 
-  // After /compact drops below 90K, state resets so a future 120K crossing fires again
-  await writeFile(transcriptPath, `${JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 30000 })}\n`);
+  // After /compact drops below 120K, state resets so a future 180K crossing fires again
+  await writeFile(transcriptPath, `${JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 5000, cache_read_tokens: 80000 })}\n`);
   assert.deepEqual(evaluatePreInvocation({
     conversationId: 'conv-1', invocationNum: 0, transcriptPath, artifactDirectoryPath, workspacePaths: ['/proj'],
   }, { env: {} }), {});
-  await writeFile(transcriptPath, `${JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 10000, cache_read_tokens: 115000 })}\n`);
+  await writeFile(transcriptPath, `${JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 15000, cache_read_tokens: 170000 })}\n`);
   const nudgeAfterReset = evaluatePreInvocation({
     conversationId: 'conv-1', invocationNum: 0, transcriptPath, artifactDirectoryPath, workspacePaths: ['/proj'],
   }, { env: {} });

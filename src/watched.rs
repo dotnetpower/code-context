@@ -4269,7 +4269,7 @@ impl Watched {
             let out_bytes: usize = lines.iter().map(|l| l.len() + 4).sum();
             let saved_pct = (100.0 * (1.0 - (out_bytes as f64 / raw_bytes as f64))).clamp(0.0, 99.9);
             let notice = format!(
-                "OUTLINE_MODE: {} symbols/headings extracted from {} lines (~{:.1}% bytes saved); read specific spans via ranges or code_context.",
+                "OUTLINE_MODE: {} symbols/headings extracted from {} lines (~{:.1}% bytes saved); jump via symbol=\"<name>\" or narrow ranges (<=150L).",
                 entries.len(),
                 total_lines,
                 saved_pct

@@ -729,18 +729,18 @@ fn antigravity_profile_uses_slim_schema_and_20kib_inline_budget() {
         assert!(!desc.contains("cctxNative"), "Antigravity tool description should omit cctxNative: {desc}");
     }
 
-    // Reading 100 lines (~10 KiB > 7.4 KiB default cap, < 12.8 KiB Antigravity JSON cap) succeeds without truncation.
+    // Reading 100 lines (~10 KiB > 7.4 KiB default cap, < 10.8 KiB Antigravity JSON cap) succeeds without truncation.
     let read_ok = send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"code_read","arguments":{"root":repo.to_str().unwrap(),"ranges":[{"path":"src/big.rs","start":1,"end":100}]}}}));
     assert_eq!(read_ok["result"]["isError"], false);
     let text_ok = read_ok["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text_ok.len() > 7_400 && text_ok.len() <= 12_800, "expected 7.4..12.8KiB JSON payload without truncation, got {}B", text_ok.len());
-    assert!(!text_ok.contains("inline budget (<"), "should not truncate ~10KiB JSON read under 12.8KiB Antigravity cap: {text_ok}");
+    assert!(text_ok.len() > 7_400 && text_ok.len() <= 10_800, "expected 7.4..10.8KiB JSON payload without truncation, got {}B", text_ok.len());
+    assert!(!text_ok.contains("inline budget (<"), "should not truncate ~10KiB JSON read under 10.8KiB Antigravity cap: {text_ok}");
 
-    // Reading 200 lines (1..200, ~19 KiB) is cleanly capped <= 12.8 KiB JSON (which compacts to <9.6 KiB plain text).
+    // Reading 200 lines (1..200, ~19 KiB) is cleanly capped <= 10.8 KiB JSON (which compacts safely below 9.6 KiB plain text).
     let read_capped = send(json!({"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"code_read","arguments":{"root":repo.to_str().unwrap(),"ranges":[{"path":"src/big.rs","start":1,"end":200}]}}}));
     assert_eq!(read_capped["result"]["isError"], false);
     let text_capped = read_capped["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(text_capped.len() <= 13_000, "Antigravity JSON payload must stay under 12.8KiB budget, got {}B", text_capped.len());
+    assert!(text_capped.len() <= 11_000, "Antigravity JSON payload must stay under 10.8KiB budget, got {}B", text_capped.len());
     assert!(text_capped.contains("inline budget (<"), "expected clean pagination notice: {text_capped}");
 
     // .gemini scratch root is rejected explicitly as host scratch.

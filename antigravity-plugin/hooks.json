@@ -20,7 +20,7 @@
   "cctx-adoption-guard": {
     "PreToolUse": [
       {
-        "matcher": "read_file|run_command|mcp_code-context_cctx_code_read",
+        "matcher": "read_file|run_command|mcp_code-context_cctx_code_read|mcp_code-context_cctx_code_context",
         "hooks": [
           {
             "type": "command",

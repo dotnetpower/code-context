@@ -467,7 +467,9 @@ fn advisories(
     }
     for model in models.iter().filter(|m| m.turns >= MIN_MODEL_TURNS && m.cctx_calls == 0 && m.lookups > 0) {
         let lower = model.name.to_ascii_lowercase();
-        let claude_fix = if lower.contains("claude") || lower.contains("sonnet") || lower.contains("opus") {
+        let surface_fix = if lower.contains("(antigravity)") {
+            " Antigravity fix: ensure the code-context plugin is enabled and run `./scripts/install-antigravity-plugin.sh` to sync hooks and rules."
+        } else if lower.contains("claude") || lower.contains("sonnet") || lower.contains("opus") {
             " Claude fix: run `python3 scripts/install_claude_profile.py` (installs the `cctx prompt --target claude-copilot` Turn-0 tool-load gate + shell-swap profile)."
         } else {
             ""
@@ -475,7 +477,7 @@ fn advisories(
         out.push(Advisory {
             code: "model_without_cctx",
             message: format!(
-                "{} ran {} turns with {} built-in source lookups and 0 CCTX calls: if its sessions do find the tools via tool_search, this is instruction drift toward view/rg, otherwise check tool exposure and instruction loading.{claude_fix}",
+                "{} ran {} turns with {} built-in source lookups and 0 CCTX calls: if its sessions do find the tools via tool_search, this is instruction drift toward view/rg, otherwise check tool exposure and instruction loading.{surface_fix}",
                 model.name, model.turns, model.lookups
             ),
         });
@@ -573,10 +575,15 @@ fn advisories(
         }
         if model.fast_prefix_break_turns >= 5 && model.fast_prefix_break_aic >= 20.0 {
             let ep = model.api_endpoint.as_deref().unwrap_or("stateless HTTP");
+            let advice = if model.name.to_ascii_lowercase().contains("(antigravity)") {
+                "compact near 180K tok via `cctx journal` and batch parallel tool calls to avoid >90s idle gaps."
+            } else {
+                "compact near 160K-180K tok via `cctx journal` or route long build/refactor sessions to stateful `ws:/responses` models (e.g. MAI Code 2)."
+            };
             out.push(Advisory {
                 code: "stateless_fast_prefix_break",
                 message: format!(
-                    "{} ({ep}) suffered {} fast (<30s gap) prefix cache breaks costing ~{:.1} AIC (${:.2}, >200K turns={}/{}): compact near 160K-180K tok via `cctx journal` or route long build/refactor sessions to stateful `ws:/responses` models (e.g. MAI Code 2).",
+                    "{} ({ep}) suffered {} fast (<30s gap) prefix cache breaks costing ~{:.1} AIC (${:.2}, >200K turns={}/{}): {advice}",
                     model.name,
                     model.fast_prefix_break_turns,
                     model.fast_prefix_break_aic,
@@ -1474,5 +1481,41 @@ mod tests {
             .advisories
             .iter()
             .any(|a| a.code == "instruction_surface_drift" && a.message.contains("210 lossless")));
+    }
+
+    #[test]
+    fn antigravity_models_receive_antigravity_specific_advisories() {
+        let no_cctx = ModelFacts {
+            name: "claude-sonnet-5-5-medium (antigravity)".into(),
+            turns: 40,
+            lookups: 12,
+            ..Default::default()
+        };
+
+        let fast_break = ModelFacts {
+            name: "gemini-4-neon-high (antigravity)".into(),
+            turns: 100,
+            used_aic: 500.0,
+            fast_prefix_break_turns: 8,
+            fast_prefix_break_aic: 120.0,
+            ..Default::default()
+        };
+
+        let insights = analyze(&[], &[], &[no_cctx, fast_break], 0, 0);
+        let no_cctx_adv = insights
+            .advisories
+            .iter()
+            .find(|a| a.code == "model_without_cctx")
+            .expect("model_without_cctx advisory");
+        assert!(no_cctx_adv.message.contains("install-antigravity-plugin.sh"), "{}", no_cctx_adv.message);
+        assert!(!no_cctx_adv.message.contains("install_claude_profile.py"), "{}", no_cctx_adv.message);
+
+        let break_adv = insights
+            .advisories
+            .iter()
+            .find(|a| a.code == "stateless_fast_prefix_break")
+            .expect("stateless_fast_prefix_break advisory");
+        assert!(break_adv.message.contains("180K tok"), "{}", break_adv.message);
+        assert!(!break_adv.message.contains("MAI Code 2"), "{}", break_adv.message);
     }
 }

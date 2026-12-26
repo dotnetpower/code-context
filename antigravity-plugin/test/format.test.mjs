@@ -124,4 +124,31 @@ test('caps oversized multi-range code_read below 9.6 KiB and lists omitted range
   const text = res.content[0].text;
   assert.ok(Buffer.byteLength(text, 'utf8') <= 9_600);
   assert.match(text, /omitted \[src\/b\.js:1-50\]/);
+  assert.match(text, /next_ranges: src\/a\.js:\d+-120, src\/b\.js:1-50/);
+});
+
+test('wire cap preserves exact continuation line, other_matches, and upstream next_ranges on code_context', () => {
+  const bigLines = Array.from({ length: 130 }, (_, i) => `const row_${i} = ${JSON.stringify('y'.repeat(80))};`);
+  const res = compactToolResult('code_context', {
+    isError: false,
+    content: [{
+      type: 'text',
+      text: JSON.stringify({
+        search: { matches: [{ path: 'src/a.js', line: 10 }, { path: 'src/c.js', line: 99 }] },
+        snippets: [{ path: 'src/a.js', start: 10, end: 139, lines: bigLines }],
+        next_ranges: [{ path: 'src/d.js', start: 1, end: 40 }],
+      }),
+    }],
+  });
+  assert.equal(res.changed, true);
+  const text = res.content[0].text;
+  assert.ok(Buffer.byteLength(text, 'utf8') <= 9_600);
+  assert.match(text, /other_matches: src\/c\.js:99/);
+  const match = text.match(/next_ranges: src\/a\.js:(\d+)-139, src\/d\.js:1-40/);
+  assert.ok(match, `expected exact next_ranges in:\n${text.slice(-300)}`);
+  const resumeLine = Number(match[1]);
+  assert.ok(resumeLine > 10 && resumeLine <= 139, `unexpected resumeLine=${resumeLine}`);
+  // Confirm zero overlap: line right before resumeLine must be present, resumeLine itself must not.
+  assert.ok(text.includes(`const row_${resumeLine - 10 - 1} =`));
+  assert.ok(!text.includes(`const row_${resumeLine - 10} =`));
 });

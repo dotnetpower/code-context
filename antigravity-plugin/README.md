@@ -46,18 +46,19 @@ the same backend manually as well, which would expose duplicate tool sets.
 
 ## Tool loading
 
-The four frequently used tools (`code_context`, `code_grep`, `code_read`,
-`code_files`) use Antigravity's `eager: true` setting. Their schemas appear
-in the model's native tool declarations, avoiding a separate schema-file
-read and `call_mcp_tool` wrapper. Execution still uses local stdio MCP;
-this is not a replacement of Antigravity's built-in tools.
+The three frequently used tools (`code_context`, `code_read`, `code_files`)
+use Antigravity's `eager: true` setting. Their schemas appear in the model's
+native tool declarations, avoiding a separate schema-file read and
+`call_mcp_tool` wrapper. Execution still uses local stdio MCP; this is not a
+replacement of Antigravity's built-in tools.
 
 Antigravity namespaces the bundled server as `code-context_cctx`. The
-remaining backend tools (`code_status`, `code_sync`, `code_workspaces`) retain
-the default lazy loading. Eager schemas cost tokens each turn; remove an
-individual `eager` entry before installation if you prefer lazy loading.
-The [retrieval rule](rules/code-context.md) encourages tool selection, but
-does not guarantee that the model will select cctx on every turn.
+remaining backend tools (`code_grep`, `code_status`, `code_sync`,
+`code_workspaces`) retain the default lazy loading. Eager schemas cost tokens
+each turn; remove an individual `eager` entry before installation if you prefer
+lazy loading. The [retrieval rule](rules/code-context.md) encourages tool
+selection, but does not guarantee that the model will select cctx on every
+turn.
 
 The plugin has no install hooks, automatic downloads, or hosted endpoint.
 It reuses the backend's shared daemon, trust checks, and exclusions. Local
@@ -110,12 +111,12 @@ file must not be accessed through a different tool to bypass the denial.
 
 ## Tuning & opt-out environment flags
 
-- `CCTX_CLIENT_PROFILE=antigravity` (default): enables slim schemas, 20 KiB inline budget, `code_context` default `radius=15`, and shared-process conversation isolation.
+- `CCTX_CLIENT_PROFILE=antigravity` (default): enables slim schemas, `10.8 KiB` raw JSON inline budget (compacts below the `9.6 KiB` plain-text wire cap), `code_context` default `radius=15`, and shared-process conversation isolation.
 - `CCTX_INLINE_BUDGET_BYTES`: override inline byte budget (`2400..24576`).
 - `CCTX_COMPACT_WIRE=0`: disable plain-text wire compaction in `scripts/mcp.mjs`.
 - `CCTX_HOOK_MODE=off`: disable all `PreToolUse` and `PreInvocation` hook actions.
-- `CCTX_HANDOFF_NUDGE=0`: disable 150K/220K `PreInvocation` journal handoff nudges.
-- `CCTX_AUTO_OUTLINE=0`: disable automatic first-read `outline: true` rewrite on wide (`1..>=350`) `code_read` calls.
+- `CCTX_HANDOFF_NUDGE=0`: disable `180K/250K/350K` `PreInvocation` journal handoff nudges.
+- `CCTX_AUTO_OUTLINE=0`: disable automatic first-read `outline: true` rewrite on wide (`1..>=220`) `code_read` calls.
 - `CCTX_AUTO_REGISTER=0`: disable automatic registration of opened local git repositories on `SessionStart`.
 
 ## References

@@ -16,11 +16,11 @@ pub const TARGET_BUDGET: usize = INLINE_BUDGET - 1;
 /// Upper bound for large-context MCP clients (e.g. Antigravity) that explicitly request a wider inline budget.
 pub const MAX_CLIENT_INLINE_BUDGET: usize = 24_576;
 
-/// Default JSON inline budget for Antigravity sessions (`12,800 B` raw JSON):
+/// Default JSON inline budget for Antigravity sessions (`10,800 B` raw JSON):
 /// `antigravity-plugin/scripts/format.mjs` compacts JSON into plain text (-20..35% smaller)
-/// and enforces a hard `9,600 B` wire ceiling safely below Antigravity's `10,240 B` offload wall,
-/// preventing premature JSON truncation while keeping host offloads at zero.
-pub const ANTIGRAVITY_INLINE_BUDGET: usize = 12_800;
+/// so `10,800 B` raw JSON lands safely below `format.mjs`'s `9,600 B` wire ceiling and
+/// Antigravity's `10,240 B` offload wall without blind tail chopping.
+pub const ANTIGRAVITY_INLINE_BUDGET: usize = 10_800;
 
 const NOTICE: &str = "inline budget (<8KiB): tail omitted; narrow paths/glob/limit or use next_ranges.";
 

@@ -2,9 +2,10 @@
 //!
 //! Replaces per-call Node.js cold spawns (~50ms) with native fail-open handlers for:
 //! - `session-start`: auto-register local git workspaces & send nonblocking `code_warm_hint`.
-//! - `pre-invocation`: debounced 120K/180K/250K `cctx journal` + `/compact` checkpoint (`invocationNum == 0`) with inline `user_markdown` banner.
+//! - `pre-invocation`: debounced 180K/250K/350K `cctx journal` + `/compact` checkpoint (`invocationNum == 0`) with inline `user_markdown` banner.
 //! - `pre-tool-use`: in-place `outline: true` rewrite on wide blind `code_read` (1..>=220),
-//!   plus high-confidence adoption guard for giant `read_file` dumps and bare shell source searches.
+//!   zero-turn `overwrite` clamping on Antigravity wide/exploratory `read_file` slices,
+//!   plus high-confidence adoption guard for giant `read_file` dumps and bare/large shell source reads.
 //!
 //! Claude Code payloads (`hook_event_name`) are auto-detected and adapted by [`claude_code`].
 
@@ -20,10 +21,12 @@ use std::path::{Path, PathBuf};
 
 const LARGE_WHOLE_READ_BYTES: u64 = 12 * 1024;
 const MAX_ALLOWED_READ_LINES: i64 = 400;
+const ANTIGRAVITY_READ_SLICE_TOLERANCE: i64 = 410;
 const MAX_UNOUTLINED_TOP_READ_LINES: i64 = 120;
+const ANTIGRAVITY_UNOUTLINED_TOP_CAP: i64 = 150;
 const AUTO_OUTLINE_MIN_LINES: i64 = 220;
-const HANDOFF_BUCKETS: [u64; 3] = [120_000, 180_000, 250_000];
-const HANDOFF_RESET_BELOW: u64 = 90_000;
+const HANDOFF_BUCKETS: [u64; 3] = [180_000, 250_000, 350_000];
+const HANDOFF_RESET_BELOW: u64 = 120_000;
 const TRANSCRIPT_TAIL_BYTES: u64 = 256 * 1024;
 
 const SKIP_SEGMENTS: &[&str] = &[
@@ -79,7 +82,7 @@ const ALLOW_CMD_MARKERS: &[&str] = &[
 pub enum HookEvent {
     /// Warm registered workspaces and auto-register trusted local git roots on session startup.
     SessionStart,
-    /// Emit debounced 120K/180K/250K context compact & journal checkpoints on invocationNum == 0
+    /// Emit debounced 180K/250K/350K context compact & journal checkpoints on invocationNum == 0
     /// (Claude Code: wire to `UserPromptSubmit`; 250K only).
     #[command(alias = "user-prompt-submit")]
     PreInvocation,
@@ -459,7 +462,7 @@ pub fn evaluate_pre_invocation(payload: &Value) -> Value {
         .unwrap_or("<abs_root>");
     let approx_k = (prompt_tokens + 500) / 1000;
     let (system_msg, user_banner) = match bucket {
-        b if b >= 250_000 => (
+        b if b >= 350_000 => (
             format!(
                 "Context checkpoint (~{approx_k}K tokens, critical): avoid starting new broad exploration; wrap up the current step, run `cctx --root {ws_root} journal record -s \"<done; next>\"`, and end your reply by clearly recommending `/compact` now."
             ),
@@ -467,7 +470,7 @@ pub fn evaluate_pre_invocation(payload: &Value) -> Value {
                 "> 🚨 **Context ~{approx_k}K tokens** — 컨텍스트가 매우 큽니다. 이번 응답 완료 즉시 `/compact`를 실행하거나 새 대화로 이어가세요."
             ),
         ),
-        b if b >= 180_000 => (
+        b if b >= 250_000 => (
             format!(
                 "Context checkpoint (~{approx_k}K tokens, high): once the current step finishes, record concise progress via `cctx --root {ws_root} journal record -s \"<done; next>\"` and end your reply with a 1-line `/compact` recommendation before starting new work."
             ),
@@ -562,6 +565,21 @@ pub fn evaluate_pre_tool_use(payload: &Value, specs: &[crate::catalog::Spec]) ->
     };
     let args = tool_call.get("args").and_then(Value::as_object);
 
+    if tool_name == "mcp_code-context_cctx_code_context" {
+        if let Some(args) = args {
+            let root = args.get("root").and_then(Value::as_str).unwrap_or("");
+            if let Some(paths_arr) = args.get("paths").and_then(Value::as_array) {
+                let files: Vec<&str> = paths_arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|p| !p.is_empty() && is_text_extension(Path::new(p)))
+                    .collect();
+                record_outlined_keys(payload, root, &files);
+            }
+        }
+        return json!({});
+    }
+
     if tool_name == "mcp_code-context_cctx_code_read" {
         let Some(args) = args else {
             return json!({});
@@ -576,50 +594,48 @@ pub fn evaluate_pre_tool_use(payload: &Value, specs: &[crate::catalog::Spec]) ->
         let is_page = args.get("page").and_then(Value::as_bool).unwrap_or(false);
         let is_compress = args.get("compress").and_then(Value::as_bool).unwrap_or(false);
 
-        // Always record files inspected via explicit outline=true or symbol jump so subsequent
-        // bounded read_file(1..<=400) calls on those same files are never falsely denied.
-        if (is_outline || has_symbol)
-            && let Some(ranges_arr) = ranges
-        {
+        // Record files inspected via code_read so subsequent bounded read_file calls
+        // on those same files are never falsely treated as un-outlined.
+        if let Some(ranges_arr) = ranges {
             let paths: Vec<&str> = ranges_arr
                 .iter()
                 .filter_map(|r| r.get("path").and_then(Value::as_str))
                 .filter(|p| !p.is_empty())
                 .collect();
-            record_outlined_keys(payload, root, &paths);
-        }
-
-        if std::env::var("CCTX_AUTO_OUTLINE").is_ok_and(|v| v.trim() == "0") {
-            return json!({});
-        }
-        if is_outline || has_symbol || is_page || is_compress {
-            return json!({});
-        }
-        let Some(ranges) = ranges else {
-            return json!({});
-        };
-        if ranges.len() != 1 {
-            return json!({});
-        }
-        let r = &ranges[0];
-        let start = r.get("start").and_then(Value::as_i64).unwrap_or(0);
-        let end = r.get("end").and_then(Value::as_i64).unwrap_or(0);
-        let rel_path = r.get("path").and_then(Value::as_str).unwrap_or("");
-        if rel_path.is_empty() || start != 1 || (end - start + 1) < AUTO_OUTLINE_MIN_LINES {
-            return json!({});
-        }
-        let key = outline_tracking_key(payload, root, rel_path);
-        if let Some(sp) = outlined_state_path(payload) {
-            let seen = load_json_map(&sp);
-            if seen.contains_key(&key) {
+            if is_outline || has_symbol || is_page || is_compress {
+                record_outlined_keys(payload, root, &paths);
                 return json!({});
             }
-            record_outlined_keys(payload, root, &[rel_path]);
+            if std::env::var("CCTX_AUTO_OUTLINE").is_ok_and(|v| v.trim() == "0") {
+                record_outlined_keys(payload, root, &paths);
+                return json!({});
+            }
+            if ranges_arr.len() != 1 {
+                record_outlined_keys(payload, root, &paths);
+                return json!({});
+            }
+            let r = &ranges_arr[0];
+            let start = r.get("start").and_then(Value::as_i64).unwrap_or(0);
+            let end = r.get("end").and_then(Value::as_i64).unwrap_or(0);
+            let rel_path = r.get("path").and_then(Value::as_str).unwrap_or("");
+            if rel_path.is_empty() || start != 1 || (end - start + 1) < AUTO_OUTLINE_MIN_LINES {
+                record_outlined_keys(payload, root, &paths);
+                return json!({});
+            }
+            let key = outline_tracking_key(payload, root, rel_path);
+            if let Some(sp) = outlined_state_path(payload) {
+                let seen = load_json_map(&sp);
+                if seen.contains_key(&key) {
+                    return json!({});
+                }
+                record_outlined_keys(payload, root, &[rel_path]);
+            }
+            return json!({
+                "decision": "allow",
+                "overwrite": { "outline": true }
+            });
         }
-        return json!({
-            "decision": "allow",
-            "overwrite": { "outline": true }
-        });
+        return json!({});
     }
 
     if specs.is_empty() {
@@ -668,31 +684,57 @@ pub fn evaluate_pre_tool_use(payload: &Value, specs: &[crate::catalog::Spec]) ->
                 let span = end_line - start_line + 1;
                 let root_str = spec.root.to_string_lossy();
                 let rel_str = rel.to_string_lossy();
-                if span > MAX_ALLOWED_READ_LINES {
-                    return json!({
-                        "decision": "deny",
-                        "reason": format!(
-                            "Wide read_file slice ({span} lines > {MAX_ALLOWED_READ_LINES}) on registered source {rel_str}. Use mcp_code-context_cctx_code_read(root={root_str:?}, ranges=[{{\"path\":{rel_str:?},\"start\":1,\"end\":150}}], outline=true) or mcp_code-context_cctx_code_context instead — or narrow StartLine/EndLine to <={MAX_ALLOWED_READ_LINES} lines."
-                        )
-                    });
-                }
-                // Exploratory top-of-file reads (StartLine=1, >=120 lines) on large (>12 KiB) un-outlined files
-                // should start with `code_read(outline=true)` or `code_context`; mid-file pre-edit slices stay allowed.
-                if start_line == 1
-                    && span >= MAX_UNOUTLINED_TOP_READ_LINES
-                    && meta_size.is_some_and(|sz| sz > LARGE_WHOLE_READ_BYTES)
-                {
-                    let key = outline_tracking_key(payload, &root_str, &rel_str);
-                    let already_outlined = outlined_state_path(payload)
-                        .is_some_and(|sp| load_json_map(&sp).contains_key(&key));
-                    if !already_outlined {
+                let is_claude = payload.get("claudeCode").and_then(Value::as_bool).unwrap_or(false);
+                if is_claude {
+                    if span > MAX_ALLOWED_READ_LINES {
                         return json!({
                             "decision": "deny",
                             "reason": format!(
-                                "Exploratory top-of-file read_file (1..{end_line}) on large registered source {rel_str} ({} KiB). Start with mcp_code-context_cctx_code_read(root={root_str:?}, ranges=[{{\"path\":{rel_str:?},\"start\":1,\"end\":150}}], outline=true) or mcp_code-context_cctx_code_context first.",
-                                meta_size.unwrap_or(0).div_ceil(1024)
+                                "Wide read_file slice ({span} lines > {MAX_ALLOWED_READ_LINES}) on registered source {rel_str}. Use mcp_code-context_cctx_code_read(root={root_str:?}, ranges=[{{\"path\":{rel_str:?},\"start\":1,\"end\":150}}], outline=true) or mcp_code-context_cctx_code_context instead — or narrow StartLine/EndLine to <={MAX_ALLOWED_READ_LINES} lines."
                             )
                         });
+                    }
+                    // Exploratory top-of-file reads (StartLine=1, >=120 lines) on large (>12 KiB) un-outlined files
+                    // should start with `code_read(outline=true)` or `code_context`; mid-file pre-edit slices stay allowed.
+                    if start_line == 1
+                        && span >= MAX_UNOUTLINED_TOP_READ_LINES
+                        && meta_size.is_some_and(|sz| sz > LARGE_WHOLE_READ_BYTES)
+                    {
+                        let key = outline_tracking_key(payload, &root_str, &rel_str);
+                        let already_outlined = outlined_state_path(payload)
+                            .is_some_and(|sp| load_json_map(&sp).contains_key(&key));
+                        if !already_outlined {
+                            return json!({
+                                "decision": "deny",
+                                "reason": format!(
+                                    "Exploratory top-of-file read_file (1..{end_line}) on large registered source {rel_str} ({} KiB). Start with mcp_code-context_cctx_code_read(root={root_str:?}, ranges=[{{\"path\":{rel_str:?},\"start\":1,\"end\":150}}], outline=true) or mcp_code-context_cctx_code_context first.",
+                                    meta_size.unwrap_or(0).div_ceil(1024)
+                                )
+                            });
+                        }
+                    }
+                } else {
+                    // Antigravity supports zero-turn `overwrite` merging: clamp wide slices and
+                    // un-outlined exploratory top-of-file reads in-place instead of denying a turn.
+                    if span > ANTIGRAVITY_READ_SLICE_TOLERANCE {
+                        return json!({
+                            "decision": "allow",
+                            "overwrite": { "EndLine": start_line + MAX_ALLOWED_READ_LINES - 1 }
+                        });
+                    }
+                    if start_line == 1
+                        && end_line > ANTIGRAVITY_UNOUTLINED_TOP_CAP
+                        && meta_size.is_some_and(|sz| sz > LARGE_WHOLE_READ_BYTES)
+                    {
+                        let key = outline_tracking_key(payload, &root_str, &rel_str);
+                        let already_outlined = outlined_state_path(payload)
+                            .is_some_and(|sp| load_json_map(&sp).contains_key(&key));
+                        if !already_outlined {
+                            return json!({
+                                "decision": "allow",
+                                "overwrite": { "EndLine": ANTIGRAVITY_UNOUTLINED_TOP_CAP }
+                            });
+                        }
                     }
                 }
             }
@@ -1032,7 +1074,14 @@ pub fn run(event: &HookEvent) -> String {
         HookEvent::PreInvocation => evaluate_pre_invocation(&payload),
         HookEvent::PreToolUse => {
             let specs = crate::catalog::load().unwrap_or_default();
-            evaluate_pre_tool_use(&payload, &specs)
+            let resp = evaluate_pre_tool_use(&payload, &specs);
+            if resp == json!({})
+                && payload["toolCall"]["name"].as_str() == Some("run_command")
+            {
+                evaluate_large_shell_read(&payload, &specs)
+            } else {
+                resp
+            }
         }
     };
     response.to_string()
@@ -1107,19 +1156,38 @@ mod tests {
         );
         assert_eq!(ok, json!({}));
 
-        // Exploratory top-of-file read (1..180) on large un-outlined file -> denied
+        // Off-by-one 401-line slice (400..800, within ANTIGRAVITY_READ_SLICE_TOLERANCE=410) -> allowed in Antigravity
+        let tol = evaluate_pre_tool_use(
+            &json!({"toolCall": {"name": "read_file", "args": {"Path": big, "StartLine": 400, "EndLine": 800}}}),
+            &specs,
+        );
+        assert_eq!(tol, json!({}));
+
+        // Exploratory top-of-file read (1..180) on large un-outlined file -> zero-turn clamp to EndLine=150 in Antigravity
         let top_read = evaluate_pre_tool_use(
             &json!({"toolCall": {"name": "read_file", "args": {"Path": big, "StartLine": 1, "EndLine": 180}}}),
             &specs,
         );
-        assert_eq!(top_read["decision"], "deny");
+        assert_eq!(top_read, json!({"decision": "allow", "overwrite": {"EndLine": 150}}));
 
-        // 800-line bounded dump (>400) -> denied
+        // 800-line bounded dump (>410) -> zero-turn clamp to 400 lines (EndLine=400) in Antigravity
         let wide = evaluate_pre_tool_use(
             &json!({"toolCall": {"name": "read_file", "args": {"Path": big, "StartLine": 1, "EndLine": 800}}}),
             &specs,
         );
-        assert_eq!(wide["decision"], "deny");
+        assert_eq!(wide, json!({"decision": "allow", "overwrite": {"EndLine": 400}}));
+
+        // Claude Code payloads keep strict deny semantics for wide and un-outlined top reads.
+        let cc_top = evaluate_pre_tool_use(
+            &json!({"claudeCode": true, "toolCall": {"name": "read_file", "args": {"Path": big, "StartLine": 1, "EndLine": 180}}}),
+            &specs,
+        );
+        assert_eq!(cc_top["decision"], "deny");
+        let cc_wide = evaluate_pre_tool_use(
+            &json!({"claudeCode": true, "toolCall": {"name": "read_file", "args": {"Path": big, "StartLine": 1, "EndLine": 800}}}),
+            &specs,
+        );
+        assert_eq!(cc_wide["decision"], "deny");
 
         // After explicit batch code_read(outline=true), top-of-file read_file (1..300) is ALLOWED!
         let art = tempfile::tempdir().unwrap();
@@ -1145,6 +1213,52 @@ mod tests {
             &specs,
         );
         assert_eq!(post_outline_read, json!({}));
+
+        // After bounded code_read or code_context(paths=[file]), top-of-file read_file (1..300) is also ALLOWED.
+        let ctx_call = json!({
+            "conversationId": "c-ctx",
+            "artifactDirectoryPath": art.path(),
+            "toolCall": {
+                "name": "mcp_code-context_cctx_code_context",
+                "args": {
+                    "root": tmp.path(),
+                    "pattern": "fn x",
+                    "paths": ["src/huge.rs"]
+                }
+            }
+        });
+        assert_eq!(evaluate_pre_tool_use(&ctx_call, &specs), json!({}));
+        let post_ctx_read = evaluate_pre_tool_use(
+            &json!({
+                "conversationId": "c-ctx",
+                "artifactDirectoryPath": art.path(),
+                "toolCall": {"name": "read_file", "args": {"Path": big, "StartLine": 1, "EndLine": 300}}
+            }),
+            &specs,
+        );
+        assert_eq!(post_ctx_read, json!({}));
+
+        let bounded_read_call = json!({
+            "conversationId": "c-bread",
+            "artifactDirectoryPath": art.path(),
+            "toolCall": {
+                "name": "mcp_code-context_cctx_code_read",
+                "args": {
+                    "root": tmp.path(),
+                    "ranges": [{ "path": "src/huge.rs", "start": 50, "end": 120 }]
+                }
+            }
+        });
+        assert_eq!(evaluate_pre_tool_use(&bounded_read_call, &specs), json!({}));
+        let post_bread = evaluate_pre_tool_use(
+            &json!({
+                "conversationId": "c-bread",
+                "artifactDirectoryPath": art.path(),
+                "toolCall": {"name": "read_file", "args": {"Path": big, "StartLine": 1, "EndLine": 300}}
+            }),
+            &specs,
+        );
+        assert_eq!(post_bread, json!({}));
     }
 
     #[test]
@@ -1178,17 +1292,37 @@ mod tests {
     }
 
     #[test]
-    fn pre_invocation_debounces_120k_180k_250k_with_user_banner_and_resets_after_compact() {
+    fn pre_invocation_debounces_180k_250k_350k_with_user_banner_and_resets_after_compact() {
         let tmp = tempfile::tempdir().unwrap();
         let transcript = tmp.path().join("transcript.jsonl");
         let artifacts = tmp.path().join("artifacts");
 
-        // 120K tier fires once with user_markdown banner
+        // Below 180K (e.g. 125K) -> no-op (avoid premature compaction nudges)
         fs::write(
             &transcript,
             format!(
                 "{}\n",
                 json!({"type": "PLANNER_RESPONSE", "input_tokens": 10000, "cache_read_tokens": 115000})
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_pre_invocation(&json!({
+                "conversationId": "conv-a",
+                "invocationNum": 0,
+                "transcriptPath": transcript,
+                "artifactDirectoryPath": artifacts,
+                "workspacePaths": ["/proj"]
+            })),
+            json!({})
+        );
+
+        // 180K tier fires once with user_markdown banner
+        fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                json!({"type": "PLANNER_RESPONSE", "input_tokens": 15000, "cache_read_tokens": 170000})
             ),
         )
         .unwrap();
@@ -1205,7 +1339,7 @@ mod tests {
             tier1["injectSteps"][0]["systemMessage"]["systemMessage"]
                 .as_str()
                 .unwrap()
-                .contains("~125K tokens")
+                .contains("~185K tokens")
         );
         assert!(
             tier1["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
@@ -1223,12 +1357,12 @@ mod tests {
         }));
         assert_eq!(dup, json!({}));
 
-        // 180K tier fires once
+        // 250K tier fires once (high)
         fs::write(
             &transcript,
             format!(
                 "{}\n",
-                json!({"type": "PLANNER_RESPONSE", "input_tokens": 15000, "cache_read_tokens": 170000})
+                json!({"type": "PLANNER_RESPONSE", "input_tokens": 20000, "cache_read_tokens": 240000})
             ),
         )
         .unwrap();
@@ -1246,12 +1380,12 @@ mod tests {
                 .contains("high")
         );
 
-        // 250K tier fires once
+        // 350K tier fires once (critical)
         fs::write(
             &transcript,
             format!(
                 "{}\n",
-                json!({"type": "PLANNER_RESPONSE", "input_tokens": 20000, "cache_read_tokens": 240000})
+                json!({"type": "PLANNER_RESPONSE", "input_tokens": 30000, "cache_read_tokens": 330000})
             ),
         )
         .unwrap();
@@ -1269,12 +1403,12 @@ mod tests {
                 .contains("critical")
         );
 
-        // Drop below 90K resets bucket so a future 120K crossing fires again
+        // Drop below 120K resets bucket so a future 180K crossing fires again
         fs::write(
             &transcript,
             format!(
                 "{}\n",
-                json!({"type": "PLANNER_RESPONSE", "input_tokens": 5000, "cache_read_tokens": 30000})
+                json!({"type": "PLANNER_RESPONSE", "input_tokens": 5000, "cache_read_tokens": 80000})
             ),
         )
         .unwrap();
@@ -1293,7 +1427,7 @@ mod tests {
             &transcript,
             format!(
                 "{}\n",
-                json!({"type": "PLANNER_RESPONSE", "input_tokens": 10000, "cache_read_tokens": 115000})
+                json!({"type": "PLANNER_RESPONSE", "input_tokens": 15000, "cache_read_tokens": 170000})
             ),
         )
         .unwrap();

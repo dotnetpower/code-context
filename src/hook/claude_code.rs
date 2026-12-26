@@ -86,6 +86,7 @@ fn map_read_args(input: &Map<String, Value>) -> Value {
 fn normalize(payload: &Value) -> Value {
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("");
     let mut out = json!({
+        "claudeCode": true,
         "conversationId": session_id(payload),
         "invocationNum": 0,
         "handoffFromTokens": HANDOFF_FROM_TOKENS,

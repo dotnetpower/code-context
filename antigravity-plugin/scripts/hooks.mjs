@@ -10,8 +10,8 @@ import { textExtensions } from './usage.mjs';
 const LARGE_WHOLE_READ_BYTES = 16 * 1024;
 const MAX_ALLOWED_READ_LINES = 400;
 const AUTO_OUTLINE_MIN_LINES = 220;
-const HANDOFF_BUCKETS = [120_000, 180_000, 250_000];
-const HANDOFF_RESET_BELOW = 90_000;
+const HANDOFF_BUCKETS = [180_000, 250_000, 350_000];
+const HANDOFF_RESET_BELOW = 120_000;
 const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
 const SKIP_SEGMENTS = ['/.gemini/', '/.copilot/', '/.claude/', '/.github/', '/.vscode/', '/.git/'];
 const BARE_SEARCH_BINS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ripgrep', 'find', 'fd']);
@@ -403,10 +403,10 @@ export function evaluatePreInvocation(payload, { env = process.env } = {}) {
   const approxK = Math.round(promptTokens / 1000);
   let systemMsg;
   let userBanner;
-  if (bucket >= 250_000) {
+  if (bucket >= 350_000) {
     systemMsg = `Context checkpoint (~${approxK}K tokens, critical): avoid starting new broad exploration; wrap up the current step, run \`cctx --root ${wsRoot} journal record\`, and end your reply by clearly recommending \`/compact\` now.`;
     userBanner = `> 🚨 **Context ~${approxK}K tokens** — 컨텍스트가 매우 큽니다. 이번 응답 완료 즉시 \`/compact\`를 실행하거나 새 대화로 이어가세요.`;
-  } else if (bucket >= 180_000) {
+  } else if (bucket >= 250_000) {
     systemMsg = `Context checkpoint (~${approxK}K tokens, high): once the current step finishes, record concise progress via \`cctx --root ${wsRoot} journal record\` and end your reply with a 1-line \`/compact\` recommendation before starting new work.`;
     userBanner = `> ⚠️ **Context ~${approxK}K tokens** — 긴 스레드에서는 캐시 재읽기/재구축 비용이 커집니다. 이번 응답 완료 후 \`/compact\` 실행을 권장합니다.`;
   } else {

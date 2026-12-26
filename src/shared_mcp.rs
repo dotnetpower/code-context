@@ -198,7 +198,7 @@ fn antigravity_instructions(root: Option<&std::path::Path>) -> String {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "<abs_root>".to_string());
     format!(
-        "Code Context (root={root_binding}): pass explicit absolute root. Use code_context (symbol+context in 1 call, default radius=15), code_files (glob), code_grep (regex=true for a|b), code_read (outline=true/symbol/batched ranges). On CACHE_MISS do 1 host read, resume cctx next turn."
+        "Code Context (root={root_binding}): pass explicit absolute root. Eager tools: code_context (defs/callers/context in 1 call, patterns<=8, regex=true for a|b, default radius=15), code_read (outline=true then symbol=\"...\" or batched ranges <=150L), code_files (glob). On CACHE_MISS do 1 host read, resume cctx next turn."
     )
 }
 
@@ -1677,6 +1677,11 @@ pub(crate) fn normalize_mcp_argument_aliases<'a>(
 ) -> &'a str {
     let mut effective_name = name;
     sanitize_object_keys(arguments);
+    // Strip benign host-injected metadata keys (e.g. Antigravity `toolSummary` forwarded via `call_mcp_tool`)
+    // so strict `deny_unknown_fields` deserialization never rejects valid calls.
+    for host_meta in ["toolSummary", "tool_summary"] {
+        arguments.remove(host_meta);
+    }
     // Strip null or empty-string optional parameters commonly emitted by LLMs
     for optional_key in [
         "root",
@@ -3158,6 +3163,24 @@ mod compact_tests {
         let odd = json!({"matches":[{"path":"a.rs","line":1,"text":"x","column":3}]}).to_string();
         assert_eq!(claude_compact_result(&json!("code_grep"), odd.clone()), odd);
         assert_eq!(claude_compact_result(&json!("code_read"), "CACHE_MISS: queued".into()), "CACHE_MISS: queued");
+    }
+
+    #[test]
+    fn normalizes_and_strips_host_tool_summary_metadata() {
+        let mut args = serde_json::Map::from_iter([
+            ("root".to_string(), json!("/repo")),
+            ("toolSummary".to_string(), json!("Read main.rs")),
+            ("tool_summary".to_string(), json!("Read main.rs")),
+            (
+                "ranges".to_string(),
+                json!([{"path": "src/main.rs", "start": 1, "end": 10}]),
+            ),
+        ]);
+        let effective = normalize_mcp_argument_aliases("code_read", &mut args);
+        assert_eq!(effective, "code_read");
+        assert!(!args.contains_key("toolSummary"));
+        assert!(!args.contains_key("tool_summary"));
+        assert_eq!(args.get("root"), Some(&json!("/repo")));
     }
 
     #[test]
