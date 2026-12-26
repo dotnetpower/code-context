@@ -15,8 +15,14 @@ pub(crate) struct UsageSummary<'a> {
     pub adoption_pct: Option<f64>,
     /// Claude Code (used, saved) in USD at Anthropic API list prices.
     pub claude_code_list_usd: Option<(f64, f64)>,
+    pub benchmark_sessions: usize,
     pub models: &'a [Value],
     pub advisories: &'a [Advisory],
+}
+
+pub(crate) fn benchmark_note(sessions: usize) -> Option<String> {
+    (sessions > 0)
+        .then(|| format!("Benchmark sessions left out: {sessions} (CCTX_USAGE_INCLUDE_BENCH=1 adds them)."))
 }
 
 #[derive(Clone, Copy)]
@@ -205,6 +211,9 @@ impl UsageDisplay {
                 &format!("   Claude Code at API list price: ${used:.2} used · ~${saved:.2} saved"),
                 Style::Normal,
             ));
+        }
+        if let Some(note) = benchmark_note(summary.benchmark_sessions) {
+            out.push(self.text(&format!("   {note}"), Style::Muted));
         }
         out.extend([
             String::new(),
@@ -539,6 +548,7 @@ mod tests {
             warm_pct: Some(93.6),
             adoption_pct: Some(86.2),
             claude_code_list_usd: Some((60.0, 6.0)),
+            benchmark_sessions: 0,
             models: &models,
             advisories: &advisories,
         };
@@ -628,6 +638,7 @@ mod tests {
             warm_pct: None,
             adoption_pct: None,
             claude_code_list_usd: None,
+            benchmark_sessions: 0,
             models: &[],
             advisories: &[],
         };

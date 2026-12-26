@@ -165,6 +165,8 @@ LLM usage, reference valuation, model/surface/session cards, tool reliability,
 built-in fallbacks, workspace adoption, every advisory and the savings assumptions.
 Full details use wrapping cards with unabridged model, tool and workspace names.
 `--json` always returns the complete structured report, with or without `--details`.
+Claude Code sessions run by the A/B benchmark in `~/.cache/cctx-bench` are left out
+and counted in `excluded_benchmark_sessions`; `CCTX_USAGE_INCLUDE_BENCH=1` adds them.
 
 Native tool results carry `started_unix_ms` and `total_ms` in the `CCTX_TRACE`
 footer. Calls slower than 5 s also log a warning and append a `CCTX_SLOW` line
