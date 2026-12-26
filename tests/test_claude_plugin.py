@@ -80,6 +80,15 @@ class ClaudePluginContract(unittest.TestCase):
         self.assertNotIn("mcp__", rules)
         self.assertLess(len(rules.encode()), 8 * 1024)
 
+    def test_output_style_keeps_default_instructions(self) -> None:
+        style = (PLUGIN / "output-styles" / "token-budget.md").read_text(encoding="utf-8")
+        _, front, body = style.split("---\n", 2)
+        self.assertIn("keep-coding-instructions: true\n", front)
+        self.assertIn("force-for-plugin: true\n", front)
+        self.assertIn("never override correctness", body)
+        # It is part of every request, so it has to stay short.
+        self.assertLess(len(body.encode()), 2 * 1024)
+
     def test_readme_links_resolve(self) -> None:
         readme = (PLUGIN / "README.md").read_text(encoding="utf-8")
         self.assertLessEqual(len(readme.splitlines()), 100)

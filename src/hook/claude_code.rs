@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 
 const ANTIGRAVITY_MCP_PREFIX: &str = "mcp_code-context_cctx_";
 const DEFAULT_CLAUDE_MCP_PREFIX: &str = "mcp__code-context__";
+/// No `/compact` advice below this: cache reads cost 1/40 of 1h cache writes on Opus 5.6, and each
+/// compaction rewrites the prefix and is followed by re-reading, so early ones cost more than they save.
+const HANDOFF_FROM_TOKENS: u64 = 250_000;
 
 /// True when the hook payload comes from Claude Code rather than Antigravity.
 pub(super) fn is_claude_payload(payload: &Value) -> bool {
@@ -85,6 +88,7 @@ fn normalize(payload: &Value) -> Value {
     let mut out = json!({
         "conversationId": session_id(payload),
         "invocationNum": 0,
+        "handoffFromTokens": HANDOFF_FROM_TOKENS,
     });
     let obj = out.as_object_mut().expect("object literal");
     if !cwd.is_empty() {
@@ -565,18 +569,21 @@ mod tests {
                 "input_tokens": 5, "cache_creation_input_tokens": 1000, "cache_read_input_tokens": tokens}}})
             .to_string()
         };
-        // Latest main-thread usage (~131K) wins over a later small sidechain entry.
-        fs::write(
-            &transcript,
-            format!("{}\n{}\n{}\n", assistant(10_000, false), assistant(130_000, false), assistant(50, true)),
-        )
-        .unwrap();
         let payload = json!({"hook_event_name": "UserPromptSubmit", "session_id": "s4", "cwd": "/proj",
                              "transcript_path": transcript, "prompt": "hi"});
+        // Compacting this early costs more than it saves on Claude Code.
+        fs::write(&transcript, format!("{}\n", assistant(200_000, false))).unwrap();
+        assert_eq!(run_hook(&HookEvent::PreInvocation, &payload, &[], &state), json!({}));
+        // Latest main-thread usage (~261K) wins over a later small sidechain entry.
+        fs::write(
+            &transcript,
+            format!("{}\n{}\n{}\n", assistant(10_000, false), assistant(260_000, false), assistant(50, true)),
+        )
+        .unwrap();
         let fired = run_hook(&HookEvent::PreInvocation, &payload, &[], &state);
         assert_eq!(fired["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
         let ctx = fired["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
-        assert!(ctx.contains("~131K tokens") && ctx.contains("cctx --root /proj journal record"), "{ctx}");
+        assert!(ctx.contains("~261K tokens") && ctx.contains("cctx --root /proj journal record"), "{ctx}");
         assert!(fired["systemMessage"].as_str().unwrap().contains("/compact"));
         // Debounced within the same bucket.
         assert_eq!(run_hook(&HookEvent::PreInvocation, &payload, &[], &state), json!({}));

@@ -2216,6 +2216,9 @@ fn usage_from_homes_with_label(
                                     entry.error_detail = outcome::detail(Some(&err_str));
                                     entry.cache_miss = err_str.contains("CACHE_MISS root=");
                                     entry.cache_load_failed = err_str.contains("CACHE_LOAD_FAILED root=");
+                                    // Claude Code reports a hook denial as `PreToolUse:<tool> hook error: ...`.
+                                    entry.hook_denied = err_str.find("PreToolUse:").is_some_and(|at| at < 40)
+                                        && err_str.contains(" hook error:");
                                 }
                             }
                         }
@@ -4283,6 +4286,25 @@ mod trace_timing_tests {
                     "content": [{"type": "tool_result", "tool_use_id": "tu_1", "is_error": false, "content": "matches=1\n1: struct Planner;"}]
                 }
             }),
+            json!({
+                "type": "assistant",
+                "sessionId": "opus-sess-1",
+                "cwd": "/repo",
+                "timestamp": "2026-11-13T05:02:02Z",
+                "message": {
+                    "model": "claude-opus-4-7",
+                    "content": [{"type": "tool_use", "id": "tu_2", "name": "Bash", "input": {"command": "rg -n Planner src"}}]
+                }
+            }),
+            json!({
+                "type": "user",
+                "sessionId": "opus-sess-1",
+                "cwd": "/repo",
+                "timestamp": "2026-11-13T05:02:03Z",
+                "message": {
+                    "content": [{"type": "tool_result", "tool_use_id": "tu_2", "is_error": true, "content": "PreToolUse:Bash hook error: Shell rg source lookup inside registered workspace /repo."}]
+                }
+            }),
         ];
         std::fs::write(
             claude_dir.join("opus-sess-1.jsonl"),
@@ -4304,6 +4326,8 @@ mod trace_timing_tests {
         assert!(carbon["cold_cache_excess_aic"].as_f64().unwrap() > 150.0);
         let opus = models.iter().find(|m| m["model"] == "claude-opus-4-7").unwrap();
         assert_eq!(opus["cctx_adoption_percent"].as_f64(), Some(100.0));
+        // The denied `rg` counts as hook-blocked, not as a shell lookup that skipped cctx.
+        assert!(raw.contains("\"hook_blocked_fallbacks\": 1") || raw.contains("\"hook_blocked_fallbacks\":1"));
         let adv_codes: Vec<&str> = parsed["insights"]["advisories"]
             .as_array()
             .unwrap()

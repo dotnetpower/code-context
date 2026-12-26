@@ -80,7 +80,7 @@ pub enum HookEvent {
     /// Warm registered workspaces and auto-register trusted local git roots on session startup.
     SessionStart,
     /// Emit debounced 120K/180K/250K context compact & journal checkpoints on invocationNum == 0
-    /// (Claude Code: wire to `UserPromptSubmit`).
+    /// (Claude Code: wire to `UserPromptSubmit`; 250K only).
     #[command(alias = "user-prompt-submit")]
     PreInvocation,
     /// Auto-outline wide blind code_read calls and guard wasteful read_file / shell source lookups.
@@ -433,9 +433,10 @@ pub fn evaluate_pre_invocation(payload: &Value) -> Value {
         return json!({});
     }
 
+    let first_bucket = payload["handoffFromTokens"].as_u64().unwrap_or(0);
     let mut bucket = 0u64;
     for threshold in HANDOFF_BUCKETS {
-        if prompt_tokens >= threshold {
+        if prompt_tokens >= threshold && threshold >= first_bucket {
             bucket = threshold;
         }
     }

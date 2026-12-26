@@ -469,11 +469,12 @@ CCTX & TCTX Formula Rules (root={root_binding}):\n\
 - Source: mcp__code-context__code_context | code_read | code_grep | code_files (plugin: mcp__plugin_code-context_code-context__*) > cctx --backend shared --root {root_binding} > Host(Read,Grep,Glob).\n\
 - Shell NOT exempt: !(bash `sed -n|grep|rg|cat|head|tail|ls|find` on saved source) => code_context (1 turn > grep+read) | code_read(ranges) | code_files ; bash only for build/test/git/process.\n\
 - Tests & Probes: mcp__test-context__test_run/test_affected > Bash runners ; pctx {{http|json|table|image|log|batch|journal}} > python3 -c/sqlite3/jq/curl.\n\
-- Dispatch: symbol+context => code_context(radius:25..50,limit<=64,patterns<=8); glob => code_files; a|b => code_grep(regex:true,max_matches_per_file:1..64); multi-hunk => 1 code_read(ranges batched, budget in its description); big file => outline=true -> symbol.\n\
+- Dispatch: symbol+context => code_context(radius:10..25,patterns<=8); glob => code_files; a|b => code_grep(regex:true,paths|glob,max_matches_per_file:5); multi-hunk => 1 code_read(ranges batched, budget in its description); big file => outline=true -> symbol.\n\
 - Load: core tools load upfront (alwaysLoad); only if listed as deferred => 1 ToolSearch \"select:mcp__code-context__code_context,mcp__code-context__code_grep,mcp__code-context__code_read,mcp__code-context__code_files\" before the first lookup, never Grep/Read first.\n\
 - Turns: all independent calls in 1 message; never re-read text a result already shows; pass root={root_binding}.\n\
+- Budget (never over correctness): locate (code_grep|code_context) -> code_read only the function needed; >120 lines only to edit or judge all of them; every grep scoped by paths|glob; evidence complete => stop looking; final answer = result+evidence only.\n\
 - Subagents: read-only (search|audit|verify, no edits) => Agent(model:\"sonnet\"); edits|design => omit model.\n\
-- Cache: cache_write 1.25x, cache_read 0.1x, TTL 5m or 1h (see cctx usage) -> an idle gap past TTL rewrites the whole prefix; `cctx journal` near 200K tok or before breaks.\n\
+- Cache: cache_write 1.25x, cache_read 0.05-0.1x, TTL 5m or 1h (see cctx usage) -> an idle gap past TTL rewrites the whole prefix; `cctx journal` near 250K tok or before breaks.\n\
 - Guards: CACHE_MISS => 1 Host Read -> resume CCTX ; .github/*,.vscode/*,ignored,/tmp/*,/dev/shm/* => Host only.\n"
         ),
         (PromptTarget::ClaudeMd, PromptStyle::Prose) => format!(
@@ -481,10 +482,11 @@ CCTX & TCTX Formula Rules (root={root_binding}):\n\
 - For saved source in a registered workspace, always use `mcp__code-context__code_context`, `mcp__code-context__code_read`, `mcp__code-context__code_grep`, and `mcp__code-context__code_files` (or `code-context-code_*` / `#cctxNative*` / `cctx --backend shared --root {root_binding}`) FIRST before built-in `Read`, `Grep`, `Glob`, `view`, or `rg`.\n\
 - Shell commands are NOT exempt: never run `bash` `cd <repo> && sed -n`, `grep`, `rg`, `cat`, `head`, `tail`, `ls`, or `find` to inspect saved source files; replace them with a single `code_context` call (preferred over `code_grep` -> `code_read` chains), batched `code_read(ranges=[...])`, or `code_files`. Keep `bash` strictly for builds, tests, git, and process inspection.\n\
 - For running or inspecting tests and lints (`pytest`, `cargo test`, `vitest`, `jest`), always use `mcp__test-context__test_run`, `mcp__test-context__test_affected`, and `mcp__test-context__test_graph` (or `test-context-test_*` / `#tctxNative*` / `tctx --root {root_binding} run`) FIRST before shell runners, and prefer `pctx {{http|json|table|image|log|batch|journal}}` over ad-hoc `python3 -c`, `sqlite3`, `curl`, or `jq` scripts.\n\
-- Pass the explicit absolute `root` (`{root_binding}`), prefer `code_context` (`radius: 25..50`, `limit <= 64`) over sequential `1..150` line slicing or `code_grep` + `code_read` pairs, use `code_files` for filename globs, set `regex: true` on `code_grep` (`max_matches_per_file: 1..64`) for alternation, and batch multiple ranges into one `code_read` call (`<= 150` lines, `<8KiB`).\n\
+- Pass the explicit absolute `root` (`{root_binding}`), prefer `code_context` (`radius: 10..25`) over sequential `1..150` line slicing or `code_grep` + `code_read` pairs, use `code_files` for filename globs, set `regex: true` on `code_grep` (scoped by `paths` or `glob`, `max_matches_per_file: 5`) for alternation, and batch multiple ranges into one `code_read` call (`<= 150` lines, `<8KiB`).\n\
 - Claude Code loads the core Code Context tools upfront (`alwaysLoad`). Only if they are listed as deferred, call `ToolSearch` once on turn 0 BEFORE `Bash`/`Read`/`Grep`/`Glob` with `\"select:mcp__code-context__code_context,mcp__code-context__code_grep,mcp__code-context__code_read,mcp__code-context__code_files\"` (plugin installs use the `mcp__plugin_code-context_code-context__` prefix).\n\
+- Token budget, never at the cost of correctness: locate first with `code_grep` or `code_context`, then read only the function you need; request more than 120 lines only when you will edit or judge all of them; stop looking once the evidence is complete; keep the final answer to the result and its evidence.\n\
 - For subagents that only read (search, audit, verify, no edits), pass `model: \"sonnet\"` to `Agent`; leave `model` out for subagents that edit code or make design decisions.\n\
-- Claude prompt-cache economics: `cache_write` costs `1.25x` input and `cache_read` `0.1x`; the cache TTL is `5m` or `1h` depending on the account (check `cctx usage`), and an idle gap longer than the TTL rewrites the whole prefix. Keep tool outputs compact (`code_context` + `pctx` instead of raw `bash sed/grep`), put independent calls in one message, and snapshot state with `cctx --root {root_binding} journal record -s \"<done; next>\"` near 200K-250K tokens or before breaks.\n\
+- Claude prompt-cache economics: `cache_write` costs `1.25x` input and `cache_read` `0.05x` to `0.1x`; the cache TTL is `5m` or `1h` depending on the account (check `cctx usage`), and an idle gap longer than the TTL rewrites the whole prefix. Keep tool outputs compact (`code_context` + `pctx` instead of raw `bash sed/grep`), put independent calls in one message, and snapshot state with `cctx --root {root_binding} journal record -s \"<done; next>\"` near 250K tokens or before breaks.\n\
 - On `CACHE_MISS`, use a permitted host read/search for that single lookup only and resume Code Context next turn; keep `.github/*`, `.vscode/*`, ignored files, `/tmp/*`, and `/dev/shm/*` on host tools only.\n"
         ),
         (PromptTarget::ClaudeCopilot, PromptStyle::Formula | PromptStyle::Hybrid) => format!(
@@ -2866,6 +2868,10 @@ Q2. Which function calculates retry delay, what formula does it use, and what ca
         assert!(claude_formula.contains("select:mcp__code-context__code_context,"));
         assert!(!claude_formula.contains("cctxNative") && !claude_formula.contains("tool_search_tool"));
         assert!(claude_formula.contains("no edits) => Agent(model:\"sonnet\")"));
+        let claude_prose = render(PromptStyle::Prose, PromptTarget::ClaudeMd, Some(Path::new("/repo")));
+        for text in [&claude_formula, &claude_prose] {
+            assert!(text.to_lowercase().contains("budget") && text.contains("120 lines"));
+        }
 
         let home = tempfile::tempdir().unwrap();
         let cli_defs = home.path().join(".cache/copilot/pkg/linux-x64/1.0.999/definitions");
