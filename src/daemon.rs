@@ -4048,8 +4048,15 @@ pub fn serve() -> Result<()> {
         .read(true)
         .write(true)
         .open(dir.join("daemon.lock"))?;
-    lock.try_lock_exclusive()
-        .map_err(|e| invalid(format!("daemon already active or lock unavailable: {e}")))?;
+    // Clients probe this lock with a momentary shared lock (`daemon_lock_actively_held`), so retry
+    // briefly before concluding that another daemon owns it.
+    let lock_deadline = Instant::now() + Duration::from_millis(250);
+    while let Err(e) = lock.try_lock_exclusive() {
+        if Instant::now() >= lock_deadline {
+            return Err(invalid(format!("daemon already active or lock unavailable: {e}")).into());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     #[cfg(unix)]
     lock.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     let memory = crate::memory::Controller::start(current_cgroup_dir()?, memory_guard)?;

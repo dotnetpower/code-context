@@ -99,6 +99,36 @@ fn shared_stdio_enforces_frame_budget_and_json_only_output() {
     assert_eq!(values[1]["id"], "x");
 }
 
+#[cfg(unix)]
+#[test]
+fn daemon_starts_while_a_client_probes_its_lock_but_not_beside_another_daemon() {
+    use fs2::FileExt;
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("state");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let start = || Command::new(env!("CARGO_BIN_EXE_cctx")).env("CCTX_HOME", &home)
+        .env_remove("CCTX_IO_GUARD").env_remove("CCTX_MEMORY_GUARD")
+        .arg("daemon").stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    // Clients hold a shared lock for a moment when they check whether a daemon is alive.
+    let probe = std::fs::File::create(home.join("daemon.lock")).unwrap();
+    FileExt::lock_shared(&probe).unwrap();
+    let mut daemon = PrivateDaemon(start());
+    std::thread::sleep(Duration::from_millis(60));
+    FileExt::unlock(&probe).unwrap();
+    let started = Instant::now();
+    while !home.join("daemon.sock").exists() && started.elapsed() < Duration::from_secs(5) {
+        assert!(daemon.0.try_wait().unwrap().is_none(), "daemon gave up on a momentary probe");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(daemon.0.try_wait().unwrap().is_none());
+
+    let second = start().wait_with_output().unwrap();
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("daemon already active"));
+}
+
 #[test]
 fn shared_mcp_coerces_subagent_aliases_off_by_one_ranges_and_mixed_hidden_paths() {
     let directory = tempfile::tempdir().unwrap();

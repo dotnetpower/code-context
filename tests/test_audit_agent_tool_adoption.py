@@ -21,6 +21,10 @@ def event(timestamp, channel, action):
 
 
 class AdoptionAuditTests(unittest.TestCase):
+    def test_claude_plugin_tools_count_as_cctx(self):
+        for tool in ("code_context", "code_grep", "code_read", "code_files"):
+            self.assertEqual(MODULE.classify(f"mcp__plugin_code-context_code-context__{tool}"), "mcp")
+
     def test_expected_cache_misses_are_separate_from_empty_results_and_actual_load_failures(self):
         calls = [
             {"tool": "code-context-code_read", "success": False,

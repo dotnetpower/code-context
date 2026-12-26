@@ -44,7 +44,9 @@ def classify(name: str) -> str:
         return "other"
     if name.startswith(("cctxNative", "code-context-native")):
         return "native"
-    if name.startswith(("code-context-", "mcp__code-context__", "mcp_code_context")) or name in {
+    if name.startswith(
+        ("code-context-", "mcp__code-context__", "mcp__plugin_code-context_code-context__", "mcp_code_context")
+    ) or name in {
         "code_files",
         "code_grep",
         "code_context",

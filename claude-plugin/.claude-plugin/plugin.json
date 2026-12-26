@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "code-context",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Fast local source search, bounded reads, and token-saving tool guards for Claude Code, backed by the shared Code Context (cctx) Rust daemon.",
   "author": {
     "name": "dotnetpower",

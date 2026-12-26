@@ -474,6 +474,21 @@ fn event_unix_ts(event: &Value) -> Option<f64> {
     None
 }
 
+/// Claude Code names MCP tools `mcp__<server>__<tool>`; a plugin's server is `plugin_<plugin>_<server>`.
+fn is_claude_cctx_tool(name: &str) -> bool {
+    name.strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .is_some_and(|(server, _)| {
+            server == "code-context" || (server.starts_with("plugin_") && server.ends_with("_code-context"))
+        })
+}
+
+/// Claude Code log folders of the A/B benchmark, which runs in `~/.cache/cctx-bench/*`.
+/// Its repeated runs, half of them without cctx, are not the user's work.
+fn is_benchmark_project(folder: &str) -> bool {
+    folder.ends_with("--cache-cctx-bench") || folder.contains("--cache-cctx-bench-")
+}
+
 fn classify_tool_group(name: &str) -> &'static str {
     if matches!(
         name,
@@ -506,7 +521,7 @@ fn classify_tool_group(name: &str) -> &'static str {
         return "native";
     }
     if name.starts_with("code-context-")
-        || name.starts_with("mcp__code-context__")
+        || is_claude_cctx_tool(name)
         || name.starts_with("mcp_code_context")
         || name.starts_with("mcp_code-context_")
         || matches!(
@@ -1913,6 +1928,8 @@ fn usage_from_homes_with_label(
     // Also ingest Claude Code / Claude Agent Host (`~/.claude/projects/**/*.jsonl`) sessions when present.
     let mut claude_files_by_stem: std::collections::BTreeMap<String, (f64, PathBuf)> =
         std::collections::BTreeMap::new();
+    let include_benchmarks = std::env::var_os("CCTX_USAGE_INCLUDE_BENCH").is_some_and(|v| v == "1");
+    let mut benchmark_sessions = 0usize;
     for home_candidate in state_homes {
         let claude_projects_dir = home_candidate.join(".claude").join("projects");
         if let Ok(proj_entries) = std::fs::read_dir(&claude_projects_dir) {
@@ -1921,6 +1938,8 @@ fn usage_from_homes_with_label(
                 if !p_path.is_dir() {
                     continue;
                 }
+                let skip_benchmark =
+                    !include_benchmarks && is_benchmark_project(&p_entry.file_name().to_string_lossy());
                 if let Ok(files) = std::fs::read_dir(&p_path) {
                     let mut f_paths = Vec::new();
                     for f_path in files.flatten().map(|e| e.path()) {
@@ -1940,7 +1959,9 @@ fn usage_from_homes_with_label(
                                 .ok()
                                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                                 .map_or(0.0, |d| d.as_secs_f64());
-                            if mtime >= cutoff {
+                            if mtime >= cutoff && skip_benchmark {
+                                benchmark_sessions += usize::from(f_path.parent() == Some(p_path.as_path()));
+                            } else if mtime >= cutoff {
                                 let key = f_path
                                     .file_name()
                                     .map(|n| n.to_string_lossy().into_owned())
@@ -2216,6 +2237,9 @@ fn usage_from_homes_with_label(
                                     entry.error_detail = outcome::detail(Some(&err_str));
                                     entry.cache_miss = err_str.contains("CACHE_MISS root=");
                                     entry.cache_load_failed = err_str.contains("CACHE_LOAD_FAILED root=");
+                                    // Claude Code reports a hook denial as `PreToolUse:<tool> hook error: ...`.
+                                    entry.hook_denied = err_str.find("PreToolUse:").is_some_and(|at| at < 40)
+                                        && err_str.contains(" hook error:");
                                 }
                             }
                         }
@@ -3483,6 +3507,7 @@ fn usage_from_homes_with_label(
             "shell_lookup_bypass_calls": shell_lookup_cnt,
             "excluded_non_source_calls": non_source_cnt,
             "excluded_pre_edit_views": pre_edit_cnt,
+            "excluded_benchmark_sessions": benchmark_sessions,
             "hook_blocked_fallbacks": hook_denied_cnt,
             "direct_tokens_saved": direct_saved,
             "compounded_history_tokens_saved": compounded_saved,
@@ -3587,6 +3612,7 @@ fn usage_from_homes_with_label(
             warm_pct: cctx_warm_pct,
             adoption_pct: cctx_select_pct,
             claude_code_list_usd,
+            benchmark_sessions,
             models: &model_entries,
             advisories: &insights.advisories,
         }));
@@ -3677,6 +3703,7 @@ fn usage_from_homes_with_label(
             }),
             Style::Normal,
         ),
+        display.text(&usage_display::benchmark_note(benchmark_sessions).unwrap_or_default(), Style::Muted),
         String::new(),
         display.section("EFFICIENCY", Style::Title),
         display.field("Tokens avoided (est.)", &fmt_tok(total_saved), Style::Normal),
@@ -4203,6 +4230,12 @@ mod trace_timing_tests {
         assert_eq!(super::classify_tool_group("github-mcp-server-search_code"), "other");
         assert_eq!(super::classify_tool_group("mcp__code-context__code_context"), "mcp");
         assert_eq!(super::classify_tool_group("mcp__code-context__code_grep"), "mcp");
+        for tool in ["code_context", "code_grep", "code_read", "code_files"] {
+            let plugin_tool = format!("mcp__plugin_code-context_code-context__{tool}");
+            assert_eq!(super::classify_tool_group(&plugin_tool), "mcp", "{plugin_tool}");
+            assert!(super::is_lookup_tool_name(&plugin_tool), "{plugin_tool}");
+        }
+        assert_eq!(super::classify_tool_group("mcp__my-code-context__code_read"), "other");
         assert_eq!(super::classify_tool_group("Read"), "builtin_search_read");
         assert_eq!(super::classify_tool_group("Glob"), "builtin_search_read");
         assert!(super::is_lookup_tool_name("mcp__code-context__code_context"));
@@ -4283,6 +4316,25 @@ mod trace_timing_tests {
                     "content": [{"type": "tool_result", "tool_use_id": "tu_1", "is_error": false, "content": "matches=1\n1: struct Planner;"}]
                 }
             }),
+            json!({
+                "type": "assistant",
+                "sessionId": "opus-sess-1",
+                "cwd": "/repo",
+                "timestamp": "2026-11-13T05:02:02Z",
+                "message": {
+                    "model": "claude-opus-4-7",
+                    "content": [{"type": "tool_use", "id": "tu_2", "name": "Bash", "input": {"command": "rg -n Planner src"}}]
+                }
+            }),
+            json!({
+                "type": "user",
+                "sessionId": "opus-sess-1",
+                "cwd": "/repo",
+                "timestamp": "2026-11-13T05:02:03Z",
+                "message": {
+                    "content": [{"type": "tool_result", "tool_use_id": "tu_2", "is_error": true, "content": "PreToolUse:Bash hook error: Shell rg source lookup inside registered workspace /repo."}]
+                }
+            }),
         ];
         std::fs::write(
             claude_dir.join("opus-sess-1.jsonl"),
@@ -4304,6 +4356,8 @@ mod trace_timing_tests {
         assert!(carbon["cold_cache_excess_aic"].as_f64().unwrap() > 150.0);
         let opus = models.iter().find(|m| m["model"] == "claude-opus-4-7").unwrap();
         assert_eq!(opus["cctx_adoption_percent"].as_f64(), Some(100.0));
+        // The denied `rg` counts as hook-blocked, not as a shell lookup that skipped cctx.
+        assert!(raw.contains("\"hook_blocked_fallbacks\": 1") || raw.contains("\"hook_blocked_fallbacks\":1"));
         let adv_codes: Vec<&str> = parsed["insights"]["advisories"]
             .as_array()
             .unwrap()
@@ -4886,6 +4940,13 @@ mod trace_timing_tests {
         std::fs::write(project.join("s2.jsonl"), fork.join("\n")).unwrap();
         std::fs::write(subagents.join("agent-a.jsonl"), line("s1", "m3", "t4", "cat src/b.rs")).unwrap();
 
+        // Benchmark runs are left out; a project of the user's with a similar name is not.
+        let bench = home.path().join(".claude/projects/-home-u--cache-cctx-bench-base-fix");
+        std::fs::create_dir_all(bench.join("b1/subagents")).unwrap();
+        std::fs::write(bench.join("b1.jsonl"), line("b1", "m8", "t8", "cat src/c.rs")).unwrap();
+        std::fs::write(bench.join("b1/subagents/agent-b.jsonl"), line("b1", "m9", "t9", "cat src/d.rs")).unwrap();
+        assert!(!super::is_benchmark_project("-home-u-dev-cctx-bench-tools"));
+
         let now = super::event_unix_ts(&json!({"timestamp": "2026-12-24T07:00:00Z"})).unwrap();
         let raw = super::usage_from_home(home.path(), 2.0, now, None, &[], true, false).unwrap();
         let summary = &serde_json::from_str::<serde_json::Value>(&raw).unwrap()["token_summary"];
@@ -4896,5 +4957,7 @@ mod trace_timing_tests {
         assert_eq!(summary["excluded_non_source_calls"], 1, "{summary}");
         let text = super::usage_from_home(home.path(), 2.0, now, None, &[], false, false).unwrap();
         assert!(text.contains("Claude Code at API list price: $18.00 used"), "{text}");
+        assert_eq!(summary["excluded_benchmark_sessions"], 1, "{summary}");
+        assert!(text.contains("Benchmark sessions left out: 1"), "{text}");
     }
 }
