@@ -101,7 +101,7 @@ struct FileScan {
     calls: BTreeMap<String, u64>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct ServerInfo {
     label: Option<String>,
     tools: BTreeSet<String>,
@@ -179,6 +179,19 @@ impl Project {
         })
     }
 
+    /// The main checkout, when this is a linked worktree or a subfolder: Claude Code applies the
+    /// local settings of both folders.
+    fn shared(&self) -> Option<Self> {
+        let root = main_checkout(&self.root).filter(|r| *r != self.root)?;
+        Some(Self {
+            root,
+            transcripts: PathBuf::new(),
+            state_dir: self.state_dir.clone(),
+            home: self.home.clone(),
+            now: self.now,
+        })
+    }
+
     fn settings_path(&self) -> PathBuf {
         self.root.join(".claude").join("settings.local.json")
     }
@@ -216,6 +229,19 @@ impl Project {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
     }
+}
+
+/// Reads `.git` directly, because hooks ask on every prompt and starting git costs more.
+fn main_checkout(root: &Path) -> Option<PathBuf> {
+    let top = root.ancestors().find(|dir| dir.join(".git").exists())?;
+    let read = |path: &Path| fs::read_to_string(path).ok().map(|text| text.trim().to_owned());
+    let linked = || {
+        let git_dir = top.join(read(&top.join(".git"))?.strip_prefix("gitdir:")?.trim());
+        let common = fs::canonicalize(git_dir.join(read(&git_dir.join("commondir"))?)).ok()?;
+        (common.file_name()? == ".git").then(|| common.parent().map(Path::to_path_buf))?
+    };
+    // A submodule has a `.git` file without `commondir`; it is a checkout of its own.
+    Some(linked().unwrap_or_else(|| top.to_path_buf()))
 }
 
 /// Claude Code names a project's transcript folder after its path.
@@ -700,6 +726,10 @@ fn edit_git_exclude(root: &Path, add: bool) -> bool {
     if add && git(&["check-ignore", "-q", EXCLUDE_LINE]).is_none_or(|o| o.status.code() != Some(1)) {
         return false; // already ignored, not a repository, or no git
     }
+    // Patterns in `info/exclude` start at the top of the checkout, which may be above `root`.
+    let line = git(&["rev-parse", "--show-prefix"])
+        .map(|o| format!("{}{EXCLUDE_LINE}", String::from_utf8_lossy(&o.stdout).trim_end()))
+        .unwrap_or_else(|| EXCLUDE_LINE.to_owned());
     let Some(path) = git(&["rev-parse", "--git-path", "info/exclude"])
         .filter(|o| o.status.success())
         .map(|o| root.join(String::from_utf8_lossy(&o.stdout).trim_end()))
@@ -709,9 +739,9 @@ fn edit_git_exclude(root: &Path, add: bool) -> bool {
     let text = fs::read_to_string(&path).unwrap_or_default();
     let updated = if add {
         let gap = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
-        format!("{text}{gap}{EXCLUDE_LINE}\n")
+        format!("{text}{gap}{line}\n")
     } else {
-        text.lines().filter(|l| *l != EXCLUDE_LINE).map(|l| format!("{l}\n")).collect()
+        text.lines().filter(|l| *l != line).map(|l| format!("{l}\n")).collect()
     };
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
@@ -788,6 +818,17 @@ pub(crate) struct HookNote {
     pub message: Option<String>,
 }
 
+impl HookNote {
+    /// Both notes, each text once.
+    fn join(self, other: Self) -> Self {
+        let both = |a: Option<String>, b: Option<String>| match (a, b) {
+            (Some(a), Some(b)) if a != b => Some(format!("{a}\n{b}")),
+            (a, b) => a.or(b),
+        };
+        Self { context: both(self.context, other.context), message: both(self.message, other.message) }
+    }
+}
+
 fn hook_project(payload: &Value) -> Option<Project> {
     let root = std::env::var_os("CLAUDE_PROJECT_DIR")
         .map(PathBuf::from)
@@ -801,10 +842,41 @@ pub(crate) fn on_session_start(payload: &Value) -> HookNote {
     let fresh = matches!(payload["source"].as_str(), None | Some("startup" | "clear"));
     match (mode(), hook_project(payload)) {
         (mode, Some(project)) if mode != Mode::Off => {
-            session_start(&project, mode, fresh, HOOK_SCAN_BUDGET).unwrap_or_default()
+            let shared = project.shared();
+            if let Some(shared) = &shared {
+                let _ = adopt(&project, shared);
+            }
+            let note = session_start(&project, mode, fresh, HOOK_SCAN_BUDGET).unwrap_or_default();
+            match shared {
+                // Only names what is off there; the main checkout counts its own sessions.
+                Some(shared) => note.join(session_start(&shared, mode, false, HOOK_SCAN_BUDGET).unwrap_or_default()),
+                None => note,
+            }
         }
         _ => HookNote::default(),
     }
+}
+
+/// A new worktree can start with a copy of the main checkout's local settings. Treat the entries cctx
+/// wrote there as ours here too, so that a prompt can remove them.
+fn adopt(project: &Project, shared: &Project) -> Result<()> {
+    let theirs = shared.load_state();
+    let known = project.load_state();
+    if theirs.off.iter().all(|s| known.off.contains(s)) {
+        return Ok(());
+    }
+    let Some(settings) = load_settings(&project.settings_path())? else {
+        return Ok(());
+    };
+    project.with_state(|state| {
+        for server in theirs.off.iter().filter(|s| settings.deny.contains(&rule(s))) {
+            state.off.insert(server.clone());
+            if let Some(info) = theirs.servers.get(server) {
+                state.servers.entry(server.clone()).or_insert_with(|| info.clone());
+            }
+        }
+        Ok(())
+    })
 }
 
 fn session_start(project: &Project, mode: Mode, fresh: bool, budget: Duration) -> Result<HookNote> {
@@ -851,7 +923,10 @@ pub(crate) fn on_prompt(payload: &Value) -> HookNote {
     };
     match hook_project(payload) {
         Some(project) if mode() != Mode::Off => {
-            let note = prompt_submit(&project, prompt).unwrap_or_default();
+            let mut note = prompt_submit(&project, prompt).unwrap_or_default();
+            if let Some(shared) = project.shared() {
+                note = note.join(prompt_submit(&shared, prompt).unwrap_or_default());
+            }
             if note.context.is_some() {
                 std::thread::sleep(APPLY_WAIT);
             }
@@ -904,7 +979,31 @@ fn prompt_submit(project: &Project, prompt: &str) -> Result<HookNote> {
 // CLI
 
 pub fn run(root: &Path, command: &McpServersCommand) -> Result<String> {
-    run_in(&Project::new(root, None)?, command)
+    let project = Project::new(root, None)?;
+    if let (McpServersCommand::On { servers }, Some(shared)) = (command, project.shared()) {
+        return on_with_shared(&project, &shared, servers);
+    }
+    run_in(&project, command)
+}
+
+/// `on` in a worktree or subfolder: a server is back only when neither folder denies it.
+fn on_with_shared(project: &Project, shared: &Project, servers: &[String]) -> Result<String> {
+    adopt(project, shared)?;
+    let state = shared.load_state();
+    let there: Vec<String> = servers
+        .iter()
+        .filter_map(|s| resolve(&state, std::slice::from_ref(s)).ok()?.pop())
+        .filter(|s| state.off.contains(s))
+        .collect();
+    let here = run_in(project, &McpServersCommand::On { servers: servers.to_vec() });
+    if there.is_empty() {
+        return here;
+    }
+    let on = shared.with_state(|state| {
+        let on = switch_on(shared, state, &there, true)?;
+        Ok(display_all(state, &on))
+    })?;
+    Ok(format!("switched on: {on} (in {} too)", shared.root.display()))
 }
 
 fn run_in(project: &Project, command: &McpServersCommand) -> Result<String> {
@@ -1230,6 +1329,81 @@ mod tests {
         assert_eq!(git(&["status", "--porcelain"]), "");
         run_in(&f.project, &McpServersCommand::Undo).unwrap();
         assert_eq!(fs::read_to_string(&exclude).unwrap_or_default(), before);
+    }
+
+    /// The fixture's repository with a linked worktree, and the worktree as a project.
+    fn worktree(f: &Fixture) -> Project {
+        let run = |args: &[&str]| {
+            let ok = std::process::Command::new("git").arg("-C").arg(&f.project.root).args(args).output().unwrap();
+            assert!(ok.status.success(), "{args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+        };
+        run(&["init", "-q"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "a"]);
+        let tree = f.project.root.parent().unwrap().join("tree");
+        run(&["worktree", "add", "-q", tree.to_str().unwrap()]);
+        f.project.at(&fs::canonicalize(tree).unwrap())
+    }
+
+    impl Project {
+        fn at(&self, root: &Path) -> Self {
+            Self {
+                root: root.to_path_buf(),
+                transcripts: self.transcripts.clone(),
+                state_dir: self.state_dir.clone(),
+                home: self.home.clone(),
+                now: self.now,
+            }
+        }
+    }
+
+    #[test]
+    fn worktrees_and_subfolders_find_the_main_checkout() {
+        let f = fixture();
+        assert!(f.project.shared().is_none(), "not a repository");
+        let tree = worktree(&f);
+        let main = fs::canonicalize(&f.project.root).unwrap();
+        assert!(f.project.shared().is_none());
+        assert_eq!(fs::canonicalize(tree.shared().unwrap().root).unwrap(), main);
+        let sub = f.project.root.join("sub");
+        fs::create_dir(&sub).unwrap();
+        assert_eq!(fs::canonicalize(f.project.at(&sub).shared().unwrap().root).unwrap(), main);
+    }
+
+    #[test]
+    fn a_worktree_switches_on_what_the_main_checkout_switched_off() {
+        let f = fixture();
+        sessions(&f.project, 10, 8);
+        let tree = worktree(&f);
+        start(&f.project);
+        // The worktree starts with a copy of the main settings.
+        fs::create_dir(tree.root.join(".claude")).unwrap();
+        fs::copy(f.project.settings_path(), tree.settings_path()).unwrap();
+        let shared = tree.shared().unwrap();
+        adopt(&tree, &shared).unwrap();
+        let prompt = "앱 화면 캡처해줘";
+        let note = prompt_submit(&tree, prompt).unwrap().join(prompt_submit(&shared, prompt).unwrap());
+        assert_eq!(note.message.unwrap().lines().count(), 1, "the same text is not repeated");
+        let left = Some(json!({"permissions":{"deny":["mcp__1a59"]}}));
+        assert_eq!((settings(&tree), settings(&f.project)), (left.clone(), left));
+        // The command does the same, also by connector label.
+        let out = on_with_shared(&tree, &shared, &["claude docs".into()]).unwrap();
+        assert!(out.contains("1a59"), "{out}");
+        assert_eq!(settings(&f.project), None);
+        assert!(settings(&tree).is_none_or(|s| s == json!({})));
+    }
+
+    #[test]
+    fn settings_in_a_subfolder_are_hidden_from_git() {
+        let f = fixture();
+        worktree(&f);
+        let sub = f.project.at(&f.project.root.join("sub"));
+        fs::create_dir(&sub.root).unwrap();
+        sessions(&sub, 10, 8);
+        start(&sub);
+        assert!(sub.settings_path().exists());
+        let out = std::process::Command::new("git")
+            .arg("-C").arg(&f.project.root).args(["status", "--porcelain"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
     }
 
     #[test]
