@@ -13,7 +13,7 @@ through MCP and lifecycle hooks. No VS Code extension is required.
 | `PreToolUse` | [hooks/hooks.json](hooks/hooks.json) | Denies unbounded `Read` of large (>12 KiB) registered source and Bash `grep`/`rg`/`find`/`cat`/`sed -n` lookups with a cctx suggestion; stops the first Bash command per root, session and subagent that prints >12 KiB of indexed source, linked worktrees included, and gives the matching `code_read`; rewrites the first wide `code_read` to `outline=true` |
 | `PreCompact` | [hooks/hooks.json](hooks/hooks.json) | Records a `<=2 KiB` journal snapshot before compaction |
 | Output style | [output-styles/token-budget.md](output-styles/token-budget.md) | Adds short lookup, waiting and answer rules to the system prompt of the main conversation and keeps the default coding instructions. It applies while the plugin is enabled, instead of an `outputStyle` you chose |
-| Skill | [skills/cctx-usage/SKILL.md](skills/cctx-usage/SKILL.md) | Summarizes `cctx usage` token and cache metrics |
+| Skill | [skills/cctx-usage/SKILL.md](skills/cctx-usage/SKILL.md) | Draws the 7-day savings in the conversation, in Korean or English by the `language` setting, else the language of the chat; text where nothing can be drawn |
 
 All hooks are fail-open and take a few milliseconds each. Two exceptions: the first session in a project
 reads its transcripts (at most 1.2 s per start), and a prompt that switches a server back on waits 1.5 s.
@@ -25,8 +25,9 @@ project's own transcripts and switches a server off when it was offered for 7+ d
 
 - **How:** a `mcp__<server>` entry under `permissions.deny` in the project's `.claude/settings.local.json`. Claude Code
   applies it to running sessions and keeps the prompt cache. Server instructions stay in the context.
-- **Back on:** a prompt that names the server, its tools or its topic (English and Korean) removes the entry before
-  the request is sent. The model is also told which servers are off and how to switch them on.
+- **Back on:** a prompt that names the server or asks for what it does (English and Korean) removes the entry before
+  the request is sent. Without a call the server can go off again after a day; `on` keeps it for 14 days. The model
+  is also told which servers are off and how to switch them on.
 - **Worktrees and subfolders:** Claude Code applies the main checkout's file there too, so an entry in it covers them; a
   prompt or `on` in a worktree removes it from both. `undo` only covers the folder it runs for.
 - **Never touched:** Code Context, the app's own `ccd_*` and similar servers, servers named in your `allow` or `ask`

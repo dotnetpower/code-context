@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import re
 import shlex
+import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "claude-plugin"
+USAGE_SKILL = PLUGIN / "skills" / "cctx-usage"
 HOOK_EVENTS = {"session-start", "pre-invocation", "user-prompt-submit", "pre-tool-use"}
 MCP_PREFIX = "mcp__plugin_code-context_code-context__"
 
@@ -89,12 +93,88 @@ class ClaudePluginContract(unittest.TestCase):
         # It is part of every request, so it has to stay short.
         self.assertLess(len(body.encode()), 2 * 1024)
 
+    def test_usage_skill_runs_the_bundled_script(self) -> None:
+        skill = (USAGE_SKILL / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn('python3 "${CLAUDE_SKILL_DIR}/widget.py" --chat-lang', skill)
+        self.assertTrue((USAGE_SKILL / "widget.py").is_file())
+
     def test_readme_links_resolve(self) -> None:
         readme = (PLUGIN / "README.md").read_text(encoding="utf-8")
         self.assertLessEqual(len(readme.splitlines()), 100)
         for target in re.findall(r"\]\(([^)#\s]+)\)", readme):
             if not target.startswith(("http://", "https://")):
                 self.assertTrue((PLUGIN / target).exists(), target)
+
+
+class UsageWidget(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        spec = importlib.util.spec_from_file_location("cctx_usage_widget", USAGE_SKILL / "widget.py")
+        cls.widget = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.widget)
+
+    @staticmethod
+    def totals(*pairs: tuple[float | None, float | None]) -> list[dict]:
+        return [
+            {
+                "claude_code_used_usd_list": used, "claude_code_saved_usd_list": saved, "cctx_lookup_calls": 1234,
+                "cctx_warm_cache_hit_percent": 98.76, "cctx_selection_percent": 70.0,
+                "avoided_turn_saved_aic": 70.0, "payload_saved_aic": 29.0, "bpe_formula_saved_aic": 1.0,
+            }
+            for used, saved in pairs
+        ]
+
+    def test_language_order_is_request_setting_chat(self) -> None:
+        pick = self.widget.pick_language
+        self.assertEqual(pick("en", "ko", "ko"), "en")
+        self.assertEqual(pick(None, "ko", "en"), "ko")
+        self.assertEqual(pick(None, None, "ko"), "ko")
+        self.assertEqual(pick(None, None, None), "en")
+        for name in ("korean", "Korean", "한국어", "ko", "ko-KR", "ko_KR.UTF-8"):
+            self.assertEqual(self.widget.language_of(name), "ko", name)
+        for name in ("english", "en-US", "japanese", "konkani"):
+            self.assertEqual(self.widget.language_of(name), "en", name)
+        for name in (None, "", "  ", 7):
+            self.assertIsNone(self.widget.language_of(name))
+
+    def test_language_setting_follows_settings_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            project, config = Path(folder, "project"), Path(folder, "config")
+            (project / ".claude").mkdir(parents=True)
+            config.mkdir()
+            find = lambda: self.widget.language_setting(project, config)  # noqa: E731
+            self.assertIsNone(find())
+            (config / "settings.json").write_text('{"language": "korean"}', encoding="utf-8")
+            self.assertEqual(find(), "ko")
+            (project / ".claude" / "settings.json").write_text('{"language": "english"}', encoding="utf-8")
+            self.assertEqual(find(), "en")
+            (project / ".claude" / "settings.local.json").write_text('{"language": "한국어"}', encoding="utf-8")
+            self.assertEqual(find(), "ko")
+            for broken in ("{not json", "[]", '{"permissions": {}}'):
+                (project / ".claude" / "settings.local.json").write_text(broken, encoding="utf-8")
+                self.assertEqual(find(), "en", broken)
+
+    def test_both_languages_fill_every_field(self) -> None:
+        self.assertEqual(*(set(texts) for texts in self.widget.TEXT.values()))
+        now = datetime(2026, 1, 3, 9, 30)
+        totals = self.totals((100.0, 20.0), (250.0, 50.0), (1_250.0, 250.0))
+        korean, english = (self.widget.render(totals, now, lang) for lang in ("ko", "en"))
+        for html in (korean, english):
+            self.assertNotRegex(html, r"@[a-z_]+@|\{[a-z]+\}")
+            self.assertIn("$1,500", html)
+            self.assertIn("16.7%", html)
+            # Windows overlap, so each day is the difference; the oldest day comes first.
+            self.assertIn('"dates":["12/31","1/1","1/2"],"used":[1000,150,100],"saved":[200,30,20]', html)
+        self.assertIn("최근 3일 절감 추정액", korean)
+        self.assertRegex(korean, "청구액이 아닙니다")
+        self.assertIn("Estimated savings, last 3 days", english)
+        self.assertIn("not a bill", english)
+        self.assertNotRegex(english, "[가-힣]")
+
+    def test_nothing_to_draw_is_an_error(self) -> None:
+        for pair in ((0.0, 0.0), (None, None)):
+            with self.assertRaises(ValueError):
+                self.widget.render(self.totals(pair, pair), datetime(2026, 1, 3), "ko")
 
 
 if __name__ == "__main__":
