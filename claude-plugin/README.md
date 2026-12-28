@@ -25,8 +25,9 @@ project's own transcripts and switches a server off when it was offered for 7+ d
 
 - **How:** a `mcp__<server>` entry under `permissions.deny` in the project's `.claude/settings.local.json`. Claude Code
   applies it to running sessions and keeps the prompt cache. Server instructions stay in the context.
-- **Back on:** a prompt that names the server, its tools or its topic (English and Korean) removes the entry before
-  the request is sent. The model is also told which servers are off and how to switch them on.
+- **Back on:** a prompt that names the server or asks for what it does (English and Korean) removes the entry before
+  the request is sent. Without a call the server can go off again after a day; `on` keeps it for 14 days. The model
+  is also told which servers are off and how to switch them on.
 - **Worktrees and subfolders:** Claude Code applies the main checkout's file there too, so an entry in it covers them; a
   prompt or `on` in a worktree removes it from both. `undo` only covers the folder it runs for.
 - **Never touched:** Code Context, the app's own `ccd_*` and similar servers, servers named in your `allow` or `ask`

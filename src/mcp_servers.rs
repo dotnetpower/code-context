@@ -25,6 +25,8 @@ const MIN_DAYS: u64 = 7;
 const MIN_SESSIONS: usize = 10;
 /// A server that was switched back on is left alone for this long.
 const KEEP_SECS: u64 = 14 * DAY;
+/// The same after a prompt match, which is only a guess. One call to the server keeps it on for good.
+const PROMPT_KEEP_SECS: u64 = DAY;
 /// Hooks have a 5 s limit; an unfinished scan is saved and continued next time.
 const HOOK_SCAN_BUDGET: Duration = Duration::from_millis(1_200);
 /// Claude Code notices a rewritten settings file about 1 s later (measured; a deleted one 2 s).
@@ -38,13 +40,15 @@ const EXCLUDE_LINE: &str = ".claude/settings.local.json";
 /// App plumbing that other features rely on; never switched off.
 const PROTECTED: &[&str] = &["mcp-registry", "claude-code-remote", "visualize", "terminal", "ide"];
 
-/// Prompt words that mean a server is needed. A false match only costs the saving.
+/// Prompt words that mean a server is needed. Leave out words that also describe the product being
+/// built ("screen", "screenshot", "dashboard", "share"): one match switches the server on for every session here,
+/// while a miss is cheap, because the model is told which servers are off and how to switch them on.
 const HINTS: &[(&str, &[&str])] = &[
     (
         "computer-use",
         &[
-            "screenshot", "screen", "desktop", "mouse", "click", "computer", "native app", "화면", "캡처",
-            "캡쳐", "스크린샷", "데스크톱", "데스크탑", "마우스", "클릭", "컴퓨터",
+            "computer use", "native app", "desktop app", "my screen", "my desktop", "데스크톱 앱", "데스크탑 앱",
+            "컴퓨터 사용", "컴퓨터 화면", "내 화면", "바탕화면",
         ],
     ),
     (
@@ -57,8 +61,8 @@ const HINTS: &[(&str, &[&str])] = &[
     (
         "artifact",
         &[
-            "artifact", "artifacts", "dashboard", "slides", "deck", "publish", "whiteboard", "spreadsheet",
-            "아티팩트", "대시보드", "슬라이드", "발표", "게시", "스프레드시트", "화이트보드", "공유",
+            "artifact", "artifacts", "slides", "slide deck", "whiteboard", "spreadsheet", "아티팩트", "슬라이드",
+            "발표 자료", "스프레드시트", "화이트보드",
         ],
     ),
     ("easel", &["chart", "charts", "graph", "plot", "차트", "그래프", "도표"]),
@@ -694,7 +698,13 @@ fn switch_off(project: &Project, state: &mut State, servers: &[String]) -> Resul
 }
 
 /// Removes only entries that cctx added. Returns the servers switched back on.
-fn switch_on(project: &Project, state: &mut State, servers: &[String], tidy: bool) -> Result<Vec<String>> {
+fn switch_on(
+    project: &Project,
+    state: &mut State,
+    servers: &[String],
+    keep_secs: u64,
+    tidy: bool,
+) -> Result<Vec<String>> {
     let ours: Vec<String> = servers.iter().filter(|s| state.off.contains(*s)).cloned().collect();
     if !ours.is_empty()
         && let Some(mut settings) = load_settings(&project.settings_path())?
@@ -706,7 +716,7 @@ fn switch_on(project: &Project, state: &mut State, servers: &[String], tidy: boo
         state.off.remove(server);
     }
     for server in servers {
-        state.keep.insert(server.clone(), project.now + KEEP_SECS);
+        state.keep.insert(server.clone(), project.now + keep_secs);
     }
     Ok(ours)
 }
@@ -771,12 +781,13 @@ fn prompt_needs(prompt: &str, server: &str, info: Option<&ServerInfo>) -> bool {
     }
     // The CLI calls the same connector `claude_ai_Claude_Docs`.
     let spaced = name.replace('_', " ");
-    if HINTS
+    let mut hints = HINTS
         .iter()
         .filter(|(key, _)| spaced.contains(key) || label.contains(key))
-        .any(|(_, words)| words.iter().any(|w| has_word(&prompt, w)))
-    {
-        return true;
+        .peekable();
+    if hints.peek().is_some() {
+        // Words cut out of its name and tools ("docs", "left", "request") would match any prompt.
+        return hints.any(|(_, words)| words.iter().any(|w| has_word(&prompt, w)));
     }
     let words = |text: &str| {
         text.split(|c: char| !c.is_alphanumeric())
@@ -960,7 +971,7 @@ fn prompt_submit(project: &Project, prompt: &str) -> Result<HookNote> {
         return Ok(HookNote::default());
     }
     project.with_state(|state| {
-        let on = switch_on(project, state, &needed, false)?;
+        let on = switch_on(project, state, &needed, PROMPT_KEEP_SECS, false)?;
         if on.is_empty() {
             return Ok(HookNote::default());
         }
@@ -1000,7 +1011,7 @@ fn on_with_shared(project: &Project, shared: &Project, servers: &[String]) -> Re
         return here;
     }
     let on = shared.with_state(|state| {
-        let on = switch_on(shared, state, &there, true)?;
+        let on = switch_on(shared, state, &there, KEEP_SECS, true)?;
         Ok(display_all(state, &on))
     })?;
     Ok(format!("switched on: {on} (in {} too)", shared.root.display()))
@@ -1053,7 +1064,7 @@ fn run_in(project: &Project, command: &McpServersCommand) -> Result<String> {
             }
             McpServersCommand::On { servers } => {
                 let servers = resolve(state, servers)?;
-                let on = switch_on(project, state, &servers, true)?;
+                let on = switch_on(project, state, &servers, KEEP_SECS, true)?;
                 Ok(if on.is_empty() {
                     format!("not switched off by cctx; kept on for 14 days: {}", display_all(state, &servers))
                 } else {
@@ -1062,7 +1073,7 @@ fn run_in(project: &Project, command: &McpServersCommand) -> Result<String> {
             }
             McpServersCommand::Undo => {
                 let off: Vec<String> = state.off.iter().cloned().collect();
-                let on = switch_on(project, state, &off, true)?;
+                let on = switch_on(project, state, &off, KEEP_SECS, true)?;
                 state.paused = true;
                 let what = if on.is_empty() { "nothing was switched off".to_owned() } else { format!("switched on: {}", display_all(state, &on)) };
                 Ok(format!("{what}; automatic switching is paused here until `cctx mcp-servers apply`"))
@@ -1218,11 +1229,13 @@ mod tests {
         sessions(&f.project, 10, 8);
         start(&f.project);
         assert_eq!(prompt_submit(&f.project, "테스트를 고쳐줘").unwrap(), HookNote::default());
-        let note = prompt_submit(&f.project, "앱 화면 캡처해줘").unwrap();
+        let note = prompt_submit(&f.project, "데스크톱 앱 화면 캡처해줘").unwrap();
         assert!(note.context.unwrap().contains("mcp__computer-use__{left_click,zoom}"));
         assert_eq!(settings(&f.project), Some(json!({"permissions":{"deny":["mcp__1a59"]}})));
         start(&f.project);
         assert_eq!(settings(&f.project), Some(json!({"permissions":{"deny":["mcp__1a59"]}})));
+        let keep = f.project.load_state().keep["computer-use"];
+        assert_eq!(keep, f.project.now + PROMPT_KEEP_SECS, "a guess does not hold for two weeks");
         assert!(prompt_submit(&f.project, "put it in Claude Docs").unwrap().message.is_some());
         assert_eq!(settings(&f.project), Some(json!({})), "rewritten, because a deleted file is noticed later");
         start(&f.project);
@@ -1380,7 +1393,7 @@ mod tests {
         fs::copy(f.project.settings_path(), tree.settings_path()).unwrap();
         let shared = tree.shared().unwrap();
         adopt(&tree, &shared).unwrap();
-        let prompt = "앱 화면 캡처해줘";
+        let prompt = "데스크톱 앱 화면 캡처해줘";
         let note = prompt_submit(&tree, prompt).unwrap().join(prompt_submit(&shared, prompt).unwrap());
         assert_eq!(note.message.unwrap().lines().count(), 1, "the same text is not repeated");
         let left = Some(json!({"permissions":{"deny":["mcp__1a59"]}}));
@@ -1413,5 +1426,37 @@ mod tests {
         assert!(!prompt_needs("fix the parser", "computer-use", None));
         assert!(prompt_needs("차트로 보여줘", "easel", None));
         assert!(prompt_needs("공유 문서로 만들어줘", "claude_ai_Claude_Docs", None));
+    }
+
+    #[test]
+    fn words_about_the_product_do_not_switch_a_server_on() {
+        let info = |label: Option<&str>, tools: &[&str]| ServerInfo {
+            label: label.map(str::to_owned),
+            tools: tools.iter().map(|t| (*t).to_owned()).collect(),
+            chars: 0,
+        };
+        let computer = info(None, &["left_click", "request_access", "screenshot"]);
+        let docs = info(Some("Claude Docs"), &["batch", "export"]);
+        let artifacts = info(None, &["db_rules_get", "read_comments"]);
+        for prompt in [
+            "화면에 표시할 영역이 겹치거나 깨질 것 같은데?",
+            "move the button to the left and request a review",
+            "대시보드 화면을 공유하는 링크를 고쳐줘",
+            "export the rules in docs/roadmap and read the comments",
+            "콘솔 화면 캡처와 함께 매뉴얼을 작성해줘",
+            "시험용 화면 캡처는 저장소 밖에만 두고, 매뉴얼 스크린샷을 교체합니다",
+            "found while capturing a screenshot of the deployed console",
+        ] {
+            assert!(!prompt_needs(prompt, "computer-use", Some(&computer)), "{prompt}");
+            assert!(!prompt_needs(prompt, "1a59", Some(&docs)), "{prompt}");
+            assert!(!prompt_needs(prompt, "claude-artifacts", Some(&artifacts)), "{prompt}");
+        }
+        assert!(prompt_needs("take a screenshot of my screen", "computer-use", Some(&computer)));
+        assert!(prompt_needs("내 화면을 캡처해줘", "computer-use", Some(&computer)));
+        assert!(prompt_needs("Claude Docs에 정리해줘", "1a59", Some(&docs)));
+        assert!(prompt_needs("아티팩트로 만들어줘", "claude-artifacts", Some(&artifacts)));
+        // A server without its own word list is still found by its name and tools.
+        let tracker = info(None, &["create_ticket"]);
+        assert!(prompt_needs("open a ticket", "acme", Some(&tracker)));
     }
 }
