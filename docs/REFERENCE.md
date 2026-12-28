@@ -33,6 +33,17 @@ rewrite agent instructions, or download a VS Code extension.
 `CCTX_HOME` overrides state for isolated tests: an absolute, user-owned
 directory with mode `0700` is required.
 
+### Prebuilt Linux binary
+
+```sh
+curl -fsSL https://github.com/dotnetpower/code-context/releases/latest/download/install-cctx.sh | sh
+```
+
+This checks the SHA-256 and installs `cctx` and the `pctx` link into `~/.local/bin` for x86_64 and aarch64 (glibc
+2.28+: Ubuntu 20.04, Debian 10, RHEL 8 or newer). `CCTX_VERSION=v0.30.0` selects a release. Run it again to upgrade; it
+restarts a running daemon. It needs no Rust and sets up no systemd service: the daemon starts on first use, without the
+memory and I/O limits of the managed service above.
+
 ## Register source coverage
 
 The trusted Linux extension host can register on first use. For a CLI-only

@@ -35,8 +35,9 @@ Use PNGs in the Marketplace manifest and README. The icon is 256x256, the banner
 
 ## GitHub distribution
 
-The release workflow validates an explicit version tag, builds the VSIX, and
-attaches the package and SHA-256 checksum to a GitHub release. It does not publish
+The release workflow validates an explicit version tag, builds the VSIX and the
+Linux `cctx` archives (`scripts/build-linux-release.sh`, x86_64 and aarch64), and
+attaches them with SHA-256 checksums and `install-cctx.sh` to a GitHub release. It does not publish
 to the Marketplace. Tag releases only after reviewing the tested commit.
 
 Users can download the VSIX and install it from the Extensions view. They still

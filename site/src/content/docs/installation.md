@@ -33,7 +33,13 @@ The VS Code extension package contains the native Language Model Tools adapter a
 
 ### Linux, WSL, and Linux SSH
 
-Clone the repository and run the managed installer, which builds a `--locked --release` binary, installs `cctx` (and `pctx` alias) into `~/.local/bin`, and configures the user service:
+```sh
+curl -fsSL https://github.com/dotnetpower/code-context/releases/latest/download/install-cctx.sh | sh
+```
+
+This installs the prebuilt x86_64 or aarch64 binary (glibc 2.28+) without Rust; the daemon starts on first use. Run it again to upgrade.
+
+To build from source instead, clone the repository and run the managed installer, which builds a `--locked --release` binary, installs `cctx` (and `pctx` alias) into `~/.local/bin`, and configures the user service:
 
 ```sh
 git clone https://github.com/dotnetpower/code-context.git
