@@ -868,6 +868,24 @@ html:has(.cctx-landing) main > .content-panel > .sl-container {
   gap: 0.45rem;
 }
 
+.cctx-client-steps {
+  flex: 1;
+  gap: 0.7rem;
+  overflow-wrap: anywhere;
+}
+
+.cctx-client-steps span {
+  display: block;
+  color: #9cb2d6;
+}
+
+.cctx-client-steps code {
+  padding: 0;
+  background: none;
+  color: #54ead2;
+  font: inherit;
+}
+
 .cctx-meter-row {
   display: flex;
   flex-direction: column;

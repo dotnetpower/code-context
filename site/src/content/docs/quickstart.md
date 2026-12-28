@@ -7,6 +7,8 @@ sidebar:
   order: 2
 ---
 
+This page uses VS Code. For the other clients, see [Claude Code](../clients/#claude-code) and [Antigravity](../clients/#antigravity).
+
 Once [installed](../installation/), Code Context works automatically in trusted VS Code workspaces: the extension contributes seven native Language Model Tools and injects compact BPE-aligned agent instructions (`applyTo: "**"`) so Copilot prefers fast, bounded lookups without manual prompting.
 
 ## 1. Try your first prompt in VS Code Chat
@@ -73,7 +75,7 @@ cctx --root /path/to/project prompt --style formula --target instructions
 
 ## 5. Inspect live token & cost savings (`cctx usage`)
 
-Monitor real multi-session telemetry—modeled AI Credit (`@ $0.001/AIC`) spend with versus without `cctx`, avoided tokens across turns/cache/BPE, warm cache hit rate, per-model breakdown, and actionable optimization advisories—directly from your terminal or the VS Code status bar:
+Monitor real multi-session telemetry—modeled AI Credit (`@ $0.001/AIC`) spend with versus without `cctx`, avoided tokens across turns/cache/BPE, warm cache hit rate, per-model breakdown, and actionable optimization advisories—directly from your terminal. Each client also has [its own usage view](../clients/):
 
 ```sh
 cctx usage --hours 24
