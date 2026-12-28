@@ -63,18 +63,50 @@ jobs:
             vscode-extension/dist/code-context-native.vsix.sha256
           if-no-files-found: error
 
+  linux-binary:
+    strategy:
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Set up stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build and check the archive
+        run: scripts/build-linux-release.sh
+      - name: Install from the archive and index this repository
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ripgrep
+          CCTX_DOWNLOAD_BASE="file://$PWD/target/dist" sh scripts/install-cctx.sh
+          ~/.local/bin/cctx --root "$PWD" --scope src --glob '*.rs' register
+          # The first lookup only queues the load.
+          for _ in $(seq 30); do
+            ~/.local/bin/cctx --root "$PWD" grep 'fn main' && exit 0
+            sleep 1
+          done
+          exit 1
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: cctx-linux-${{ runner.arch }}
+          path: target/dist/cctx-linux-*
+          if-no-files-found: error
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [backend, package]
+    needs: [backend, package, linux-binary]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7.0.1
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: code-context-vsix
           path: release-artifacts
-      - name: Publish installable VSIX
+          merge-multiple: true
+      - name: Publish the VSIX and the Linux binaries
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -83,6 +115,8 @@ jobs:
           gh release create "$RELEASE_TAG" \
             release-artifacts/code-context-native.vsix \
             release-artifacts/code-context-native.vsix.sha256 \
+            release-artifacts/cctx-linux-* \
+            scripts/install-cctx.sh \
             --verify-tag \
             --title "Code Context ${RELEASE_TAG#v}" \
-            --notes "Install the VSIX from Extensions > Install from VSIX. Includes original branding, guided setup, and seven stable native tools. A Linux/WSL cctx backend is required. This release does not imply a Marketplace listing."
+            --notes "Install the VSIX from Extensions > Install from VSIX. Includes original branding, guided setup, and seven stable native tools. The extension and the Claude Code plugin need the cctx backend; install-cctx.sh installs the prebuilt Linux/WSL binary (x86_64, aarch64). This release does not imply a Marketplace listing."

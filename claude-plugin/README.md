@@ -41,20 +41,24 @@ cctx --root /path/to/project mcp-servers undo          # remove all cctx entries
 
 ## Install
 
-Requires `cctx` on `PATH` (for example `$HOME/.local/bin/cctx`).
+**1. Install `cctx`** on Linux or WSL (x86_64, aarch64), with `ripgrep` and `$HOME/.local/bin` on `PATH`. Run it again to upgrade:
 
 ```sh
-scripts/install-claude-plugin.sh            # add marketplace + install plugin
-scripts/install-claude-plugin.sh --build    # also build and install cctx
-scripts/install-claude-plugin.sh --allow-tools   # also allow the plugin MCP tools in ~/.claude/settings.json
+curl -fsSL https://github.com/dotnetpower/code-context/releases/latest/download/install-cctx.sh | sh
 ```
 
-Or manually, from the repository root:
+**2. Add the plugin** and start a new session:
 
 ```sh
-claude plugin marketplace add /path/to/code-context
+claude plugin marketplace add dotnetpower/code-context
 claude plugin install code-context@code-context
 ```
+
+Update it with `claude plugin update code-context@code-context`. Without `cctx` on `PATH` the hooks do nothing, and each
+session starts with a note that says so. On Windows, [build `cctx.exe`](../README.md#install).
+
+From a clone, `scripts/install-claude-plugin.sh` installs the local copy (`--build` also builds `cctx`; `--allow-tools`
+allows the plugin MCP tools in `~/.claude/settings.json`).
 
 If you previously added `cctx shared-mcp` as a user-level server (`claude mcp add code-context ...`),
 remove it (`claude mcp remove code-context`) to avoid duplicate tools.

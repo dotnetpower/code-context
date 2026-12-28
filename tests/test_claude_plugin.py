@@ -6,6 +6,7 @@ import importlib.util
 import json
 import re
 import shlex
+import subprocess
 import tempfile
 import unittest
 from datetime import datetime
@@ -54,7 +55,10 @@ class ClaudePluginContract(unittest.TestCase):
         for event, _, hook in hook_commands(load(PLUGIN / "hooks" / "hooks.json")):
             self.assertEqual(hook["type"], "command")
             self.assertLessEqual(hook["timeout"], 10)
-            argv = [t for t in shlex.split(hook["command"]) if "=" not in t.split("/")[0]]
+            # Someone who has the plugin but not the binary must not get an error on every prompt.
+            guard, command = hook["command"].rsplit("; ", 1)
+            self.assertTrue(guard.startswith("command -v cctx >/dev/null || "), hook["command"])
+            argv = [t for t in shlex.split(command) if "=" not in t.split("/")[0]]
             self.assertEqual(argv[0], "cctx", hook["command"])
             if argv[1] == "hook":
                 self.assertIn(argv[2], HOOK_EVENTS)
@@ -67,6 +71,17 @@ class ClaudePluginContract(unittest.TestCase):
             {("SessionStart", "session-start"), ("UserPromptSubmit", "user-prompt-submit"),
              ("PreToolUse", "pre-tool-use")} <= seen
         )
+
+    def test_hooks_without_cctx_say_so_once_and_succeed(self) -> None:
+        messages = []
+        for event, _, hook in hook_commands(load(PLUGIN / "hooks" / "hooks.json")):
+            run = subprocess.run(["/bin/sh", "-c", hook["command"]], env={"PATH": "/nonexistent"},
+                                 capture_output=True, text=True, check=True)
+            self.assertEqual(run.stderr, "")
+            if run.stdout:
+                messages.append((event, json.loads(run.stdout)["systemMessage"]))
+        self.assertEqual([event for event, _ in messages], ["SessionStart"])
+        self.assertIn("claude-plugin#install", messages[0][1])
 
     def test_pre_tool_use_matcher_covers_guarded_tools_only(self) -> None:
         matchers = [m for e, m, _ in hook_commands(load(PLUGIN / "hooks" / "hooks.json")) if e == "PreToolUse"]

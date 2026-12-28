@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.30.0
 
+- **Prebuilt Linux backend (`scripts/install-cctx.sh`, `scripts/build-linux-release.sh`):** releases carry `cctx` for x86_64 and aarch64 (glibc 2.28+), so the backend and the Claude Code plugin install without Rust. The plugin's hooks stay quiet when `cctx` is missing and say once per session how to install it.
 - **Claude Sonnet/Opus adoption profile (`prompt_formula.rs`, `usage_insights.rs`, `audit.rs`, `scripts/install_claude_profile.py`):**
   - Session audit showed Claude Sonnet 5.5 with 0 CCTX calls (0% adoption) versus 94.5% for Gemini 4 Neon: Claude skipped deferred-tool loading and fell back to `bash grep|sed -n|cat` and whole-file `view`.
   - Add `cctx prompt --target claude-copilot` (`sonnet`, `claude-sdk` aliases): a ~420-token Turn-0 tool-load gate, shell/view-to-`code_context`/`code_read(outline|symbol)` swap table, parallel/batched-call rules, and Claude 5m-TTL `cache_write` economics, without Gemini-specific text.

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/dotnetpower/code-context/releases/latest"><img src="https://img.shields.io/badge/release-v0.29.0-0ea5e9?style=flat-square" alt="Release v0.29.0"></a>
+  <a href="https://github.com/dotnetpower/code-context/releases/latest"><img src="https://img.shields.io/badge/release-v0.30.0-0ea5e9?style=flat-square" alt="Release v0.30.0"></a>
   <a href="https://marketplace.visualstudio.com/items?itemName=dotnetpower.code-context-native"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-3b5bdb?style=flat-square" alt="VS Code Marketplace"></a>
   <a href="https://dotnetpower.github.io/code-context/"><img src="https://img.shields.io/badge/docs-GitHub%20Pages-14b8a6?style=flat-square" alt="Docs & Benchmarks"></a>
   <a href="docs/REFERENCE.md"><img src="https://img.shields.io/badge/self--audit-191%20rules%20PASS-10b981?style=flat-square" alt="191-Rule Self-Audit"></a>
@@ -66,11 +66,13 @@ Eight daemon sessions, 40 rounds, 28 tasks, **8,960 correctness-checked pairs**.
 
 ## Install
 
-**Requirements:** Linux, **native Windows (`cctx.exe`, no WSL required)**, WSL, or Linux SSH; stable Rust; ripgrep (`rg`); VS Code 1.140+ (auto-attaches `applyTo: "**"` agent instructions).
+**Requirements:** Linux, **native Windows (`cctx.exe`, no WSL required)**, WSL, or Linux SSH; ripgrep (`rg`); stable Rust to build from source; VS Code 1.140+ (auto-attaches `applyTo: "**"` agent instructions).
 
 **1. Install the backend** (Linux/WSL/SSH or native Windows PowerShell):
 
 ```sh
+curl -fsSL https://github.com/dotnetpower/code-context/releases/latest/download/install-cctx.sh | sh  # prebuilt, Linux/WSL
+# From source, with a systemd user service:
 git clone https://github.com/dotnetpower/code-context.git && cd code-context && bash scripts/install.sh && ~/.local/bin/cctx ping
 # Native Windows (PowerShell): cargo build --locked --release; copy target\release\cctx.exe $HOME\.local\bin\cctx.exe
 ```
@@ -85,7 +87,7 @@ No proposed API flags are needed. Marketplace and GitHub VSIX use the same exten
 
 **Google Antigravity:** install the [Antigravity plugin](antigravity-plugin/README.md) to reuse the backend through MCP, with eager core tools and a retrieval rule. No VS Code extension is required.
 
-**Claude Code:** install the [Claude Code plugin](claude-plugin/README.md) (`scripts/install-claude-plugin.sh`) for the MCP server plus fail-open hooks that guard wasteful `Read`/Bash lookups, auto-outline wide reads, and checkpoint long sessions.
+**Claude Code:** install the [Claude Code plugin](claude-plugin/README.md) (`claude plugin marketplace add dotnetpower/code-context`, then `claude plugin install code-context@code-context`) for the MCP server plus fail-open hooks that guard wasteful `Read`/Bash lookups, auto-outline wide reads, and checkpoint long sessions.
 
 ## Learn more
 
