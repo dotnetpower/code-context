@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.30.0
 
 - **Prebuilt Linux backend (`scripts/install-cctx.sh`, `scripts/build-linux-release.sh`):** releases carry `cctx` for x86_64 and aarch64 (glibc 2.28+), so the backend and the Claude Code plugin install without Rust. The plugin's hooks stay quiet when `cctx` is missing and say once per session how to install it.
 - **Claude Sonnet/Opus adoption profile (`prompt_formula.rs`, `usage_insights.rs`, `audit.rs`, `scripts/install_claude_profile.py`):**
