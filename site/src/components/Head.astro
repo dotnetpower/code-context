@@ -24,12 +24,12 @@ const markdownMirrorHref = isHome
   : `${SITE_ROOT_URL}${cleanSlug}.md`;
 
 const defaultDescription =
-  "Code Context (cctx): local Rust source indexing and block-clamped context for AI coding agents, with native VS Code tools and MCP.";
+  "Code Context (cctx): local Rust source indexing and block-clamped context for Claude Code, Antigravity, VS Code, and MCP clients.";
 
 const finalDescription = String(data.description || defaultDescription).replace(/\s+/g, " ").trim();
 
 const seoKeywords =
-  "Code Context, cctx, pctx, VS Code Language Model Tools, GitHub Copilot extension, MCP server, Model Context Protocol, code search, trigram index, Rust coding agent, context engineering, token optimization, agent-tokenomics, block clamping";
+  "Code Context, cctx, pctx, Claude Code plugin, Antigravity plugin, VS Code Language Model Tools, GitHub Copilot extension, MCP server, Model Context Protocol, code search, trigram index, Rust coding agent, context engineering, token optimization, agent-tokenomics, block clamping";
 
 let finalTitle: string;
 if (isHome) {

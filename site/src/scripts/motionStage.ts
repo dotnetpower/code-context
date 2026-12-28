@@ -53,11 +53,14 @@ export function initCctxMotion(): void {
 function initQuickInstallTabs(): void {
   const snippets: Record<string, string> = {
     linux:
-      "git clone https://github.com/dotnetpower/code-context.git && cd code-context && bash scripts/install.sh",
+      "curl -fsSL https://github.com/dotnetpower/code-context/releases/latest/download/install-cctx.sh | sh",
     windows:
       "cargo build --locked --release; copy target\\release\\cctx.exe $HOME\\.local\\bin\\cctx.exe",
     vscode: "code --install-extension dotnetpower.code-context-native",
-    mcp: "cctx --root /path/to/project shared-mcp",
+    claude:
+      "claude plugin marketplace add dotnetpower/code-context && claude plugin install code-context@code-context",
+    antigravity:
+      "git clone https://github.com/dotnetpower/code-context.git && ./code-context/scripts/install-antigravity-plugin.sh",
   };
 
   const tabs = document.querySelectorAll<HTMLButtonElement>("[data-os-tab]");

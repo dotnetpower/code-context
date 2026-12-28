@@ -12,7 +12,7 @@ sidebar:
 **Code Context (`cctx`)** consists of two lightweight local components:
 
 1. **The `cctx` Rust backend** — a single native executable (`cctx` on Linux/WSL/SSH or `cctx.exe` on Windows) that maintains the shared in-memory trigram index, incremental file watchers, adaptive memory controller, declarative probes (`pctx`), and compaction journal.
-2. **Your agent client surface** — either the **[Code Context VS Code Marketplace extension](https://marketplace.visualstudio.com/items?itemName=dotnetpower.code-context-native)** (`dotnetpower.code-context-native`, VS Code 1.140+) for foreground native tools, **`cctx shared-mcp`** for Model Context Protocol (MCP) clients, or both simultaneously.
+2. **Your agent client surface** — the **[Claude Code or Antigravity plugin](../clients/)**, the **[Code Context VS Code Marketplace extension](https://marketplace.visualstudio.com/items?itemName=dotnetpower.code-context-native)** (`dotnetpower.code-context-native`, VS Code 1.140+) for foreground native tools, **`cctx shared-mcp`** for other Model Context Protocol (MCP) clients. They can run side by side.
 
 :::note[Separate backend binary]
 The VS Code extension package contains the native Language Model Tools adapter and BPE-aligned agent instructions—not a precompiled backend binary. Install the `cctx` executable first so the extension can connect immediately.
@@ -80,9 +80,11 @@ Open a trusted project and run **Code Context: Getting Started** from the Comman
 
 ---
 
-## 3. Configure MCP Clients (Claude Code, Cursor, CLI & Subagents)
+## 3. Claude Code, Antigravity & other MCP clients
 
-Any MCP-compatible coding agent can connect to the exact same shared daemon through `cctx shared-mcp`:
+Claude Code and Antigravity have their own plugins, which set up the MCP server for you: see [Claude Code](../clients/#claude-code) and [Antigravity](../clients/#antigravity). Do not add the server below to them as well, or the tools appear twice.
+
+Any other MCP-compatible coding agent, such as Cursor, can connect to the exact same shared daemon through `cctx shared-mcp`:
 
 ```json
 {
@@ -137,4 +139,4 @@ cctx usage --hours 24
 | Connection error in Linux workspace | User daemon stopped or `~/.local/bin` missing from `PATH` | Run `~/.local/bin/cctx ping` or verify `codeContextNative.autoStartService` is `true` (default). |
 | `TARGET_NOT_INDEXED` | Requested path is outside registered scopes/globs or excluded by `.gitignore` | Register explicit coverage with `cctx --root /path/to/project register` or use host tools for intentionally excluded files (`.github`, `.vscode`, `.env`). |
 
-Next, walk through a real agent session in the [Quickstart & Agent Workflow](../quickstart/).
+Next, see [basic use and usage reports in each client](../clients/), or walk through a VS Code session in the [Quickstart](../quickstart/).

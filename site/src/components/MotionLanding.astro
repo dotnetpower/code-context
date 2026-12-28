@@ -15,22 +15,22 @@ const benchSvgUrl = `${base}benchmarks/latency-speedup.svg`;
       </span>
 
       <h1 id="_top" data-page-title="" class="cctx-hero-title">
-        <span class="cctx-hero-kicker">Code Context (cctx) for AI Coding Agents</span>
+        <span class="cctx-hero-kicker">Code Context (cctx) for Claude Code, Antigravity &amp; VS Code</span>
         Find the signal.<br />
         <span class="cctx-gradient-phrase">Clamp the noise in 0.23 ms.</span>
       </h1>
 
       <p class="cctx-hero-lead">
-        Stop feeding coding agents 200-line <code>grep</code> dumps. <strong>Code Context (cctx)</strong> pairs
-        native VS Code Language Model Tools (<code>#cctxNativeContext</code>) and an MCP server over one shared
-        Rust trigram index—cutting lookup tokens by <strong>73.2–91.3%</strong>, accelerating warm retrieval
+        Stop feeding coding agents 200-line <code>grep</code> dumps. <strong>Code Context (cctx)</strong> gives
+        Claude Code, Google Antigravity, and VS Code one shared Rust trigram index, through plugins, MCP, and native
+        Language Model Tools—cutting lookup tokens by <strong>73.2–91.3%</strong>, accelerating warm retrieval
         <strong>17.22×</strong> in the published retrieval fixture. Linux, native Windows
         (<code>cctx.exe</code>), WSL, and SSH are supported.
       </p>
 
       <dl class="cctx-answer-capsule">
        <dt>What is Code Context?</dt>
-       <dd>A local Rust source index shared by 7 native VS Code and MCP tools.</dd>
+       <dd>A local Rust source index for Claude Code, Antigravity, VS Code, and other MCP clients.</dd>
        <dt>What does the 17.22× result mean?</dt>
        <dd>A warm mixed-retrieval measurement on the published fixture, not a guarantee for other hardware, workloads, or bills. <a href={docUrl("benchmarks/")}>Methodology and limitations</a>.</dd>
       </dl>
@@ -63,16 +63,19 @@ const benchSvgUrl = `${base}benchmarks/latency-speedup.svg`;
             <button type="button" class="cctx-os-tab" role="tab" aria-selected="false" data-os-tab="windows">
               Native Windows
             </button>
-            <button type="button" class="cctx-os-tab" role="tab" aria-selected="false" data-os-tab="vscode">
-              VS Code CLI
+            <button type="button" class="cctx-os-tab" role="tab" aria-selected="false" data-os-tab="claude">
+              Claude Code
             </button>
-            <button type="button" class="cctx-os-tab" role="tab" aria-selected="false" data-os-tab="mcp">
-              MCP Server
+            <button type="button" class="cctx-os-tab" role="tab" aria-selected="false" data-os-tab="antigravity">
+              Antigravity
+            </button>
+            <button type="button" class="cctx-os-tab" role="tab" aria-selected="false" data-os-tab="vscode">
+              VS Code
             </button>
           </div>
           <button type="button" class="cctx-copy-btn" id="cctx-quick-copy">Copy</button>
         </div>
-        <pre class="cctx-quick-code"><code id="cctx-quick-code">git clone https://github.com/dotnetpower/code-context.git &amp;&amp; cd code-context &amp;&amp; bash scripts/install.sh</code></pre>
+        <pre class="cctx-quick-code"><code id="cctx-quick-code">curl -fsSL https://github.com/dotnetpower/code-context/releases/latest/download/install-cctx.sh | sh</code></pre>
       </div>
 
       <div class="cctx-hero-actions">
@@ -134,6 +137,64 @@ const benchSvgUrl = `${base}benchmarks/latency-speedup.svg`;
         <span class="cctx-scrub-hint">Drag wipe &middot; 10.0s</span>
       </div>
     </figure>
+  </section>
+
+  <!-- Supported clients: install, first prompt, usage -->
+  <section aria-labelledby="clients-heading" style="display:flex;flex-direction:column;gap:1.5rem;">
+    <div class="cctx-section-head">
+      <span class="cctx-eyebrow">
+        <i class="cctx-eyebrow-dot" aria-hidden="true"></i>
+        SUPPORTED CLIENTS
+      </span>
+      <h2 id="clients-heading" class="cctx-section-title">
+        Works in Claude Code, Antigravity, and VS Code.
+      </h2>
+      <p class="cctx-section-desc">
+        <a href={docUrl("installation/")}>Install the backend</a> once, then add the clients you use. They share one
+        local index, and <code>cctx usage</code> reports their savings together.
+      </p>
+    </div>
+
+    <div class="cctx-micro-grid">
+      <article class="cctx-micro-card">
+        <div class="cctx-micro-top">
+          <span class="cctx-micro-kicker">Plugin &middot; MCP + hooks</span>
+          <h3>Claude Code</h3>
+        </div>
+        <div class="cctx-micro-screen cctx-client-steps">
+          <div><span>1 &middot; Install</span><code>claude plugin marketplace add dotnetpower/code-context<br />claude plugin install code-context@code-context</code></div>
+          <div><span>2 &middot; Ask</span>Find where plan_query is defined and explain it.</div>
+          <div><span>3 &middot; Check usage</span><code>/code-context:cctx-usage</code></div>
+        </div>
+        <p>Shows a 7-day savings chart in the desktop app, and a text summary in the terminal. <a href={docUrl("clients/#claude-code")}>Claude Code guide</a></p>
+      </article>
+
+      <article class="cctx-micro-card">
+        <div class="cctx-micro-top">
+          <span class="cctx-micro-kicker">Plugin &middot; MCP + rule + hooks</span>
+          <h3>Antigravity</h3>
+        </div>
+        <div class="cctx-micro-screen cctx-client-steps">
+          <div><span>1 &middot; Install</span><code>git clone https://github.com/dotnetpower/code-context.git<br />./code-context/scripts/install-antigravity-plugin.sh</code></div>
+          <div><span>2 &middot; Ask</span>Use Code Context to show me plan_query.</div>
+          <div><span>3 &middot; Check usage</span><code>/cctx-usage</code></div>
+        </div>
+        <p>Opens a local dashboard with calls, cache hit rate, and adoption. <a href={docUrl("clients/#antigravity")}>Antigravity guide</a></p>
+      </article>
+
+      <article class="cctx-micro-card">
+        <div class="cctx-micro-top">
+          <span class="cctx-micro-kicker">Extension &middot; 7 native tools</span>
+          <h3>VS Code</h3>
+        </div>
+        <div class="cctx-micro-screen cctx-client-steps">
+          <div><span>1 &middot; Install</span><code>code --install-extension dotnetpower.code-context-native</code></div>
+          <div><span>2 &middot; Ask</span>Use #cctxNativeContext to inspect plan_query.</div>
+          <div><span>3 &middot; Check usage</span><code>Code Context: Show Full Dashboard</code></div>
+        </div>
+        <p>Or hover over <code>CCTX</code> in the status bar for savings and hit rate. <a href={docUrl("clients/#vs-code")}>VS Code guide</a></p>
+      </article>
+    </div>
   </section>
 
   <!-- ACT 2: Scroll-Driven Shared Rust Daemon Choreography -->
@@ -445,12 +506,12 @@ const benchSvgUrl = `${base}benchmarks/latency-speedup.svg`;
       </details>
 
       <details class="cctx-faq-item">
-        <summary>Should I use the VS Code Native Extension or the MCP server?</summary>
+        <summary>Should I use the plugin, the VS Code extension, or the MCP server?</summary>
         <p>
-          In VS Code 1.140+, install <code>dotnetpower.code-context-native</code> from the Marketplace for foreground
-          native tool dispatch and automatic BPE-aligned agent instructions, and optionally configure
-          <code>cctx shared-mcp</code> for background subagents or MCP-only clients (Claude Code, Cursor, CLI agents).
-          Both surfaces share the exact same resident Rust daemon and cache.
+          Use the plugin in Claude Code and Antigravity, and the <code>dotnetpower.code-context-native</code> extension
+          in VS Code 1.140+. Configure <code>cctx shared-mcp</code> directly for other MCP clients such as Cursor, and
+          optionally for VS Code background subagents. They all share the same resident Rust daemon and cache. See the
+          <a href={docUrl("clients/")}>setup for each client</a>.
         </p>
       </details>
 

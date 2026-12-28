@@ -51,7 +51,7 @@ export default defineConfig({
       },
       favicon: "/favicon.svg",
       description:
-        "Fast local file discovery, trigram-indexed source search, and block-clamped context cache for AI coding agents — Native VS Code Language Model Tools & MCP server in Rust.",
+        "Fast local file discovery, trigram-indexed source search, and block-clamped context cache for Claude Code, Antigravity, VS Code, and MCP clients, in Rust.",
       defaultLocale: "root",
       locales: {
         root: { label: "English", lang: "en" },
@@ -78,6 +78,7 @@ export default defineConfig({
           items: [
             { label: "Installation & Platforms", slug: "installation" },
             { label: "Quickstart & Agent Workflow", slug: "quickstart" },
+            { label: "Claude Code, Antigravity & VS Code", slug: "clients" },
           ],
         },
         {

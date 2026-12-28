@@ -73,7 +73,7 @@ const svg = `<svg width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HE
   <rect x="68" y="56" width="690" height="36" rx="18" fill="#162344" stroke="#3b5bdb" stroke-width="1.3"/>
   <circle cx="92" cy="74" r="5" fill="#54ead2"/>
   <text x="108" y="79" font-family="'DejaVu Sans Mono', monospace" font-size="13.5" font-weight="700" letter-spacing="1.4" fill="#dbe7ff">
-    LOCAL RUST CONTEXT ENGINE · NATIVE VS CODE TOOLS + MCP
+    CLAUDE CODE · ANTIGRAVITY · VS CODE · MCP
   </text>
 
   <!-- Main Headline -->
